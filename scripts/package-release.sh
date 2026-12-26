@@ -23,7 +23,7 @@ blood build osk.cli.main --release --opt 3 --lto thin -o "$LINUX_STAGE/kura"
 VER="$("$LINUX_STAGE/kura" --version | awk '{print $2}')"
 echo "==> Packaging Kura v${VER} for Linux x86_64..."
 
-cp "$ROOT/kura-voice" "$LINUX_STAGE/kura-voice"
+cp "$ROOT/bin/kura-voice" "$LINUX_STAGE/kura-voice"
 chmod 755 "$LINUX_STAGE/kura" "$LINUX_STAGE/kura-voice"
 cp -r "$ROOT/data" "$LINUX_STAGE/data"
 mkdir -p "$LINUX_STAGE/icons"
@@ -38,9 +38,9 @@ tar -C "$LINUX_STAGE" -czf "$DIST/kura-linux-x86_64.tar.gz" .
 
 if [[ -d "${XWIN_SPLAT_DIR:-$HOME/.cache/xwin-sdk/splat}/crt/lib/x86_64" ]]; then
     echo "==> Cross-compiling Windows x86_64 release binary..."
-    "$ROOT/tools/build-windows.sh" "$WIN_STAGE/kura.exe"
+    "$ROOT/scripts/build-windows.sh" "$WIN_STAGE/kura.exe"
     cp "$WIN_STAGE/kura.exe" "$DIST/kura-windows-x86_64.exe"
-    cp "$ROOT/kura-voice.cmd" "$WIN_STAGE/kura-voice.cmd"
+    cp "$ROOT/bin/kura-voice.cmd" "$WIN_STAGE/kura-voice.cmd"
     cp -r "$ROOT/data" "$WIN_STAGE/data"
     cp "$ROOT/assets/icons/kura.ico" "$WIN_STAGE/kura.ico"
     cp "$ROOT/packaging/windows/install.ps1" "$ROOT/packaging/windows/uninstall.ps1" "$WIN_STAGE/"

@@ -4,9 +4,8 @@
 /osk
 /osk.exe
 /dist/
-/tools/rune-curves/target/
-/tear/node_modules/
-/tear/.tear-failures/
-/tear/interaction_host
-/tear/events_host
 /artifacts/
+/tests/tear/node_modules/
+/tests/tear/.tear-failures/
+/tests/tear/interaction_host
+/tests/tear/events_host

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://codeplue.github.io/kura/">Landing Page</a> &middot;
   <a href="https://github.com/CodePlue/kura/releases/latest">Latest Release</a> &middot;
-  <a href="VOICE.md">Voice Dictation Guide</a> &middot;
+  <a href="docs/VOICE.md">Voice Dictation Guide</a> &middot;
   <a href="LICENSE">MIT License</a>
 </p>
 
@@ -107,7 +107,7 @@ Kura uses native OS conventions on both platforms (and automatically migrates le
 
 Tap the microphone button in Kura's top bar, or run the standalone background dictation daemon (`kura-voice`) bound to any global push-to-talk hotkey on Linux or Windows.
 
-See [VOICE.md](VOICE.md) for push-to-talk bindings, spoken editing commands, per-app profiles, custom vocabulary bias, and privacy guarantees.
+See [docs/VOICE.md](docs/VOICE.md) for push-to-talk bindings, spoken editing commands, per-app profiles, custom vocabulary bias, and privacy guarantees.
 
 ---
 
@@ -131,7 +131,7 @@ kura --backend auto|vk|uinput|win32|noop
 
 Requires the [Blood](https://blood-lang.org) compiler and:
 - **Linux**: `wayland-client`, `cairo`, `pango`, `xkbcommon`, `libpulse-simple`, `sqlite3`
-- **Windows (cross-compiled from Linux)**: `xwin` Windows SDK splat (`./tools/build-windows.sh`)
+- **Windows (cross-compiled from Linux)**: `xwin` Windows SDK splat (`./scripts/build-windows.sh`)
 
 ```bash
 # Run unit tests
@@ -142,10 +142,33 @@ blood build osk.cli.main --release --opt 3 --lto thin -o ./kura
 ./kura --selftest
 
 # Cross-compile standalone Windows x64 binary from Linux
-./tools/build-windows.sh ./kura.exe
+./scripts/build-windows.sh ./kura.exe
 
 # Package both Linux (.tar.gz) and Windows (.zip + .exe) release bundles
-./tools/package-release.sh ./dist
+./scripts/package-release.sh ./dist
+```
+
+---
+
+## Project Structure
+
+```
+kura/
+├── src/
+│   ├── app/        # CLI entrypoint, state, UI host, config, auto-updater & selftest
+│   ├── input/      # Layouts, keys, modifiers, controller, interaction, IME & VIA HID
+│   ├── platform/   # OS FFI bindings, Wayland layer-shell, Win32 overlay & backends
+│   ├── ui/         # Cairo/GDI+ canvas, geometry, metrics, themes, motion & 10 openings
+│   ├── predict/    # Lexicon, n-grams, spelling, Chime neural model & SQLite history
+│   ├── voice/      # Local Cohere Transcribe 2 Nano inference & kura-voice daemon
+│   └── tools/      # Dev harnesses, fuzzers & protocol probes
+├── bin/            # Portable voice CLI launchers (kura-voice, kura-voice.cmd)
+├── data/           # Lexicon, n-gram tables & Chime neural weights
+├── assets/icons/   # App icons (PNG 16–512, SVG, Windows ICO)
+├── packaging/      # Linux (.desktop, AppStream, install.sh) & Windows (install.ps1)
+├── scripts/        # Cross-compilation, release packaging & diagnostics
+├── docs/           # GitHub Pages landing page, screenshots & VOICE.md
+└── tests/tear/     # Property-based behavioral tests
 ```
 
 ---

@@ -74,7 +74,9 @@ mkdir -p "$BIN_DIR" "$DATA_DIR" "$APP_DIR" "$META_DIR"
 
 install -m 755 "$KURA_BIN" "${BIN_DIR}/kura"
 
-if [[ -f "${SRC_ROOT}/kura-voice" ]]; then
+if [[ -f "${SRC_ROOT}/bin/kura-voice" ]]; then
+    install -m 755 "${SRC_ROOT}/bin/kura-voice" "${BIN_DIR}/kura-voice"
+elif [[ -f "${SRC_ROOT}/kura-voice" ]]; then
     install -m 755 "${SRC_ROOT}/kura-voice" "${BIN_DIR}/kura-voice"
 else
     cat > "${BIN_DIR}/kura-voice" <<'EOF'

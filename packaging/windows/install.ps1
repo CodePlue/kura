@@ -72,8 +72,11 @@ try {
     $ExeSrc = if (Test-Path (Join-Path $SrcRoot 'kura.exe')) { Join-Path $SrcRoot 'kura.exe' } else { Join-Path $SrcRoot 'osk.exe' }
     Copy-Item -Force $ExeSrc (Join-Path $InstallDir 'kura.exe')
 
-    $VoiceSrc = Join-Path $SrcRoot 'kura-voice.cmd'
-    if (Test-Path $VoiceSrc) {
+    $VoiceSrc = @(
+        (Join-Path $SrcRoot 'bin\kura-voice.cmd'),
+        (Join-Path $SrcRoot 'kura-voice.cmd')
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($VoiceSrc) {
         Copy-Item -Force $VoiceSrc (Join-Path $InstallDir 'kura-voice.cmd')
     } else {
         "@echo off`r`n`"%~dp0kura.exe`" --voice-daemon %*`r`n" | Set-Content -Encoding ASCII (Join-Path $InstallDir 'kura-voice.cmd')

@@ -1437,6 +1437,28 @@ priv fn send_socket_cmd(sock: str, cmd: str) -> Option<str> needs { std.sys.Unix
     .Some(reply)
 }
 
+pub fn is_daemon_running() -> bool needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    let sock = socket_path()
+    match send_socket_cmd(sock, "status") {
+        .Some(st) => st == "idle" || st == "recording" || st == "finalizing" || st == "loading"
+        .None => false
+    }
+}
+
+pub fn try_toggle_running_daemon() -> bool needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    let sock = socket_path()
+    match send_socket_cmd(sock, "status") {
+        .Some(st) => {
+            if st == "idle" || st == "recording" || st == "finalizing" {
+                let _ = send_socket_cmd(sock, "toggle")
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
 // =========================================================================
 // Daemon main loop (0% idle CPU, 60 FPS voice overlay while active)
 // =========================================================================

@@ -43,6 +43,18 @@
     <binary>kura-voice</binary>
   </provides>
   <releases>
+    <release version="0.2.0" date="2026-12-26">
+      <description>
+        <p>Reliability, security, and compatibility release.</p>
+        <ul>
+          <li>Added single-instance toggling (--toggle, --new-instance) and incognito --private mode</li>
+          <li>Added SHA-256 verification and pre-swap self-checks for auto-updates with redirect fallback</li>
+          <li>Improved Wayland signal handling, Windows multi-monitor clamping, UIPI elevation detection, and OS reduced-motion support</li>
+          <li>Added SQLite WAL mode with automatic corrupt-database recovery and password-like word learning protection</li>
+          <li>Added resumable voice model downloads, shared kura-voice daemon delegation, and optional kura-voice.service systemd user unit</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-26">
       <description>
         <p>Initial cross-platform release of Kura for Linux Wayland and Windows.</p>

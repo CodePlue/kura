@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:KURA_REPO) { $env:KURA_REPO } else { 'CodePlue/kura' }
 $AppName = 'Kura'
-$AppVersion = '0.1.0'
+$AppVersion = '0.2.0'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Kura'
 $StartMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $UninstallReg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kura'
@@ -39,6 +39,14 @@ function Find-LocalRoot {
 }
 
 try {
+    $Arch = $env:PROCESSOR_ARCHITECTURE
+    if ($Arch -eq 'ARM64') {
+        Write-Warning "Detected ARM64 Windows. Prebuilt Kura releases target x64 (AMD64) and will run via x64 emulation."
+    } elseif ($Arch -and $Arch -ne 'AMD64') {
+        Write-Error "Unsupported CPU architecture '$Arch'. Kura prebuilt Windows releases require 64-bit Windows (AMD64 or ARM64 with x64 emulation)."
+        exit 1
+    }
+
     $SrcRoot = Find-LocalRoot
     if ($SrcRoot) {
         Write-Host "Installing Kura from local directory: $SrcRoot"

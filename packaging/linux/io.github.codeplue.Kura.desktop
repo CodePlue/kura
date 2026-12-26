@@ -12,7 +12,15 @@ Categories=Utility;Accessibility;
 Keywords=keyboard;osk;on-screen;touch;voice;dictation;speech;accessibility;wayland;saddle;
 StartupNotify=false
 StartupWMClass=kura
-Actions=VoiceDaemon;CheckUpdate;
+Actions=Toggle;PrivateMode;VoiceDaemon;CheckUpdate;
+
+[Desktop Action Toggle]
+Name=Toggle Keyboard
+Exec=kura --toggle
+
+[Desktop Action PrivateMode]
+Name=Launch in Private Mode
+Exec=kura --private
 
 [Desktop Action VoiceDaemon]
 Name=Start Voice Dictation Daemon

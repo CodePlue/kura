@@ -8,6 +8,9 @@ priv fn usage() -> str {
     b.push_str("Kura v${osk.platform.APP_VERSION} — Native cross-platform (Wayland & Windows) on-screen keyboard & local voice dictation\n")
     b.push_str("usage: kura [OPTIONS]\n")
     b.push_str("  --version, -V             Print version and exit\n")
+    b.push_str("  --toggle                  Toggle running Kura instance (close if open, else launch)\n")
+    b.push_str("  --new-instance            Allow launching an additional overlapping instance\n")
+    b.push_str("  --private                 Incognito mode: do not load, learn, or save user data\n")
     b.push_str("  --check-update            Check GitHub Releases for a newer version\n")
     b.push_str("  --update                  Download and install the latest GitHub Release\n")
     b.push_str("  --selftest                Run the 81-case headless behavior contract\n")
@@ -259,9 +262,14 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
     let exe_path = if std.os.target() is .Windows {
         osk.win32.current_exe_path()
     } else {
-        match std.os.argv0_bytes() {
-            .Some(b) => try { b.into_str()? } catch { std.Malformed { .. } => "" }
-            .None => ""
+        let resolved = osk.platform.current_exe_path_linux()
+        if !resolved.is_empty() {
+            resolved
+        } else {
+            match std.os.argv0_bytes() {
+                .Some(b) => try { b.into_str()? } catch { std.Malformed { .. } => "" }
+                .None => ""
+            }
         }
     }
     osk.update.cleanup_old_binary(exe_path)
@@ -409,8 +417,22 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         .Some(p) => .Some(p)
         .None => arg_value(args, "--snap")
     }
+    let want_toggle = has_flag(args, "--toggle")
+    let allow_new_instance = has_flag(args, "--new-instance")
     let bench_str = arg_value(args, "--bench-frames")
     let live_overlay = !want_selftest && !want_predict && render_path.is_none() && bench_str.is_none()
+    if live_overlay && (want_toggle || !allow_new_instance) {
+        if std.os.target() is .Windows {
+            if osk.win32.try_toggle_existing_instance() {
+                return 0
+            }
+        } else if std.os.target() is .Linux {
+            let sock = osk.platform.instance_socket_path()
+            if osk.ui_host.send_instance_cmd(sock, "toggle") {
+                return 0
+            }
+        }
+    }
     if live_overlay && (std.os.target() is .Windows) {
         osk.win32.hide_owned_console()
     }
@@ -583,8 +605,10 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
     }
     let chime = load_chime_opt(data_dir, no_chime)
     let theme = arg_value(args, "--theme")
-    let st = osk.state.OskState.new_live(move lang, move chime, move be, theme)
+    let private_mode = has_flag(args, "--private") || std.sys.Env.var("KURA_PRIVATE") == .Some("1")
+    let st = osk.state.OskState.new_live(move lang, move chime, move be, theme, private_mode)
     st.exe_path = exe_path
+    st.single_instance = want_toggle || !allow_new_instance
     if has_flag(args, "--preview") || arg_value(args, "--preview").is_some() {
         let v: u64 = match arg_value(args, "--preview") {
             .Some(s) => try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => osk.preview.DEFAULT_VARIANT, std.Overflow { .. } => osk.preview.DEFAULT_VARIANT }

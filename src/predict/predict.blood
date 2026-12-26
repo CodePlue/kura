@@ -298,6 +298,38 @@ pub fn UserHistory.load_tsv(mut h: UserHistory, data: str) {
     }
 }
 
+priv fn is_secret_symbol(b: u8) -> bool {
+    b == '!' || b == '@' || b == '#' || b == '$' || b == '%' || b == '^'
+        || b == '&' || b == '*' || b == '(' || b == ')' || b == '_' || b == '+'
+        || b == '=' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|'
+        || b == ';' || b == ':' || b == '<' || b == '>' || b == ',' || b == '.'
+        || b == '?' || b == '/' || b == '~'
+}
+
+pub fn is_likely_secret(raw: str) -> bool {
+    if raw.starts_with("ghp_") || raw.starts_with("gho_") || raw.starts_with("ghu_")
+        || raw.starts_with("ghs_") || raw.starts_with("github_pat_")
+        || raw.starts_with("sk-") || raw.starts_with("pk_live_") || raw.starts_with("sk_live_")
+        || raw.starts_with("AIza") || raw.starts_with("xoxb-") || raw.starts_with("xoxp-")
+        || raw.starts_with("AKIA") {
+        return true
+    }
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    let has_sym = false
+    for i in 0..raw.len() {
+        let b = std.text.byte(raw, i)
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+        else if b >= 'a' && b <= 'z' { has_lower = true }
+        else if b >= '0' && b <= '9' { has_digit = true }
+        else if is_secret_symbol(b) { has_sym = true }
+    }
+    if has_digit && has_sym { return true }
+    if raw.len() >= 16 && has_upper && has_lower && has_digit { return true }
+    false
+}
+
 pub fn is_valid_word(w: str) -> bool {
     if w.len() == 0 || w.len() > WORD_LEN { return false }
     let all_alpha = true
@@ -736,8 +768,10 @@ pub fn Predictor.sync_state_from_buffer(mut p: Predictor) {
 
 pub fn Predictor.learn_committed(mut p: Predictor, word: str, accepted: bool) {
     let external = p.external_partial
+    let raw_typed = p.partial.typed.clone()
     p.external_partial = false
-    let allowed = !external && !p.disable_learning && is_valid_word(word) && word.len() < WORD_LEN
+    let secret = is_likely_secret(word) || (!raw_typed.is_empty() && is_likely_secret(raw_typed))
+    let allowed = !external && !secret && !p.disable_learning && is_valid_word(word) && word.len() < WORD_LEN
     if allowed && is_digit_b(std.text.byte(word, 0)) && p.own_words < 2 { allowed = false }
     if allowed {
         let prev: Option<str> = .None
@@ -853,6 +887,7 @@ priv fn Predictor.commit_inner(mut p: Predictor, text: str, display: Option<str>
     }
     let cleaned = Vec.new<str>()
     for part in words_of(text) {
+        if is_likely_secret(part) { p.reset(); return }
         let clean = clean_word(part)
         if !is_valid_word(clean) || clean.len() >= WORD_LEN { p.reset(); return }
         p.learn_committed(clean.clone(), true)
@@ -941,6 +976,7 @@ pub fn Predictor.forget_word(mut p: Predictor, word: str) -> bool {
     removed
 }
 pub fn Predictor.learn_word(mut p: Predictor, word: str, count: u16) -> bool {
+    if is_likely_secret(word) { return false }
     let clean = clean_word(word)
     if !is_valid_word(clean) { return false }
     p.revision += 1
@@ -1438,4 +1474,44 @@ test "predictor basics" {
         q.space()
         assert q.context_prompt() is .None
     }
+}
+
+test "secret detector filters tokens and passwords from learning" {
+    assert is_likely_secret("ghp_1234567890abcdef")
+    assert is_likely_secret("gho_abcdef123456")
+    assert is_likely_secret("ghu_abcdef123456")
+    assert is_likely_secret("ghs_abcdef123456")
+    assert is_likely_secret("github_pat_11AAAAAA")
+    assert is_likely_secret("sk-proj-abc123")
+    assert is_likely_secret("pk_live_abc123")
+    assert is_likely_secret("sk_live_abc123")
+    assert is_likely_secret("AIzaSyFakeKeyValue")
+    assert is_likely_secret("xoxb-12345-abc")
+    assert is_likely_secret("xoxp-12345-abc")
+    assert is_likely_secret("AKIAIOSFODNN7EXAMPLE")
+    assert is_likely_secret("hunter2!")
+    assert is_likely_secret("pass@word99")
+    assert is_likely_secret("AbCdEfGhIjKl1234")
+    assert !is_likely_secret("hello")
+    assert !is_likely_secret("don't")
+    assert !is_likely_secret("supercalifragilistic")
+    assert !is_likely_secret("Supercalifragilistic")
+    assert !is_likely_secret("42")
+    assert !is_likely_secret("item")
+
+    let p = Predictor.new()
+    assert !p.learn_word("ghp_secretToken99", 1)
+    assert !p.learn_word("hunter2!", 1)
+    assert !p.learn_word("AbCdEfGhIjKl1234", 1)
+    assert p.learned_words().is_empty()
+
+    p.commit("sk-liveSecretToken")
+    assert p.learned_words().is_empty()
+    p.commit("AIzaSyFakeKeyValue")
+    assert p.learned_words().is_empty()
+
+    // Typing a mixed-case + digit >= 16 char password and pressing space must not learn it
+    for c in "AbCdEfGhIjKl1234".chars() { p.char(c) }
+    p.space()
+    assert p.learned_words().is_empty()
 }

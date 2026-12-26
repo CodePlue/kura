@@ -41,17 +41,17 @@ priv const GWLP_USERDATA: i32 = -21
 priv const GWL_STYLE: i32 = -16
 priv const ES_PASSWORD: u64 = 0x0020u64
 priv const MONITOR_DEFAULTTOPRIMARY: u32 = 1
+priv const MONITOR_DEFAULTTONEAREST: u32 = 2
 priv const IDC_ARROW: u64 = 32512
 priv const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: i64 = -4
 priv const SPI_GETWORKAREA: u32 = 0x0030
+priv const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042
 
-priv const SM_XVIRTUALSCREEN: i32 = 76
-priv const SM_YVIRTUALSCREEN: i32 = 77
-priv const SM_CXVIRTUALSCREEN: i32 = 78
-priv const SM_CYVIRTUALSCREEN: i32 = 79
 priv const WM_DESTROY: u32 = 0x0002
 priv const WM_CLOSE: u32 = 0x0010
+priv const WM_ENDSESSION: u32 = 0x0016
 priv const WM_MOUSEACTIVATE: u32 = 0x0021
+priv const WM_DISPLAYCHANGE: u32 = 0x007E
 priv const WM_NCHITTEST: u32 = 0x0084
 priv const WM_MOUSEMOVE: u32 = 0x0200
 priv const WM_LBUTTONDOWN: u32 = 0x0201
@@ -62,6 +62,8 @@ priv const WM_MBUTTONDOWN: u32 = 0x0207
 priv const WM_MBUTTONUP: u32 = 0x0208
 priv const WM_MOUSEWHEEL: u32 = 0x020A
 priv const WM_CAPTURECHANGED: u32 = 0x0215
+priv const WM_POWERBROADCAST: u32 = 0x0218
+priv const PBT_APMSUSPEND: u64 = 4
 priv const WM_POINTERUPDATE: u32 = 0x0245
 priv const WM_POINTERDOWN: u32 = 0x0246
 priv const WM_POINTERUP: u32 = 0x0247
@@ -124,7 +126,9 @@ priv const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000u32
 priv const PIPE_ACCESS_DUPLEX: u32 = 0x00000003u32
 priv const PIPE_TYPE_BYTE: u32 = 0x00000000u32
 priv const PIPE_WAIT: u32 = 0x00000000u32
+priv const ERROR_ACCESS_DENIED: u32 = 5
 priv const ERROR_BROKEN_PIPE: u32 = 109
+priv const ERROR_ALREADY_EXISTS: u32 = 183
 priv const ERROR_NO_DATA: u32 = 232
 priv const ERROR_PIPE_CONNECTED: u32 = 535
 priv const ERROR_IO_PENDING: u32 = 997
@@ -615,6 +619,23 @@ priv fn wndproc_inner(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { osk.
         }
         return 0
     }
+    if msg == WM_DISPLAYCHANGE {
+        raw_wr_u32(p, OFF_DPI_DIRTY, 1)
+        return 0
+    }
+    if msg == WM_POWERBROADCAST {
+        if wp == PBT_APMSUSPEND {
+            evbuf_push(buf_addr, 8, 0.0, 0.0, 0.0, 0.0)
+            return 1
+        }
+        return osk.platform.Native.win_def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    if msg == WM_ENDSESSION {
+        if wp != 0 {
+            evbuf_push(buf_addr, 7, 0.0, 0.0, 0.0, 0.0)
+        }
+        return 0
+    }
     if msg == WM_CLOSE || msg == WM_DESTROY {
         evbuf_push(buf_addr, 7, 0.0, 0.0, 0.0, 0.0)
         return 0
@@ -737,6 +758,38 @@ priv fn WinHost.ensure_dib(mut me: WinHost, bw: i32, bh: i32) -> bool needs { os
     true
 }
 
+pub fn clamp_rect_to_bounds(raw_x: i32, raw_y: i32, phys_w: i32, phys_h: i32, work: osk.platform.WinRect) -> (i32, i32) {
+    let max_x = std.num.max(work.right - phys_w, work.left)
+    let max_y = std.num.max(work.bottom - phys_h, work.top)
+    (std.num.clamp(raw_x, work.left, max_x), std.num.clamp(raw_y, work.top, max_y))
+}
+
+pub fn clamp_to_nearest_monitor(raw_x: i32, raw_y: i32, phys_w: i32, phys_h: i32) -> (i32, i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return (raw_x, raw_y) }
+    let cx = raw_x + phys_w / 2
+    let cy = raw_y + phys_h / 2
+    let packed = cx.to_u32().to_u64() | (cy.to_u32().to_u64() << 32)
+    let hmon = osk.platform.Native.win_monitor_from_point(packed, MONITOR_DEFAULTTONEAREST)
+    let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+    let got_info = false
+    if hmon != 0 {
+        let mi = osk.platform.WinMonitorInfo {
+            cb_size: 40,
+            rc_monitor: osk.platform.WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: osk.platform.WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        }
+        if osk.platform.Native.win_get_monitor_info_w(hmon, mut mi) != 0 {
+            work = mi.rc_work
+            got_info = true
+        }
+    }
+    if !got_info {
+        let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
+    }
+    clamp_rect_to_bounds(raw_x, raw_y, phys_w, phys_h, work)
+}
+
 priv fn init_window(
     w: i32,
     h: i32,
@@ -789,16 +842,9 @@ priv fn init_window(
     } else {
         let raw_x = (px.to_f64() * scale).round().to_i32()
         let raw_y = (py.to_f64() * scale).round().to_i32()
-        let vx = osk.platform.Native.win_get_system_metrics(SM_XVIRTUALSCREEN)
-        let vy = osk.platform.Native.win_get_system_metrics(SM_YVIRTUALSCREEN)
-        let vw = osk.platform.Native.win_get_system_metrics(SM_CXVIRTUALSCREEN)
-        let vh = osk.platform.Native.win_get_system_metrics(SM_CYVIRTUALSCREEN)
-        let vr = if vw > 0 { vx + vw } else { 1920 }
-        let vb = if vh > 0 { vy + vh } else { 1080 }
-        let max_x = std.num.max(vr - phys_w, vx)
-        let max_y = std.num.max(vb - phys_h, vy)
-        x = std.num.clamp(raw_x, vx, max_x)
-        y = std.num.clamp(raw_y, vy, max_y)
+        let clamped = clamp_to_nearest_monitor(raw_x, raw_y, phys_w, phys_h)
+        x = clamped.0
+        y = clamped.1
     }
     let _ = osk.platform.Native.win_set_window_pos(
         hwnd, 0, x, y, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE
@@ -871,20 +917,21 @@ pub fn WinHost.set_geometry(mut me: WinHost, px: i32, py: i32, w: i32, h: i32) n
     let scale = me.scale_120.to_f64() / 120.0
     me.width = w
     me.height = h
+    let phys_w = std.num.max((w.to_f64() * scale).round().to_i32(), 1i32)
+    let phys_h = std.num.max((h.to_f64() * scale).round().to_i32(), 1i32)
     if me.anchored_bottom {
         let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
         let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
-        let phys_w = (w.to_f64() * scale).round().to_i32()
-        let phys_h = (h.to_f64() * scale).round().to_i32()
         let phys_mb = (me.margin_bottom.to_f64() * scale).round().to_i32()
         me.pos_x = work.left + ((work.right - work.left) - phys_w) / 2
         me.pos_y = work.bottom - phys_h - phys_mb
     } else {
-        me.pos_x = (px.to_f64() * scale).round().to_i32()
-        me.pos_y = (py.to_f64() * scale).round().to_i32()
+        let raw_x = (px.to_f64() * scale).round().to_i32()
+        let raw_y = (py.to_f64() * scale).round().to_i32()
+        let clamped = clamp_to_nearest_monitor(raw_x, raw_y, phys_w, phys_h)
+        me.pos_x = clamped.0
+        me.pos_y = clamped.1
     }
-    let phys_w = std.num.max((w.to_f64() * scale).round().to_i32(), 1i32)
-    let phys_h = std.num.max((h.to_f64() * scale).round().to_i32(), 1i32)
     let _ = osk.platform.Native.win_set_window_pos(
         me.hwnd, 0, me.pos_x, me.pos_y, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE
     )
@@ -1256,6 +1303,30 @@ pub fn current_exe_path() -> str needs { osk.platform.Native } {
     osk.platform.from_utf16(buf[..len.to_u64()])
 }
 
+pub fn try_toggle_existing_instance() -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return false }
+    let cls = osk.platform.to_utf16_nul("KuraOverlayWindow")
+    let title = osk.platform.to_utf16_nul("Kura")
+    let existing = osk.platform.Native.win_find_window_w(cls.view_of(), title.view_of())
+    if existing != 0 {
+        let _ = osk.platform.Native.win_post_message_w(existing, WM_CLOSE, 0, 0)
+        return true
+    }
+    let mname = osk.platform.to_utf16_nul("Local\\KuraOverlayInstance")
+    let hmutex = osk.platform.Native.win_create_mutex_w(0, 0, mname.view_of())
+    if hmutex != 0 && osk.platform.Native.win_get_last_error() == ERROR_ALREADY_EXISTS {
+        let hwnd = osk.platform.Native.win_find_window_w(cls.view_of(), title.view_of())
+        let _ = osk.platform.Native.win_close_handle(hmutex)
+        if hwnd != 0 {
+            let _ = osk.platform.Native.win_post_message_w(hwnd, WM_CLOSE, 0, 0)
+            return true
+        }
+        return false
+    }
+    // Keep hmutex open until process exit; Windows kernel reclaims it automatically.
+    false
+}
+
 pub fn show_error_dialog(msg: str) needs { osk.platform.Native } {
     if !(std.os.target() is .Windows) { return }
     let wmsg = osk.platform.to_utf16_nul(msg)
@@ -1346,6 +1417,37 @@ priv fn exe_basename_from_path(full: str) -> str {
         return lower[..lower.len() - 4].clone()
     }
     lower
+}
+
+pub fn foreground_hwnd_if_elevated() -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let fg = osk.platform.Native.win_get_foreground_window()
+    if fg == 0 { return 0 }
+    let pid = osk.platform.U32Slot { val: 0 }
+    let _ = osk.platform.Native.win_get_window_thread_process_id(fg, mut pid)
+    if pid.val == 0 { return 0 }
+    let h = osk.platform.Native.win_open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.val)
+    if h == 0 {
+        if osk.platform.Native.win_get_last_error() == ERROR_ACCESS_DENIED {
+            return fg
+        }
+        return 0
+    }
+    let _ = osk.platform.Native.win_close_handle(h)
+    0
+}
+
+pub fn is_foreground_elevated() -> bool needs { osk.platform.Native } {
+    foreground_hwnd_if_elevated() != 0
+}
+
+pub fn os_reduced_motion() -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return false }
+    let enabled = osk.platform.U32Slot { val: 1 }
+    if osk.platform.Native.win_spi_get_bool(SPI_GETCLIENTAREAANIMATION, 0, mut enabled, 0) != 0 {
+        return enabled.val == 0
+    }
+    false
 }
 
 pub fn focused_app_name() -> str needs { osk.platform.Native } {
@@ -1521,4 +1623,10 @@ test "evdev to win32 key mapping covers core keys, modifiers, arrows, media" {
     assert exe_basename_from_path("D:/日本語/エディタ.exe") == "エディタ"
     assert is_edit_class_name("Edit") && is_edit_class_name("RICHEDIT50W")
     assert !is_edit_class_name("Chrome_WidgetWin_1") && !is_edit_class_name("CASCADIA_HOSTING_WINDOW_CLASS")
+
+    // Monitor work-area clamping (including negative coords on secondary left monitor)
+    let left_mon = osk.platform.WinRect { left: -1920, top: 0, right: 0, bottom: 1040 }
+    assert clamp_rect_to_bounds(-2100, 1200, 800, 300, left_mon) == (-1920, 740)
+    assert clamp_rect_to_bounds(-500, 100, 800, 300, left_mon) == (-800, 100)
+    assert clamp_rect_to_bounds(-1500, -50, 800, 300, left_mon) == (-1500, 0)
 }

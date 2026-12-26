@@ -1,6 +1,6 @@
 Package {
     name: "osk"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "osk.cli.main"
     ffi: Ffi {
         symbols: [
@@ -21,6 +21,8 @@ Package {
             "open",
             "write",
             "read",
+            "readlink",
+            "access",
             "ioctl",
             "memfd_create",
             "ftruncate",
@@ -30,6 +32,8 @@ Package {
             "sendmsg",
             "recvmsg",
             "poll",
+            "signalfd",
+            "sigprocmask",
             // Windows Win32, GDI+, WinMM, HID/SetupAPI & WndProc callback
             "osk_win_wndproc",
             "Gdiplus*",
@@ -39,6 +43,8 @@ Package {
             "RegisterClassExW",
             "UnregisterClassW",
             "CreateWindowExW",
+            "FindWindowW",
+            "PostMessageW",
             "DestroyWindow",
             "ShowWindow",
             "MessageBoxW",
@@ -64,6 +70,8 @@ Package {
             "GetClassNameW",
             "GetSystemMetrics",
             "MonitorFromWindow",
+            "MonitorFromPoint",
+            "GetMonitorInfoW",
             "GetNumberOfPhysicalMonitorsFromHMONITOR",
             "GetPhysicalMonitorsFromHMONITOR",
             "GetMonitorBrightness",
@@ -84,6 +92,7 @@ Package {
             "GetConsoleWindow",
             "GetConsoleProcessList",
             "CreateEventW",
+            "CreateMutexW",
             "SetEvent",
             "ResetEvent",
             "WaitForSingleObject",

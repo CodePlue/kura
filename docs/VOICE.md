@@ -14,6 +14,18 @@ kura-voice
 kura-voice.cmd
 ```
 
+When `kura-voice` is running, Kura's top-bar microphone button automatically delegates to the shared daemon so the voice model is only loaded once in RAM.
+
+### Optional systemd User Service (Linux)
+
+The Linux installer ships an optional `kura-voice.service` unit template at `~/.local/share/kura/kura-voice.service`:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp ~/.local/share/kura/kura-voice.service ~/.config/systemd/user/
+systemctl --user enable --now kura-voice.service
+```
+
 Control the running daemon from any hotkey or script:
 
 ```bash

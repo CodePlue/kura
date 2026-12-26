@@ -3,7 +3,7 @@ namespace osk.platform
 pub const APP_NAME: str = "Kura"
 pub const APP_SLUG: str = "kura"
 pub const APP_ID: str = "io.github.codeplue.Kura"
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.2.0"
 pub const GITHUB_REPO: str = "CodePlue/kura"
 
 // Direct FFI surface to system libraries:
@@ -74,6 +74,28 @@ pub struct PollFds3 {
     pub p2: PollFd
 }
 
+@repr(C) @derive(Copy)
+pub struct PollFds4 {
+    pub p0: PollFd
+    pub p1: PollFd
+    pub p2: PollFd
+    pub p3: PollFd
+}
+
+@repr(C) @derive(Copy)
+pub struct PollFds5 {
+    pub p0: PollFd
+    pub p1: PollFd
+    pub p2: PollFd
+    pub p3: PollFd
+    pub p4: PollFd
+}
+
+@repr(C) @derive(Copy)
+pub struct SigSet {
+    pub words: [u64; 16]
+}
+
 // =========================================================================
 // Windows x64 ABI structs (Win32 / GDI+ / WinMM / HID)
 // =========================================================================
@@ -96,6 +118,14 @@ pub struct WinRect {
     pub top: i32
     pub right: i32
     pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinMonitorInfo {
+    pub cb_size: u32
+    pub rc_monitor: WinRect
+    pub rc_work: WinRect
+    pub dw_flags: u32
 }
 
 @repr(C) @derive(Copy)
@@ -319,6 +349,10 @@ pub shareable extern service Native {
     @target(os: "linux")
     fn read_fd(fd: i32, mut buf: [u8]) -> i64 = "read";
     @target(os: "linux")
+    fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], size: u64) -> i64 = "readlink";
+    @target(os: "linux")
+    fn c_access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+    @target(os: "linux")
     fn ioctl_int(fd: i32, req: u64, ...arg: i32) -> i32 = "ioctl";
     @target(os: "linux")
     fn ioctl_uinput_setup(fd: i32, req: u64, ...setup: UinputSetup) -> i32 = "ioctl";
@@ -338,6 +372,14 @@ pub shareable extern service Native {
     fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "recvmsg";
     @target(os: "linux")
     fn poll3(mut fds: PollFds3, nfds: u64, timeout_ms: i32) -> i32 = "poll";
+    @target(os: "linux")
+    fn poll4(mut fds: PollFds4, nfds: u64, timeout_ms: i32) -> i32 = "poll";
+    @target(os: "linux")
+    fn poll5(mut fds: PollFds5, nfds: u64, timeout_ms: i32) -> i32 = "poll";
+    @target(os: "linux")
+    fn signalfd(fd: i32, mask: SigSet, flags: i32) -> i32 = "signalfd";
+    @target(os: "linux")
+    fn sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 = "sigprocmask";
 
     @target(os: "linux")
     fn xkb_context_new(flags: i32) -> u64 = "xkb_context_new";
@@ -583,6 +625,10 @@ pub shareable extern service Native {
     @target(os: "windows")
     fn win_destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
     @target(os: "windows")
+    fn win_find_window_w(@ptr cls: [u16], @ptr title: [u16]) -> u64 = "FindWindowW";
+    @target(os: "windows")
+    fn win_post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW";
+    @target(os: "windows")
     fn win_show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
     @target(os: "windows")
     fn win_message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], utype: u32) -> i32 = "MessageBoxW";
@@ -629,6 +675,8 @@ pub shareable extern service Native {
     @target(os: "windows")
     fn win_system_parameters_info_w(action: u32, param: u32, mut rect: WinRect, win_ini: u32) -> i32 = "SystemParametersInfoW";
     @target(os: "windows")
+    fn win_spi_get_bool(action: u32, param: u32, mut val: U32Slot, win_ini: u32) -> i32 = "SystemParametersInfoW";
+    @target(os: "windows")
     fn win_get_foreground_window() -> u64 = "GetForegroundWindow";
     @target(os: "windows")
     fn win_get_window_thread_process_id(hwnd: u64, mut pid: U32Slot) -> u32 = "GetWindowThreadProcessId";
@@ -640,6 +688,11 @@ pub shareable extern service Native {
     fn win_get_system_metrics(idx: i32) -> i32 = "GetSystemMetrics";
     @target(os: "windows")
     fn win_monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    @target(os: "windows")
+    // POINT is passed by value in RCX on Win64 ABI, so pack (x: i32, y: i32) into u64.
+    fn win_monitor_from_point(pt_packed: u64, flags: u32) -> u64 = "MonitorFromPoint";
+    @target(os: "windows")
+    fn win_get_monitor_info_w(hmon: u64, mut lpmi: WinMonitorInfo) -> i32 = "GetMonitorInfoW";
     @target(os: "windows")
     fn win_get_num_physical_monitors(hmon: u64, mut count: U32Slot) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR";
     @target(os: "windows")
@@ -684,6 +737,8 @@ pub shareable extern service Native {
     fn win_get_console_process_list(@ptr mut pids: [u32], count: u32) -> u32 = "GetConsoleProcessList";
     @target(os: "windows")
     fn win_create_event_w(sec: u64, manual_reset: i32, init_state: i32, name: u64) -> u64 = "CreateEventW";
+    @target(os: "windows")
+    fn win_create_mutex_w(sec: u64, initial_owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
     @target(os: "windows")
     fn win_set_event(h: u64) -> i32 = "SetEvent";
     @target(os: "windows")
@@ -1132,13 +1187,124 @@ pub fn from_utf16(units: [u16]) -> str {
     try { b.into_str()? } catch { std.Malformed { .. } => "" }
 }
 
+pub fn current_exe_path_linux() -> str needs { Native } {
+    if !(std.os.target() is .Linux) { return "" }
+    provide { std.mem.Arena } {
+        let buf = [0u8; 4096]
+        let n = try {
+            let path = std.ffi.CStr.from_str("/proc/self/exe")?
+            Native.readlink(path, mut buf, 4095u64)
+        } catch {
+            std.Malformed { .. } => -1i64
+        }
+        if n <= 0 || n >= 4095 { return "" }
+        let out = std.bytes.Bytes.with_capacity(n.to_u64())
+        out.push_bytes(buf[..n.to_u64()])
+        try { out.into_str()? } catch { std.Malformed { .. } => "" }
+    }
+}
+
+pub fn is_dir_writable(dir: str) -> bool needs { std.sys.Fs, Native } {
+    if dir.is_empty() { return false }
+    if std.os.target() is .Linux {
+        return provide { std.mem.Arena } {
+            try {
+                let cdir = std.ffi.CStr.from_str(dir)?
+                Native.c_access(cdir, 2i32) == 0 // W_OK
+            } catch {
+                std.Malformed { .. } => false
+            }
+        }
+    }
+    let probe = std.path.join(dir, ".kura-write-test")
+    let empty: Vec<u8> = []
+    let ok = try {
+        std.sys.Fs.write(probe, empty)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        let _ = try { std.sys.Fs.remove(probe)? } catch { std.sys.IoError { .. } => {} }
+    }
+    ok
+}
+
+pub fn instance_socket_path() -> str needs { std.sys.Env } {
+    if env_var_compat("KURA_SOCK", "OSK_SOCK") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return std.path.join(t, "kura.sock") }
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return std.path.join(t, "kura.sock") }
+    }
+    "/tmp/kura.sock"
+}
+
+priv const LINUX_SIG_INT: u64 = 2
+priv const LINUX_SIG_TERM: u64 = 15
+priv const LINUX_SIG_BLOCK: i32 = 0
+priv const LINUX_SIG_SETMASK: i32 = 2
+priv const LINUX_SFD_NONBLOCK_CLOEXEC: i32 = 0x00080800i32
+
+pub fn empty_sigset() -> SigSet {
+    SigSet { words: [0u64; 16] }
+}
+
+pub fn term_sigset() -> SigSet {
+    let s = empty_sigset()
+    let i_bit = LINUX_SIG_INT - 1
+    let t_bit = LINUX_SIG_TERM - 1
+    s.words[i_bit / 64] = s.words[i_bit / 64] | (1u64 << (i_bit % 64))
+    s.words[t_bit / 64] = s.words[t_bit / 64] | (1u64 << (t_bit % 64))
+    s
+}
+
+// Block SIGINT/SIGTERM and route them to a nonblocking signalfd so the main
+// event loop can exit cleanly and release held modifiers + instance socket.
+// Call before spawning worker threads so children inherit the blocked mask.
+pub fn open_term_signalfd() -> (i32, SigSet, bool) needs { Native } {
+    if !(std.os.target() is .Linux) { return (-1, empty_sigset(), false) }
+    let mask = term_sigset()
+    let old = empty_sigset()
+    if Native.sigprocmask(LINUX_SIG_BLOCK, mask, mut old) != 0 {
+        return (-1, empty_sigset(), false)
+    }
+    let fd = Native.signalfd(-1, mask, LINUX_SFD_NONBLOCK_CLOEXEC)
+    if fd < 0 {
+        let dummy = empty_sigset()
+        let _ = Native.sigprocmask(LINUX_SIG_SETMASK, old, mut dummy)
+        return (-1, empty_sigset(), false)
+    }
+    (fd, old, true)
+}
+
+pub fn restore_sigmask(old: SigSet) needs { Native } {
+    if !(std.os.target() is .Linux) { return }
+    let dummy = empty_sigset()
+    let _ = Native.sigprocmask(LINUX_SIG_SETMASK, old, mut dummy)
+}
+
 test "platform clock and utf16 roundtrip" {
-    provide { std.sys.Host } {
+    let ts = term_sigset()
+    assert (ts.words[0] & (1u64 << 1)) != 0
+    assert (ts.words[0] & (1u64 << 14)) != 0
+    assert (ts.words[0] & (1u64 << 0)) == 0
+    provide { std.sys.Host, Native } {
         let t0 = now_ms()
         assert t0 > 0
         sleep_ms(1)
         let t1 = now_ms()
         assert t1 >= t0
+        if std.os.target() is .Linux {
+            assert !current_exe_path_linux().is_empty()
+            assert is_dir_writable("/tmp")
+            assert !is_dir_writable("/nonexistent-kura-dir-xyz")
+        }
     }
     let w = to_utf16_nul("osk — héllo 🎤")
     assert w[w.len() - 1] == 0u16

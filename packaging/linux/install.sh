@@ -50,6 +50,15 @@ SRC_ROOT=""
 if SRC_ROOT="$(find_local_root)"; then
     echo "Installing Kura from local directory: $SRC_ROOT"
 else
+    ARCH="$(uname -m)"
+    if [[ "$ARCH" != "x86_64" ]]; then
+        echo "error: prebuilt Kura releases are currently only available for x86_64 (detected: ${ARCH})." >&2
+        echo "To build from source with Blood:" >&2
+        echo "  git clone https://github.com/${REPO}.git && cd kura" >&2
+        echo "  blood build osk.cli.main --release --opt 3 --lto thin -o ./kura" >&2
+        echo "  ./packaging/linux/install.sh" >&2
+        exit 1
+    fi
     echo "Downloading latest Kura release from github.com/${REPO}..."
     TMP_DIR="$(mktemp -d)"
     URL="https://github.com/${REPO}/releases/latest/download/kura-linux-x86_64.tar.gz"
@@ -120,6 +129,14 @@ if [[ -d "$ICON_SRC_DIR" ]]; then
     fi
 fi
 
+# Install optional systemd user unit template for kura-voice
+SERVICE_SRC="${SRC_ROOT}/packaging/linux/kura-voice.service"
+[[ -f "${SRC_ROOT}/kura-voice.service" ]] && SERVICE_SRC="${SRC_ROOT}/kura-voice.service"
+SERVICE_DST="${PREFIX}/share/kura/kura-voice.service"
+if [[ -f "$SERVICE_SRC" ]]; then
+    install -m 644 "$SERVICE_SRC" "$SERVICE_DST"
+fi
+
 # Refresh desktop and icon caches so Kura appears immediately in system searches
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -128,13 +145,35 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 fi
 
+# Runtime shared library check
+if command -v ldd >/dev/null 2>&1; then
+    MISSING_LIBS="$(ldd "${BIN_DIR}/kura" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ' | sed 's/ *$//')"
+    if [[ -n "$MISSING_LIBS" ]]; then
+        echo "" >&2
+        echo "Warning: missing runtime shared libraries: ${MISSING_LIBS}" >&2
+        echo "Install the corresponding system packages for your distro:" >&2
+        echo "  Debian/Ubuntu: sudo apt install libpulse0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libxkbcommon0 libsqlite3-0" >&2
+        echo "  Fedora:        sudo dnf install pulseaudio-libs cairo pango libxkbcommon sqlite-libs" >&2
+        echo "  Arch:          sudo pacman -S libpulse cairo pango libxkbcommon sqlite" >&2
+    fi
+fi
+
 echo ""
 echo "Kura installed successfully!"
 echo "  Binary:   ${BIN_DIR}/kura"
 echo "  Voice:    ${BIN_DIR}/kura-voice"
 echo "  Data:     ${DATA_DIR}"
 echo "  Desktop:  ${APP_DIR}/${APP_ID}.desktop"
+if [[ -f "$SERVICE_DST" ]]; then
+    echo "  Service:  ${SERVICE_DST}"
+    echo "  Autostart voice (optional): mkdir -p ~/.config/systemd/user && cp \"${SERVICE_DST}\" ~/.config/systemd/user/ && systemctl --user enable --now kura-voice.service"
+fi
 echo "  Config:   ${XDG_CONFIG_HOME:-$HOME/.config}/kura"
+
+if [[ -e /dev/uinput && ! -w /dev/uinput ]]; then
+    echo ""
+    echo "Tip: /dev/uinput exists but is not writable; for compositors without virtual-keyboard-v1, grant access via your 'input' group or a udev rule."
+fi
 
 case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;

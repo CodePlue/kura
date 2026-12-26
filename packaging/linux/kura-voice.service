@@ -1,0 +1,13 @@
+[Unit]
+Description=Kura Voice local AI dictation daemon
+After=graphical-session.target pipewire.service pulseaudio.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/kura-voice
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

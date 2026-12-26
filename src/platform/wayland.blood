@@ -1044,29 +1044,43 @@ pub fn WlHost.dispatch_pending(mut me: WlHost) needs { osk.platform.Native, std.
 // Polls display fd plus up to two extra fds (vk_fd, ime_fd).
 // Returns (wl_ok, vk_ready, ime_ready).
 pub fn WlHost.poll(mut me: WlHost, timeout_ms: i32, vk_fd: i32, ime_fd: i32) -> (bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
-    if !(std.os.target() is .Linux) { return (false, false, false) }
-    if me.conn.dead || me.closed { return (false, false, false) }
-    me.dispatch_pending()
-    if me.ev_cursor < me.events.len() { return (true, false, false) }
-    if !me.conn.flush() { return (false, false, false) }
+    let r = me.poll_with_wake(timeout_ms, vk_fd, ime_fd, -1)
+    (r.0, r.1, r.2)
+}
 
-    let pf = osk.platform.PollFds3 {
+pub fn WlHost.poll_with_wake(mut me: WlHost, timeout_ms: i32, vk_fd: i32, ime_fd: i32, wake_fd: i32) -> (bool, bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
+    let r = me.poll_with_wake_and_sig(timeout_ms, vk_fd, ime_fd, wake_fd, -1)
+    (r.0, r.1, r.2, r.3)
+}
+
+pub fn WlHost.poll_with_wake_and_sig(mut me: WlHost, timeout_ms: i32, vk_fd: i32, ime_fd: i32, wake_fd: i32, sig_fd: i32) -> (bool, bool, bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return (false, false, false, false, false) }
+    if me.conn.dead || me.closed { return (false, false, false, false, false) }
+    me.dispatch_pending()
+    if me.ev_cursor < me.events.len() { return (true, false, false, false, false) }
+    if !me.conn.flush() { return (false, false, false, false, false) }
+
+    let pf = osk.platform.PollFds5 {
         p0: osk.platform.PollFd { fd: me.conn.fd, events: POLLIN, revents: 0 },
         p1: osk.platform.PollFd { fd: vk_fd, events: if vk_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
         p2: osk.platform.PollFd { fd: ime_fd, events: if ime_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+        p3: osk.platform.PollFd { fd: wake_fd, events: if wake_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+        p4: osk.platform.PollFd { fd: sig_fd, events: if sig_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
     }
-    let rc = osk.platform.Native.poll3(mut pf, 3, timeout_ms)
-    if rc < 0 { return (true, false, false) }
+    let rc = osk.platform.Native.poll5(mut pf, 5, timeout_ms)
+    if rc < 0 { return (true, false, false, false, false) }
     if (pf.p0.revents & POLLIN) != 0 {
-        if !me.conn.read_nonblocking() { return (false, false, false) }
+        if !me.conn.read_nonblocking() { return (false, false, false, false, false) }
         me.dispatch_pending()
     }
     if (pf.p0.revents & 24) != 0 { // POLLERR(8) | POLLHUP(16)
-        return (false, false, false)
+        return (false, false, false, false, false)
     }
     let vk_r = vk_fd >= 0 && (pf.p1.revents & POLLIN) != 0
     let ime_r = ime_fd >= 0 && (pf.p2.revents & (POLLIN | 24)) != 0
-    (!me.closed && !me.conn.dead, vk_r, ime_r)
+    let wake_r = wake_fd >= 0 && (pf.p3.revents & POLLIN) != 0
+    let sig_r = sig_fd >= 0 && (pf.p4.revents & POLLIN) != 0
+    (!me.closed && !me.conn.dead, vk_r, ime_r, wake_r, sig_r)
 }
 
 pub fn WlHost.destroy(mut me: WlHost) needs { osk.platform.Native, std.Unsafe } {

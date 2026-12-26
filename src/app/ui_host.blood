@@ -73,15 +73,107 @@ priv fn OverlayHost.end_frame(mut me: OverlayHost, anim: bool) needs { osk.platf
     if me.wl.len() > 0 { me.wl[0].end_frame(anim) }
 }
 
-priv fn OverlayHost.poll(mut me: OverlayHost, timeout: i32, vk_fd: i32, ime_fd: i32, win_wake: u64) -> (bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
+priv fn OverlayHost.poll(mut me: OverlayHost, timeout: i32, vk_fd: i32, ime_fd: i32, wake_r: i32, sig_fd: i32, win_wake: u64) -> (bool, bool, bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
     if me.win.len() > 0 {
         let ok = me.win[0].poll(timeout, win_wake)
-        return (ok, false, false)
+        return (ok, false, false, false, false)
     }
     if me.wl.len() > 0 {
-        return me.wl[0].poll(timeout, vk_fd, ime_fd)
+        return me.wl[0].poll_with_wake_and_sig(timeout, vk_fd, ime_fd, wake_r, sig_fd)
     }
-    (false, false, false)
+    (false, false, false, false, false)
+}
+
+priv fn open_wake_pipe() -> (i32, i32) needs { std.sys.Unix } {
+    if !(std.os.target() is .Linux) { return (-1, -1) }
+    let (r_fd, w_fd) = try {
+        std.sys.Unix.pair_nonblocking()?
+    } catch {
+        std.sys.IoError { .. } => return (-1, -1)
+    }
+    (std.os.into_raw(move r_fd), std.os.into_raw(move w_fd))
+}
+
+priv fn wake_drain(wake_r: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) || wake_r < 0 { return }
+    let buf = [0u8; 64]
+    loop {
+        let n = osk.platform.Native.read_fd(wake_r, mut buf)
+        if n <= 0 { break }
+    }
+}
+
+priv fn read_line_trimmed(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let buf = [0u8; 64]
+    let n = try { std.os.read(fd, mut buf)? } catch { std.os.Errno { .. } => 0u64 }
+    if n == 0 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf[0..n])
+    let s = try { b.into_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+priv fn write_reply(fd: std.os.Fd, s: str) needs { std.os.Libc } {
+    let _ = try { std.os.write_all(fd, std.bytes.of_str(s).view_of())? } catch { std.os.Errno { .. } => {} }
+}
+
+pub fn send_instance_cmd(sock_path: str, cmd: str) -> bool needs { std.sys.Unix, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return false }
+    let fd = try { std.sys.Unix.connect(sock_path)? } catch { std.sys.IoError { .. } => return false }
+    let msg = "$cmd\n"
+    let ok = try {
+        std.os.write_all(fd, std.bytes.of_str(msg).view_of())?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if ok {
+        let _ = read_line_trimmed(fd)
+    }
+    std.os.close_quiet(move fd)
+    ok
+}
+
+priv fn instance_listener_loop(
+    sock_path: str,
+    enabled: bool,
+    ready_ch: view std.sync.Channel<bool>,
+    toggle_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    wake: osk.dictate.WakeHandle,
+) needs { std.sys.Fs, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    if !enabled || !(std.os.target() is .Linux) {
+        let _ = ready_ch.send(false)
+        return
+    }
+    let _ = try { std.sys.Fs.remove(sock_path)? } catch { std.sys.IoError { .. } => {} }
+    let listener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 8, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = ready_ch.send(false)
+            return
+        }
+    }
+    let _ = ready_ch.send(true)
+    defer { std.os.close_quiet(move listener) }
+    loop {
+        let client = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let cmd = read_line_trimmed(client)
+        if cmd == "toggle" {
+            toggle_flag.with { a => a.store(true, .Release) }
+            osk.dictate.wake_notify(wake)
+            write_reply(client, "ok\n")
+            std.os.close_quiet(move client)
+        } else if cmd == "quit" {
+            write_reply(client, "ok\n")
+            std.os.close_quiet(move client)
+            break
+        } else if cmd == "ping" {
+            write_reply(client, "ok\n")
+            std.os.close_quiet(move client)
+        } else {
+            write_reply(client, "unknown\n")
+            std.os.close_quiet(move client)
+        }
+    }
 }
 
 priv fn OverlayHost.destroy(mut me: OverlayHost) needs { osk.platform.Native, std.Unsafe } {
@@ -112,7 +204,7 @@ priv fn OverlayHost.initial_logical_pos(me: OverlayHost) -> Option<(f64, f64)> {
     .None
 }
 
-pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc, osk.platform.Native, std.Unsafe } {
+pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.tasks.Tasks, std.os.Libc, osk.platform.Native, std.Unsafe } {
     if std.os.target() is .Windows {
         osk.win32.hide_owned_console()
     }
@@ -150,8 +242,23 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
         state.pos_y = lp.1
     }
     let win_wake: u64 = if std.os.target() is .Windows { osk.win32.wake_create() } else { 0u64 }
+    let wake_pair = open_wake_pipe()
+    let wake_r: i32 = wake_pair.0
+    let wake_w: i32 = wake_pair.1
+    let sig_info = osk.platform.open_term_signalfd()
+    let sig_fd: i32 = sig_info.0
+    let old_sigmask = sig_info.1
+    let has_sigmask = sig_info.2
+    let sock_path = osk.platform.instance_socket_path()
+    let listen_sock = state.single_instance && (std.os.target() is .Linux)
     defer {
         if win_wake != 0 { osk.win32.wake_close(win_wake) }
+        if std.os.target() is .Linux {
+            if wake_r >= 0 { let _ = osk.platform.Native.close_fd(wake_r) }
+            if wake_w >= 0 { let _ = osk.platform.Native.close_fd(wake_w) }
+            if sig_fd >= 0 { let _ = osk.platform.Native.close_fd(sig_fd) }
+            if has_sigmask { osk.platform.restore_sigmask(old_sigmask) }
+        }
         ime.destroy()
         state.shutdown()
         host.destroy()
@@ -161,18 +268,22 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
     let evt_ch = std.sync.Channel.unbounded<osk.dictate.DictEvent>()
     let upd_cmd_ch = std.sync.Channel.unbounded<osk.update.UpdateCmd>()
     let upd_evt_ch = std.sync.Channel.unbounded<osk.update.UpdateEvent>()
+    let inst_ready_ch = std.sync.Channel.unbounded<bool>()
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
     let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
     let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    let toggle_flag = std.sync.Shared.new_atomic<bool>(false)
     let levels_mu = std.sync.Shared.new_mutex<osk.voice.OscState>(osk.voice.OscState.empty())
     defer {
         std.sync.Channel.release(move cmd_ch)
         std.sync.Channel.release(move evt_ch)
         std.sync.Channel.release(move upd_cmd_ch)
         std.sync.Channel.release(move upd_evt_ch)
+        std.sync.Channel.release(move inst_ready_ch)
         std.sync.Shared.release_atomic(move stop_flag)
         std.sync.Shared.release_atomic(move cancel_flag)
         std.sync.Shared.release_atomic(move abort_flag)
+        std.sync.Shared.release_atomic(move toggle_flag)
         std.sync.Shared.release_mutex(move levels_mu)
     }
 
@@ -182,14 +293,17 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
     let auto_dl = osk.dictate.auto_download_enabled()
     let env_stream_ok = osk.platform.env_var_compat("KURA_DICTATE_STREAM", "OSK_DICTATE_STREAM") != .Some("0")
     let env_fillers_ok = osk.platform.env_var_compat("KURA_REMOVE_FILLERS", "OSK_REMOVE_FILLERS") != .Some("0")
-    let _ = cmd_ch.send(.Preload { path: model_path.clone(), auto_download: auto_dl })
-    let wake = osk.dictate.WakeHandle { fd: -1, win: win_wake }
+    if !osk.voice.is_daemon_running() {
+        let _ = cmd_ch.send(.Preload { path: model_path.clone(), auto_download: auto_dl })
+    }
+    let wake = osk.dictate.WakeHandle { fd: wake_w, win: win_wake }
     let upd_env = osk.update.current_env()
     if osk.update.update_check_enabled(state.auto_check_updates) {
         state.update_check_pending = true
         let _ = upd_cmd_ch.send(.Check { env: upd_env.clone() })
     }
 
+    let inst_bound = false
     scope {
         let dict_worker = fork {
             osk.dictate.worker_loop(cmd_ch, evt_ch, stop_flag, cancel_flag, abort_flag, levels_mu, wake)
@@ -197,12 +311,17 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
         let update_worker = fork {
             osk.update.worker_loop(upd_cmd_ch, upd_evt_ch, wake)
         }
+        let inst_worker = fork {
+            instance_listener_loop(sock_path.clone(), listen_sock, inst_ready_ch, toggle_flag, wake)
+        }
+        inst_bound = try { inst_ready_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
 
         let art = osk.summon.Artwork.new()
         let cache = osk.render.RenderCache.new()
         defer { cache.clear(); art.clear() }
         let opening = true
         let win_pw_active = false
+        let win_uipi_warned_hwnd: u64 = 0
         let frame_no: u64 = 0
         let wake_due: Option<u64> = .None
 
@@ -224,6 +343,12 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 }
             }
             let now = osk.platform.now_ms()
+            if (toggle_flag.with { a => a.load(.Acquire) }) {
+                toggle_flag.with { a => a.store(false, .Release) }
+                if state.exit_start_ms.is_none() {
+                    state.begin_exit(now)
+                }
+            }
             // Buffer releases and socket traffic aren't presentation ticks.
             // Input can still draw immediately while a callback is outstanding.
             let due = match wake_due { .Some(t) => now >= t, .None => false }
@@ -323,11 +448,24 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 } else if ev.kind == 7 {
                     state.quit_requested = true
                     break
+                } else if ev.kind == 8 {
+                    state.release_all_held()
                 }
             }
             if state.quit_requested { break }
 
             if button_changed && state.exit_start_ms.is_none() {
+                if std.os.target() is .Windows {
+                    let elev_fg = osk.win32.foreground_hwnd_if_elevated()
+                    if elev_fg != 0 {
+                        if elev_fg != win_uipi_warned_hwnd {
+                            win_uipi_warned_hwnd = elev_fg
+                            state.show_toast("Admin window focused — run Kura as admin to type", osk.platform.now_ms())
+                        }
+                    } else {
+                        win_uipi_warned_hwnd = 0
+                    }
+                }
                 // Present the new suggestion targets on the first press frame.
                 let _ = state.step_animations(osk.platform.now_ms())
             }
@@ -347,38 +485,42 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
             // Flush any dictation command triggered by a button/touch click right away
             let dcmd = state.take_dict_cmd()
             if dcmd == 1 {
-                if std.os.target() is .Linux && ime.unavailable && !state.ime_active {
-                    ime.destroy()
-                    ime = match osk.wayland.WlIme.start() {
-                        .Ok(im) => im
-                        .Err(_) => osk.wayland.WlIme.none()
-                    }
-                }
-                if !delivery.begin(mut ime) {
-                    state.on_dict_blocked(now)
-                    if !state.ime_active { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                if osk.voice.try_toggle_running_daemon() {
+                    state.on_dict_delegated(now)
                 } else {
-                    stop_flag.with { a => a.store(false, .Release) }
-                    cancel_flag.with { a => a.store(false, .Release) }
-                    std.sync.Shared.with_mutex(levels_mu) { mut slot => slot = osk.voice.OscState.empty() }
-                    let profile = match std.sys.Env.var("OSK_VOICE_APP") {
-                        .Some(v) => v.trim().clone()
-                        .None => ""
+                    if std.os.target() is .Linux && ime.unavailable && !state.ime_active {
+                        ime.destroy()
+                        ime = match osk.wayland.WlIme.start() {
+                            .Ok(im) => im
+                            .Err(_) => osk.wayland.WlIme.none()
+                        }
                     }
-                    if profile.is_empty() && (std.os.target() is .Windows) {
-                        profile = osk.win32.focused_app_name()
+                    if !delivery.begin(mut ime) {
+                        state.on_dict_blocked(now)
+                        if !state.ime_active { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                    } else {
+                        stop_flag.with { a => a.store(false, .Release) }
+                        cancel_flag.with { a => a.store(false, .Release) }
+                        std.sync.Shared.with_mutex(levels_mu) { mut slot => slot = osk.voice.OscState.empty() }
+                        let profile = match std.sys.Env.var("OSK_VOICE_APP") {
+                            .Some(v) => v.trim().clone()
+                            .None => ""
+                        }
+                        if profile.is_empty() && (std.os.target() is .Windows) {
+                            profile = osk.win32.focused_app_name()
+                        }
+                        let model_ready = try { std.sys.Fs.exists(model_path)? } catch { std.sys.IoError { .. } => false }
+                        if !model_ready {
+                            state.show_toast("Downloading voice model...", now)
+                        }
+                        let _ = cmd_ch.send(.StartRecord {
+                            model_path: model_path.clone(),
+                            auto_download: auto_dl,
+                            draft: osk.voice_text.load(profile),
+                            streaming: state.stream_dictation && env_stream_ok,
+                            remove_fillers: state.remove_fillers && env_fillers_ok,
+                        })
                     }
-                    let model_ready = try { std.sys.Fs.exists(model_path)? } catch { std.sys.IoError { .. } => false }
-                    if !model_ready {
-                        state.show_toast("Downloading voice model...", now)
-                    }
-                    let _ = cmd_ch.send(.StartRecord {
-                        model_path: model_path.clone(),
-                        auto_download: auto_dl,
-                        draft: osk.voice_text.load(profile),
-                        streaming: state.stream_dictation && env_stream_ok,
-                        remove_fillers: state.remove_fillers && env_fillers_ok,
-                    })
                 }
             } else if dcmd == 2 {
                 if state.dict_cancelled {
@@ -432,8 +574,18 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
             }
             let vk_fd = state.backend.fd()
             let ime_fd: i32 = if !ime.unavailable { ime.conn.fd } else { -1 }
-            let pr = host.poll(timeout, vk_fd, ime_fd, win_wake)
+            let pr = host.poll(timeout, vk_fd, ime_fd, wake_r, sig_fd, win_wake)
             if !pr.0 { break }
+            if pr.4 {
+                if std.os.target() is .Linux && sig_fd >= 0 {
+                    let sbuf = [0u8; 128]
+                    let _ = osk.platform.Native.read_fd(sig_fd, mut sbuf)
+                }
+                state.release_all_held()
+                state.quit_requested = true
+                break
+            }
+            if pr.3 { wake_drain(wake_r) }
             if pr.1 { state.backend.pump() }
             if pr.2 && !ime.unavailable {
                 let evs = ime.pump()
@@ -456,10 +608,20 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
         stop_flag.with { a => a.store(true, .Release) }
         let _ = cmd_ch.send(.Shutdown)
         let _ = upd_cmd_ch.send(.Shutdown)
+        if inst_bound {
+            let _ = send_instance_cmd(sock_path, "quit")
+        }
         let _ = std.tasks.Task.join_ok(move dict_worker)
         let _ = std.tasks.Task.join_ok(move update_worker)
+        let _ = std.tasks.Task.join_ok(move inst_worker)
+        if inst_bound {
+            let _ = try { std.sys.Fs.remove(sock_path)? } catch { std.sys.IoError { .. } => {} }
+        }
     }
     if state.update_relaunch_path is .Some(relaunch) {
+        // Tear down the overlay window before spawning the replacement so the
+        // new instance does not mistake this exiting process for an active one.
+        host.destroy()
         let _ = osk.update.relaunch_binary(relaunch)
     }
     0

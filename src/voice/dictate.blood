@@ -29,6 +29,41 @@ pub fn model_path() -> str needs { std.sys.Env, std.sys.Fs } {
     primary
 }
 
+priv fn run_curl_download(url: str, part: str, quiet: bool, resume: bool) -> bool needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("-L")
+    args.push("--fail")
+    if quiet {
+        args.push("--silent")
+        args.push("--show-error")
+    } else {
+        args.push("--show-error")
+        args.push("--progress-bar")
+    }
+    if resume {
+        args.push("-C")
+        args.push("-")
+    }
+    args.push("-o")
+    args.push(part.clone())
+    args.push(url.clone())
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        stdout: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
+        stderr: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
+        timeout_ns: 0,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
 pub fn download_file(url: str, dest: str, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
     let _ = try {
         let parent = std.path.parent(dest)?
@@ -40,26 +75,20 @@ pub fn download_file(url: str, dest: str, quiet: bool) -> bool needs { std.sys.F
         std.sys.IoError { .. } => {}
     }
     let part = "${dest}.part"
-    let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
-    let args: Vec<str> = if quiet {
-        ["-L", "--fail", "--silent", "--show-error", "-o", part.clone(), url.clone()]
-    } else {
-        ["-L", "--fail", "--show-error", "--progress-bar", "-o", part.clone(), url.clone()]
-    }
-    let cmd = std.sys.Command {
-        program: "curl",
-        args,
-        cwd: "",
-        stdout: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
-        stderr: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
-        timeout_ns: 0,
-    }
-    let ok = try {
-        let _ = std.sys.Process.run(cmd)?
-        true
+    let has_part = try {
+        if std.sys.Fs.exists(part)? {
+            std.sys.Fs.stat(part)?.len > 0
+        } else {
+            false
+        }
     } catch {
         std.sys.IoError { .. } => false
-        std.sys.Nonzero { .. } => false
+    }
+    let ok = run_curl_download(url, part, quiet, has_part)
+    if !ok && has_part {
+        // Stale .part (e.g. HTTP 416 Range Not Satisfiable): drop it and retry once fresh.
+        let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
+        ok = run_curl_download(url, part, quiet, false)
     }
     if ok {
         if std.os.target() is .Windows {
@@ -73,7 +102,6 @@ pub fn download_file(url: str, dest: str, quiet: bool) -> bool needs { std.sys.F
         }
         if moved { return true }
     }
-    let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
     false
 }
 

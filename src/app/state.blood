@@ -496,6 +496,7 @@ pub struct OskState {
     pub update_cmd: i32 // 0=none, 1=install_now
     pub update_relaunch_path: Option<str>
     pub auto_check_updates: bool
+    pub single_instance: bool
     pub exe_path: str
     pub menu_anim: f64
     pub picker_anim: f64
@@ -544,24 +545,41 @@ priv fn compute_initial_size(cfg: osk.config.Config) -> (f64, f64) {
     base
 }
 
+priv fn resolve_reduced_motion() -> bool needs { std.sys.Env, osk.platform.Native } {
+    if osk.platform.env_var_compat("KURA_REDUCED_MOTION", "OSK_REDUCED_MOTION") is .Some(v) {
+        if v == "1" { return true }
+        if v == "0" { return false }
+    }
+    if std.os.target() is .Windows {
+        return osk.win32.os_reduced_motion()
+    }
+    false
+}
+
 pub fn OskState.new_live(
     move lang: osk.language.Language,
     move chime: Option<osk.chime.Model>,
     move backend: osk.backend.Backend,
     theme_override: Option<str>,
+    private_mode: bool,
 ) -> OskState needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, osk.platform.Native, std.Unsafe } {
     let pred = osk.predict.Predictor.new()
-    let persist = try {
-        osk.history.configure_prediction_live(mut pred)?
-        true
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("osk: cannot read learned words, learning disabled")
-            false
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("osk: malformed learned words, learning disabled")
-            false
+    let persist = false
+    if private_mode {
+        pred.set_learning(false)
+    } else {
+        persist = try {
+            osk.history.configure_prediction_live(mut pred)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("osk: cannot read learned words, learning disabled")
+                false
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("osk: malformed learned words, learning disabled")
+                false
+            }
         }
     }
     let cfg = osk.config.load()
@@ -598,7 +616,7 @@ pub fn OskState.new_live(
         toast_msg: .None, toast_until: 0,
         persist_user_data: persist,
         exit_start_ms: .None, exit_t: 0.0,
-        reduced_motion: std.sys.Env.var("OSK_REDUCED_MOTION") == .Some("1"),
+        reduced_motion: resolve_reduced_motion(),
         hover_key: .None, hover_sugg: .None,
         hover_x: -1.0, hover_y: -1.0, pointer_inside: false,
         drag_mode: DRAG_NONE, drag_start_px: 0.0, drag_start_py: 0.0,
@@ -618,7 +636,7 @@ pub fn OskState.new_live(
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
         update_hover: 0.0, update_available: .None, update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
-        auto_check_updates: cfg.auto_check_updates, exe_path: "",
+        auto_check_updates: cfg.auto_check_updates, single_instance: true, exe_path: "",
         menu_anim: 0.0, picker_anim: 0.0, last_picker_slot: 0,
         tog_pred: if cfg.prediction { 1.0 } else { 0.0 },
         tog_tab: if cfg.tab_accepts_prediction { 1.0 } else { 0.0 },
@@ -637,6 +655,9 @@ pub fn OskState.new_live(
         preview: osk.preview.PreviewState.from_env(),
     }
     st.export_key_rects()
+    if private_mode {
+        st.show_toast("Private mode — learning paused", osk.platform.now_ms())
+    }
     st
 }
 
@@ -719,7 +740,7 @@ pub fn OskState.new_ephemeral(
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
         update_hover: 0.0, update_available: .None, update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
-        auto_check_updates: false, exe_path: "",
+        auto_check_updates: false, single_instance: false, exe_path: "",
         menu_anim: if menu_open { 1.0 } else { 0.0 }, picker_anim: 0.0, last_picker_slot: 0,
         tog_pred: 1.0, tog_tab: 1.0, tog_num: 0.0, tog_top: 1.0, tog_stream: 1.0, tog_fillers: 1.0, nav_side_anim: 1.0,
         theme_from_idx: theme_idx, theme_to_idx: theme_idx, theme_blend: 1.0,
@@ -911,6 +932,7 @@ pub fn OskState.set_update_preview(mut me: OskState, version: str) {
         version: if ver.is_empty() { "0.2.0" } else { ver },
         asset_url: "",
         asset_name: "",
+        sums_url: "",
         html_url: "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest",
     })
     me.redraw_needed = true
@@ -923,6 +945,15 @@ pub fn OskState.on_dict_blocked(mut me: OskState, now: u64) {
     me.voice_pill_portal = 0.0
     me.voice_pill_closing = false
     me.show_toast("Dictation blocked in this field", now)
+}
+
+pub fn OskState.on_dict_delegated(mut me: OskState, now: u64) {
+    me.dict_state = .Idle
+    me.voice_pill_visible = false
+    me.voice_pill_fade_ms = 0
+    me.voice_pill_portal = 0.0
+    me.voice_pill_closing = false
+    me.show_toast("Voice toggled via kura-voice", now)
 }
 
 pub fn OskState.on_dict_started(mut me: OskState, ok: bool, now: u64) needs { osk.platform.Native, std.Unsafe } {
@@ -1912,6 +1943,10 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     // 3. Top bar controls
     if !me.nav_edit_mode && !me.menu_open && geom.update_btn.contains(px, py) {
         if me.update_available is .Some(info) && !me.update_downloading {
+            if !me.exe_path.is_empty() && !osk.update.can_self_update(me.exe_path) {
+                me.show_toast("Read-only install — update via package manager", now)
+                return
+            }
             me.update_downloading = true
             me.update_cmd = 1
             me.show_toast("Updating to v${info.version}...", now)
@@ -2356,12 +2391,16 @@ pub fn OskState.poll_timers(mut me: OskState, now: u64) -> bool needs { std.sys.
     changed
 }
 
-pub fn OskState.shutdown(mut me: OskState) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
-    me.save_history()
-    me.save_config()
+pub fn OskState.release_all_held(mut me: OskState) needs { osk.platform.Native, std.Unsafe } {
     let rec = osk.typekey.KeyRec.new()
     let _ = me.ctl.release_held(mut rec)
     me.backend.flush_rec(mut rec)
+}
+
+pub fn OskState.shutdown(mut me: OskState) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    me.save_history()
+    me.save_config()
+    me.release_all_held()
     me.backend.destroy()
 }
 
@@ -2660,5 +2699,23 @@ test "keyboard voice pill stays visible through finalizing and closes smoothly t
         }
         assert !st.voice_pill_visible && st.voice_pill_portal == 0.0
         assert st.mic_armed_anim < 0.004 && !st.has_active_animations()
+    }
+}
+
+test "release_all_held clears active modifiers and on_dict_delegated resets state" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.press_key(300, 1000)
+        let _ = st.poll_timers(1300)
+        assert st.ctl.mods.shift_active()
+        st.release_all_held()
+        assert !st.ctl.mods.shift_active()
+
+        st.on_mic(1100)
+        assert st.voice_pill_visible && !(st.dict_state is .Idle)
+        st.on_dict_delegated(1110)
+        assert (st.dict_state is .Idle) && !st.voice_pill_visible
+        assert st.toast_msg == .Some("Voice toggled via kura-voice")
     }
 }

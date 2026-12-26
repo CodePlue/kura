@@ -9,6 +9,7 @@ pub struct ReleaseInfo {
     pub version: str
     pub asset_url: str
     pub asset_name: str
+    pub sums_url: str
     pub html_url: str
 }
 
@@ -132,6 +133,7 @@ pub fn parse_latest_release_json(bytes: [u8], is_windows: bool) -> Option<Releas
     let best_score: i32 = 0
     let best_name = ""
     let best_url = ""
+    let sums_url = ""
     let _ = try {
         if c.get_field("assets")? is .Some(arr) {
             let cur = arr
@@ -146,6 +148,10 @@ pub fn parse_latest_release_json(bytes: [u8], is_windows: bool) -> Option<Releas
                         .None => ""
                     }
                     if !aname.is_empty() && !aurl.is_empty() {
+                        let low_name = std.text.ascii_lower_str(aname)
+                        if low_name == "sha256sums.txt" || low_name == "sha256sums" {
+                            sums_url = aurl.clone()
+                        }
                         let sc = asset_score(aname, is_windows)
                         if sc > best_score {
                             best_score = sc
@@ -165,8 +171,199 @@ pub fn parse_latest_release_json(bytes: [u8], is_windows: bool) -> Option<Releas
         version: ver,
         asset_url: best_url,
         asset_name: best_name,
+        sums_url,
         html_url,
     })
+}
+
+pub fn parse_release_redirect_url(raw_url: str, is_windows: bool) -> Option<ReleaseInfo> {
+    let eff = raw_url.trim()
+    let marker = "/releases/tag/"
+    let pos = match try { eff.find(marker)? } catch { std.NotFound { .. } => return .None } {
+        p => p
+    }
+    let after = eff[pos + marker.len()..].clone()
+    let tag_end = after.len()
+    let bs: [u8] = after
+    for i in 0..bs.len() {
+        if bs[i] == '/' || bs[i] == '?' || bs[i] == '#' {
+            tag_end = i
+            break
+        }
+    }
+    let tag = after[..tag_end].trim().clone()
+    if tag.is_empty() { return .None }
+    let ver = normalize_version(tag)
+    if ver.is_empty() { return .None }
+    let asset_name = if is_windows { "kura-windows-x86_64.exe" } else { "kura-linux-x86_64.tar.gz" }
+    let base = "https://github.com/${osk.platform.GITHUB_REPO}/releases/download/$tag"
+    .Some(ReleaseInfo {
+        version: ver,
+        asset_url: "$base/$asset_name",
+        asset_name,
+        sums_url: "$base/SHA256SUMS.txt",
+        html_url: eff.clone(),
+    })
+}
+
+// Pure-Blood FIPS 180-4 SHA-256 implementation (zero external deps / subprocesses)
+priv fn u32_add(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn u32_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    let digits = "0123456789abcdef"
+    let ds: [u8] = digits
+    b.push_byte(ds[((v >> 4) & 0xF).to_u64()])
+    b.push_byte(ds[(v & 0xF).to_u64()])
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg_len = data.len()
+    let bit_len = msg_len * 8u64
+    let pad_len = msg_len + 1 + ((55u64 + 64u64 - (msg_len % 64u64)) % 64u64) + 8u64
+    // Build padded message stream chunk-by-chunk without copying large binaries!
+    let total_blocks = pad_len / 64u64
+    let w = [0u32; 64]
+    let blk = [0u8; 64]
+    for bi in 0..total_blocks {
+        let base = bi * 64u64
+        for j in 0..64u64 {
+            let idx = base + j
+            if idx < msg_len {
+                blk[j] = data[idx]
+            } else if idx == msg_len {
+                blk[j] = 0x80u8
+            } else if idx >= pad_len - 8u64 {
+                let shift = (pad_len - 1u64 - idx) * 8u64
+                blk[j] = ((bit_len >> shift) & 0xFFu64).to_u8()
+            } else {
+                blk[j] = 0u8
+            }
+        }
+        for i in 0..16u64 {
+            let off = i * 4u64
+            w[i] = (blk[off].to_u32() << 24)
+                | (blk[off + 1].to_u32() << 16)
+                | (blk[off + 2].to_u32() << 8)
+                | blk[off + 3].to_u32()
+        }
+        for i in 16..64u64 {
+            let x0 = w[i - 15]
+            let s0 = u32_rotr(x0, 7) ^ u32_rotr(x0, 18) ^ (x0 >> 3)
+            let x1 = w[i - 2]
+            let s1 = u32_rotr(x1, 17) ^ u32_rotr(x1, 19) ^ (x1 >> 10)
+            w[i] = u32_add(u32_add(w[i - 16], s0), u32_add(w[i - 7], s1))
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0..64u64 {
+            let S1 = u32_rotr(e, 6) ^ u32_rotr(e, 11) ^ u32_rotr(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let temp1 = u32_add(u32_add(u32_add(h, S1), u32_add(ch, k[i])), w[i])
+            let S0 = u32_rotr(a, 2) ^ u32_rotr(a, 13) ^ u32_rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = u32_add(S0, maj)
+            h = g
+            g = f
+            f = e
+            e = u32_add(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = u32_add(temp1, temp2)
+        }
+        h0 = u32_add(h0, a)
+        h1 = u32_add(h1, b)
+        h2 = u32_add(h2, c)
+        h3 = u32_add(h3, d)
+        h4 = u32_add(h4, e)
+        h5 = u32_add(h5, f)
+        h6 = u32_add(h6, g)
+        h7 = u32_add(h7, h)
+    }
+
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..8u64 {
+        let v = words[i]
+        push_hex_byte(mut out, ((v >> 24) & 0xFF).to_u8())
+        push_hex_byte(mut out, ((v >> 16) & 0xFF).to_u8())
+        push_hex_byte(mut out, ((v >> 8) & 0xFF).to_u8())
+        push_hex_byte(mut out, (v & 0xFF).to_u8())
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_ascii_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() != 64 { return false }
+    for i in 0..64u64 {
+        if !is_ascii_hex(bs[i]) { return false }
+    }
+    true
+}
+
+pub fn parse_sha256sums(sums_bytes: [u8], filename: str) -> Option<str> {
+    let raw_s = std.bytes.Bytes.with_capacity(sums_bytes.len())
+    raw_s.push_bytes(sums_bytes)
+    let text = try { raw_s.into_str()? } catch { std.Malformed { .. } => return .None }
+    let target = filename.trim()
+    if target.is_empty() { return .None }
+    let lines = text.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() < 66 { continue }
+        let hash = line[..64].clone()
+        if !is_valid_sha256_hex(hash) { continue }
+        let sep = line.byte(64)
+        if sep != ' ' && sep != '\t' { continue }
+        let rest = line[65..].trim()
+        if rest.starts_with("*") { rest = rest[1..].trim() }
+        if rest.starts_with("./") { rest = rest[2..].clone() }
+        if rest == target {
+            return .Some(std.text.ascii_lower_str(hash))
+        }
+    }
+    .None
+}
+
+pub fn cache_bust_url(url: str, nonce: u64) -> str {
+    let sep = if url.contains("?") { "&" } else { "?" }
+    "${url}${sep}t=$nonce"
 }
 
 pub fn update_check_enabled(cfg_enabled: bool) -> bool needs { std.sys.Env } {
@@ -220,7 +417,28 @@ priv fn download_url(url: str, dest: str, timeout_s: str, is_api: bool) -> bool 
     run_linux_sh(cmd)
 }
 
-pub fn check_latest_with_env(env: UpdateEnv) -> Option<ReleaseInfo> needs { std.sys.Fs, osk.platform.Native } {
+priv fn check_latest_redirect_fallback(cache_dir: str) -> Option<ReleaseInfo> needs { std.sys.Fs, osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return .None }
+    let tmp_url = std.path.join(cache_dir, "latest-url.txt")
+    let _ = try {
+        let parent = std.path.parent(tmp_url)?
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    } catch {
+        std.NotFound { .. } => {}
+        std.sys.IoError { .. } => {}
+    }
+    let _ = try { std.sys.Fs.remove(tmp_url)? } catch { std.sys.IoError { .. } => {} }
+    let latest_page = "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest"
+    let ua = sh_quote("User-Agent: Kura/${osk.platform.APP_VERSION}")
+    let cmd = "curl -fsSLI --max-time 8 -H ${ua} -o /dev/null -w '%{url_effective}' ${sh_quote(latest_page)} > ${sh_quote(tmp_url)} 2>/dev/null"
+    if !run_linux_sh(cmd) { return .None }
+    let raw = try { std.sys.Fs.read(tmp_url)? } catch { std.sys.IoError { .. } => return .None }
+    let _ = try { std.sys.Fs.remove(tmp_url)? } catch { std.sys.IoError { .. } => {} }
+    let eff = try { raw.into_str()? } catch { std.Malformed { .. } => return .None }
+    parse_release_redirect_url(eff, false)
+}
+
+pub fn check_latest_with_env(env: UpdateEnv) -> Option<ReleaseInfo> needs { std.sys.Fs, std.sys.Clock, osk.platform.Native } {
     if !env.mock_version.is_empty() {
         let ver = normalize_version(env.mock_version)
         if is_newer(ver, osk.platform.APP_VERSION) {
@@ -229,16 +447,30 @@ pub fn check_latest_with_env(env: UpdateEnv) -> Option<ReleaseInfo> needs { std.
                 version: ver,
                 asset_url: env.mock_url.clone(),
                 asset_name: mock_name,
+                sums_url: "",
                 html_url: "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest",
             })
         }
         return .None
     }
     let tmp = std.path.join(env.cache_dir, "latest-release.json")
-    if !download_url(env.api_url, tmp, "8", true) { return .None }
-    let bytes = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => return .None }
-    let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
-    let info = match parse_latest_release_json(bytes.view_of(), std.os.target() is .Windows) {
+    let fetch_url = if std.os.target() is .Windows {
+        cache_bust_url(env.api_url, osk.platform.now_ms())
+    } else {
+        env.api_url.clone()
+    }
+    let info_opt: Option<ReleaseInfo> = .None
+    if download_url(fetch_url, tmp, "8", true) {
+        let bytes = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+        if bytes.len() > 0 {
+            info_opt = parse_latest_release_json(bytes.view_of(), std.os.target() is .Windows)
+        }
+    }
+    if info_opt.is_none() && (std.os.target() is .Linux) && env.api_url.contains("api.github.com/repos/") {
+        info_opt = check_latest_redirect_fallback(env.cache_dir)
+    }
+    let info = match info_opt {
         .Some(r) => r
         .None => return .None
     }
@@ -249,8 +481,18 @@ pub fn check_latest_with_env(env: UpdateEnv) -> Option<ReleaseInfo> needs { std.
     }
 }
 
-pub fn check_latest() -> Option<ReleaseInfo> needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+pub fn check_latest() -> Option<ReleaseInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, osk.platform.Native } {
     check_latest_with_env(current_env())
+}
+
+pub fn can_self_update(exe_path: str) -> bool needs { std.sys.Fs, osk.platform.Native } {
+    if exe_path.is_empty() { return false }
+    if exe_path.starts_with("/nix/store/") || exe_path.contains("/nix/store/") {
+        return false
+    }
+    let parent = parent_dir_str(exe_path)
+    if parent.is_empty() { return false }
+    osk.platform.is_dir_writable(parent)
 }
 
 priv fn parent_dir_str(p: str) -> str {
@@ -316,9 +558,16 @@ priv fn chmod_exec(path: str) needs { osk.platform.Native } {
 pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str, data_dir: str) -> Result<str, str> needs { std.sys.Fs, osk.platform.Native } {
     if info.asset_url.is_empty() { return .Err("No release asset URL available") }
     if exe_path.is_empty() { return .Err("Cannot determine executable path") }
+    if !can_self_update(exe_path) {
+        return .Err("Read-only install — update via package manager")
+    }
 
+    let is_win = std.os.target() is .Windows
     let stage = std.path.join(cache_dir, "update-stage")
     let extract_dir = std.path.join(stage, "extract")
+    if !is_win {
+        let _ = run_linux_sh("rm -rf ${sh_quote(extract_dir)}")
+    }
     let _ = try { std.sys.Fs.make_dir_all(extract_dir)? } catch { std.sys.IoError { .. } => return .Err("Cannot create update cache directory") }
 
     let archive = std.path.join(stage, info.asset_name)
@@ -326,7 +575,40 @@ pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str
         return .Err("Download failed")
     }
 
-    let is_win = std.os.target() is .Windows
+    // Verify SHA-256 against release SHA256SUMS.txt when available
+    if !info.sums_url.is_empty() {
+        let sums_path = std.path.join(stage, "SHA256SUMS.txt")
+        if !download_url(info.sums_url, sums_path, "30", false) {
+            let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Failed to download SHA256SUMS.txt")
+        }
+        let sums_bytes = try { std.sys.Fs.read(sums_path)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+                return .Err("Failed to read SHA256SUMS.txt")
+            }
+        }
+        let _ = try { std.sys.Fs.remove(sums_path)? } catch { std.sys.IoError { .. } => {} }
+        let expected = match parse_sha256sums(sums_bytes.view_of(), info.asset_name) {
+            .Some(h) => h
+            .None => {
+                let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+                return .Err("Checksum missing for ${info.asset_name}")
+            }
+        }
+        let arch_bytes = try { std.sys.Fs.read(archive)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+                return .Err("Cannot read downloaded archive for verification")
+            }
+        }
+        let actual = sha256_hex(arch_bytes.view_of())
+        if actual != expected {
+            let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("SHA-256 checksum mismatch")
+        }
+    }
+
     let low = std.text.ascii_lower_str(info.asset_name)
     let new_bin = archive.clone()
     let extracted_data = ""
@@ -377,6 +659,11 @@ pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str
         }
     } else {
         chmod_exec(staged_target)
+        // Pre-swap self-check: never replace a working binary with one that fails --version
+        if !run_linux_sh("${sh_quote(staged_target)} --version >/dev/null 2>&1") {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Downloaded binary failed self-check (--version)")
+        }
         let swapped = try { std.sys.Fs.rename(staged_target, exe_path)?; true } catch { std.sys.IoError { .. } => false }
         if !swapped {
             let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
@@ -415,7 +702,7 @@ pub fn worker_loop(
     cmd_ch: view std.sync.Channel<UpdateCmd>,
     evt_ch: view std.sync.Channel<UpdateEvent>,
     wake: osk.dictate.WakeHandle,
-) needs { std.sys.Fs, osk.platform.Native } {
+) needs { std.sys.Fs, std.sys.Clock, osk.platform.Native } {
     loop {
         let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move cmd {
@@ -467,6 +754,7 @@ test "semver parsing and GitHub release asset selection" {
             assert r.version == "0.2.0"
             assert r.asset_name == "kura-linux-x86_64.tar.gz"
             assert r.asset_url == "https://example.com/kura-linux-x86_64.tar.gz"
+            assert r.sums_url == "https://example.com/SHA256SUMS.txt"
         }
         .None => assert false
     }
@@ -475,7 +763,36 @@ test "semver parsing and GitHub release asset selection" {
             assert r.version == "0.2.0"
             assert r.asset_name == "kura-windows-x86_64.exe"
             assert r.asset_url == "https://example.com/kura-windows-x86_64.exe"
+            assert r.sums_url == "https://example.com/SHA256SUMS.txt"
         }
         .None => assert false
     }
+    match parse_release_redirect_url("https://github.com/CodePlue/kura/releases/tag/v0.3.1\n", false) {
+        .Some(r) => {
+            assert r.version == "0.3.1"
+            assert r.asset_name == "kura-linux-x86_64.tar.gz"
+            assert r.asset_url == "https://github.com/CodePlue/kura/releases/download/v0.3.1/kura-linux-x86_64.tar.gz"
+            assert r.sums_url == "https://github.com/CodePlue/kura/releases/download/v0.3.1/SHA256SUMS.txt"
+        }
+        .None => assert false
+    }
+    assert parse_release_redirect_url("https://github.com/CodePlue/kura/releases", false) is .None
+    assert cache_bust_url("https://api.github.com/repos/CodePlue/kura/releases/latest", 42) == "https://api.github.com/repos/CodePlue/kura/releases/latest?t=42"
+    assert cache_bust_url("https://example.com/r?a=1", 99) == "https://example.com/r?a=1&t=99"
+}
+
+test "sha256 NIST vectors and SHA256SUMS parser" {
+    let empty = std.bytes.of_str("")
+    assert sha256_hex(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = std.bytes.of_str("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let multi = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert sha256_hex(multi.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let sums = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855  kura-linux-x86_64.tar.gz\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *./kura-windows-x86_64.exe\nnotahash  bad.bin\n"
+    let sraw = std.bytes.of_str(sums)
+    assert parse_sha256sums(sraw.view_of(), "kura-linux-x86_64.tar.gz") == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert parse_sha256sums(sraw.view_of(), "kura-windows-x86_64.exe") == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert parse_sha256sums(sraw.view_of(), "bad.bin") is .None
+    assert parse_sha256sums(sraw.view_of(), "missing.tar.gz") is .None
 }

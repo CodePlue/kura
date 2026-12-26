@@ -1,0 +1,135 @@
+name: Verify Release Installers
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify (leave empty for latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  verify-checksums:
+    name: Verify Release SHA-256 Checksums
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release artifacts and verify SHA256SUMS.txt
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          mkdir -p /tmp/release-check
+          cd /tmp/release-check
+          if [[ -n "$TAG" ]]; then
+            BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          else
+            BASE="https://github.com/${{ github.repository }}/releases/latest/download"
+          fi
+          for f in SHA256SUMS.txt kura-linux-x86_64.tar.gz kura-windows-x86_64.zip kura-windows-x86_64.exe; do
+            curl -fsSL "${BASE}/${f}" -o "$f"
+          done
+          sha256sum -c SHA256SUMS.txt
+
+  smoke-linux:
+    name: Linux Installer Smoke Test (${{ matrix.os }})
+    needs: verify-checksums
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            experimental: false
+          - os: ubuntu-22.04
+            experimental: true
+    steps:
+      - name: Checkout installer scripts
+        uses: actions/checkout@v4
+
+      - name: Install Linux runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libpulse0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 \
+            libxkbcommon0 libsqlite3-0 desktop-file-utils file
+
+      - name: Run remote one-line installer from GitHub Releases
+        run: |
+          # Run installer from /tmp so it downloads the live release tarball instead of local files
+          cp packaging/linux/install.sh /tmp/install.sh
+          cp packaging/linux/uninstall.sh /tmp/uninstall.sh
+          cd /tmp
+          KURA_REPO="${{ github.repository }}" bash /tmp/install.sh
+
+      - name: Verify installed binary, selftest, render & desktop entry
+        run: |
+          "$HOME/.local/bin/kura" --version
+          "$HOME/.local/bin/kura" --selftest
+          "$HOME/.local/bin/kura" --predict hel
+          "$HOME/.local/bin/kura" --check-update
+          "$HOME/.local/bin/kura" --render /tmp/kura-smoke.png --typed hel --scale 2
+          file /tmp/kura-smoke.png | grep -q "PNG image data"
+          desktop-file-validate "$HOME/.local/share/applications/io.github.codeplue.Kura.desktop"
+          test -f "$HOME/.local/share/kura/kura-voice.service"
+
+      - name: Verify clean uninstall
+        run: |
+          PURGE=1 bash /tmp/uninstall.sh
+          test ! -e "$HOME/.local/bin/kura"
+          test ! -e "$HOME/.local/share/applications/io.github.codeplue.Kura.desktop"
+
+  smoke-windows:
+    name: Windows Installer Smoke Test (Windows 11)
+    needs: verify-checksums
+    runs-on: windows-latest
+    steps:
+      - name: Checkout installer scripts
+        uses: actions/checkout@v4
+
+      - name: Run remote Windows installer from GitHub Releases
+        shell: powershell
+        run: |
+          Copy-Item packaging/windows/install.ps1 $env:TEMP\install.ps1
+          Set-Location $env:TEMP
+          $env:KURA_REPO = "${{ github.repository }}"
+          & $env:TEMP\install.ps1
+
+      - name: Verify installed kura.exe, selftest, render, shortcuts & registry
+        shell: powershell
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\Kura\kura.exe"
+          if (-not (Test-Path $exe)) { throw "kura.exe not found at $exe" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+          & $exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "--selftest failed" }
+          & $exe --predict hel
+          if ($LASTEXITCODE -ne 0) { throw "--predict failed" }
+          & $exe --check-update
+          if ($LASTEXITCODE -ne 0) { throw "--check-update failed" }
+
+          $png = Join-Path $env:TEMP "kura-win-smoke.png"
+          & $exe --render $png --typed hel --scale 2
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $png) -or (Get-Item $png).Length -lt 5000) {
+            throw "Windows headless PNG render failed"
+          }
+
+          $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+          if (-not (Test-Path (Join-Path $startMenu "Kura.lnk"))) { throw "Missing Kura.lnk" }
+          if (-not (Test-Path (Join-Path $startMenu "Kura Voice.lnk"))) { throw "Missing Kura Voice.lnk" }
+          $reg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kura"
+          if ($reg.DisplayName -ne "Kura") { throw "Unexpected Uninstall DisplayName: $($reg.DisplayName)" }
+          Write-Host "Verified Windows install v$($reg.DisplayVersion) cleanly."
+
+      - name: Verify clean uninstall
+        shell: powershell
+        run: |
+          $uninst = Join-Path $env:LOCALAPPDATA "Programs\Kura\uninstall.ps1"
+          & $uninst -Purge
+          if (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Kura\kura.exe")) { throw "kura.exe still present after uninstall" }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kura") { throw "Uninstall registry key still present" }

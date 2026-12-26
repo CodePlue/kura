@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-linux:
+    name: Metadata, Scripts & Hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install validation tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream shellcheck
+
+      - name: Validate FreeDesktop & AppStream metadata
+        run: |
+          desktop-file-validate packaging/linux/io.github.codeplue.Kura.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.codeplue.Kura.metainfo.xml
+
+      - name: Lint shell scripts
+        run: |
+          for f in \
+            packaging/linux/install.sh \
+            packaging/linux/uninstall.sh \
+            bin/kura-voice \
+            scripts/build-windows.sh \
+            scripts/package-release.sh; do
+            bash -n "$f"
+            shellcheck -S warning "$f"
+          done
+
+      - name: Verify version consistency across manifests
+        run: |
+          python3 - <<'PY'
+          import re, xml.etree.ElementTree as ET
+
+          plat = re.search(r'APP_VERSION:\s*str\s*=\s*"([^"]+)"', open("src/platform/platform.blood").read()).group(1)
+          pkg  = re.search(r'version:\s*"([^"]+)"', open("package.blood").read()).group(1)
+          ps1  = re.search(r"\$AppVersion\s*=\s*'([^']+)'", open("packaging/windows/install.ps1").read()).group(1)
+          meta = ET.parse("packaging/linux/io.github.codeplue.Kura.metainfo.xml").find("./releases/release").attrib["version"]
+
+          versions = {"platform.blood": plat, "package.blood": pkg, "install.ps1": ps1, "metainfo.xml": meta}
+          print("Detected versions:", versions)
+          assert len(set(versions.values())) == 1, f"Version mismatch: {versions}"
+          PY
+
+      - name: Check for PII or hardcoded local paths
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          files = subprocess.check_output(["git", "ls-files"]).decode().splitlines()
+          skip = {"data/words.txt", "data/proper-names.txt", "data/everyday.txt", "data/fivegram.tsv"}
+          patterns = [
+              ("home_path", re.compile(r"/home/[a-zA-Z0-9_-]+")),
+              ("local_vendor", re.compile(r"\.\./\.\./\.\./vendor")),
+              ("email", re.compile(r"[a-zA-Z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud|proton)\.[a-z]{2,}", re.I)),
+          ]
+          hits = []
+          for f in files:
+              if f in skip or not os.path.isfile(f):
+                  continue
+              if f.endswith((".png", ".ico", ".bin", ".jpg", ".gz", ".zip")):
+                  continue
+              txt = open(f, "r", encoding="utf-8", errors="ignore").read()
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  for name, pat in patterns:
+                      if pat.search(line):
+                          hits.append(f"{f}:{lineno} [{name}] {line.strip()[:120]}")
+          if hits:
+              print("\n".join(hits))
+              raise SystemExit(f"Found {len(hits)} PII / hardcoded path hit(s)")
+          print(f"Scanned {len(files)} tracked files: 0 PII / hardcoded path hits.")
+          PY
+
+      - name: Verify docs and README asset links
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          missing = []
+          # Check docs/index.html relative assets
+          html = open("docs/index.html").read()
+          for m in re.findall(r'(?:src|href)="(assets/[^"]+)"', html):
+              p = os.path.join("docs", m)
+              if not os.path.isfile(p):
+                  missing.append(p)
+          # Check README.md relative images and local markdown links
+          md = open("README.md").read()
+          for m in re.findall(r'(?:src="|\]\()((?:assets|docs|packaging|scripts)/[^")\s]+|LICENSE)', md):
+              if not os.path.exists(m):
+                  missing.append(m)
+          if missing:
+              raise SystemExit(f"Missing referenced files: {missing}")
+          print("All docs/ and README.md asset links verified.")
+          PY
+
+  lint-windows:
+    name: PowerShell Installer Syntax
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          foreach ($file in @("packaging/windows/install.ps1", "packaging/windows/uninstall.ps1")) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+            Write-Host "OK: $file"
+          }

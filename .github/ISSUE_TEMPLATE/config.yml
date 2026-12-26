@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Kura Landing Page & Install Guide
+    url: https://codeplue.github.io/kura/
+    about: Quick installers, screenshots, and standard app paths
+  - name: Latest Releases
+    url: https://github.com/CodePlue/kura/releases/latest
+    about: Prebuilt Linux & Windows binaries and release notes

@@ -248,14 +248,14 @@
   <main class="wrap">
     <section class="hero">
       <img class="hero-icon" src="assets/kura-icon.png" alt="Kura App Icon">
-      <div class="pill">Wayland &amp; Windows &middot; Native Blood Binary &middot; Local AI</div>
+      <div class="pill"><span id="verBadge">v0.2.0</span> &middot; Wayland &amp; Windows &middot; Native Binary &middot; Local AI</div>
       <h1><span class="grad">The saddle between rider and machine.</span></h1>
       <p class="lead">
         Kura is a tactile, zero-runtime native on-screen keyboard and local AI voice dictation overlay.
-        Zero Electron, zero cloud telemetry, 0% idle CPU, and one-click auto-updates.
+        Zero Electron, zero cloud telemetry, 0% idle CPU, and SHA-256 verified one-click auto-updates.
       </p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/CodePlue/kura/releases/latest">Download Latest Release</a>
+        <a class="btn btn-primary" id="dlBtn" href="https://github.com/CodePlue/kura/releases/latest">Download v0.2.0</a>
         <a class="btn" href="https://github.com/CodePlue/kura">View Source on GitHub</a>
       </div>
 
@@ -438,6 +438,19 @@
         document.getElementById('shotCap').textContent = s.cap;
       });
     });
+
+    fetch('https://api.github.com/repos/CodePlue/kura/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' }
+    })
+      .then(r => r.ok ? r.json() : null)
+      .then(rel => {
+        if (!rel || !rel.tag_name) return;
+        document.getElementById('verBadge').textContent = rel.tag_name;
+        const dl = document.getElementById('dlBtn');
+        dl.textContent = 'Download ' + rel.tag_name;
+        if (rel.html_url) dl.href = rel.html_url;
+      })
+      .catch(() => {});
   </script>
 </body>
 </html>

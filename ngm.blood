@@ -1,0 +1,139 @@
+namespace osk.ngm
+
+pub const TOPK_B: u64 = 5
+pub const TOPK_T: u64 = 3
+pub const EMPTY: u16 = 0xFFFF
+
+@derive(Copy)
+pub struct Bigram {
+    pub ctx: u16
+    pub next: [u16; 5]
+}
+
+@derive(Copy)
+pub struct Trigram {
+    pub ab: u32
+    pub next: [u16; 3]
+}
+
+pub struct Model {
+    pub words: Vec<str>
+    pub id: Map<str, u16>
+    pub bigrams: Vec<Bigram>
+    pub trigrams: Vec<Trigram>
+}
+
+pub fn Model.empty() -> Model {
+    Model {
+        words: Vec.new<str>(),
+        id: Map.new<str, u16>(),
+        bigrams: Vec.new<Bigram>(),
+        trigrams: Vec.new<Trigram>(),
+    }
+}
+
+pub fn Model.load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let d = std.sys.Fs.read(path)?
+    if d.len() < 18 || d[0] != 'O' || d[1] != 'S' || d[2] != 'N' || d[3] != 'G' {
+        fail std.Malformed { at: 0 }
+    }
+    let p: u64 = 4
+    let version = std.bytes.load_u16_le(d, p)
+    p += 2
+    if version != 1 { fail std.Malformed { at: 0 } }
+    let vocab_size = std.bytes.load_u32_le(d, p).to_u64()
+    p += 4
+    let n_bg = std.bytes.load_u32_le(d, p).to_u64()
+    p += 4
+    let n_tg = std.bytes.load_u32_le(d, p).to_u64()
+    p += 4
+    let words = Vec.with_capacity<str>(vocab_size)
+    let id = Map.new<str, u16>()
+    for i in 0..vocab_size {
+        let len = d[p].to_u64()
+        p += 1
+        let raw = d[p..p + len]
+        let s = std.text.from_utf8_slice(raw)?
+        p += len
+        id.insert(s.clone(), i.to_u16())
+        words.push(s)
+    }
+    let bigrams = Vec.with_capacity<Bigram>(n_bg)
+    for _ in 0..n_bg {
+        let ctx = std.bytes.load_u16_le(d, p)
+        p += 2
+        let next = [0u16; 5]
+        for k in 0..5u64 {
+            next[k] = std.bytes.load_u16_le(d, p)
+            p += 2
+        }
+        bigrams.push(Bigram { ctx, next })
+    }
+    let trigrams = Vec.with_capacity<Trigram>(n_tg)
+    for _ in 0..n_tg {
+        let a = std.bytes.load_u16_le(d, p)
+        p += 2
+        let b = std.bytes.load_u16_le(d, p)
+        p += 2
+        let next = [0u16; 3]
+        for k in 0..3u64 {
+            next[k] = std.bytes.load_u16_le(d, p)
+            p += 2
+        }
+        let ab = (a.to_u32() << 16) | b.to_u32()
+        trigrams.push(Trigram { ab, next })
+    }
+    Model { words, id, bigrams, trigrams }
+}
+
+pub fn Model.id_of(me: Model, w: str) -> Option<u16> {
+    me.id.lookup(w)
+}
+pub fn Model.len(me: Model) -> u64 { me.words.len() }
+pub fn Model.word(me: Model, id: u16) -> Option<str> {
+    let i = id.to_u64()
+    if i < me.words.len() { .Some(me.words[i].clone()) } else { .None }
+}
+pub fn Model.top(me: Model) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = if me.words.len() < TOPK_B { me.words.len() } else { TOPK_B }
+    for i in 0..n { out.push(me.words[i].clone()) }
+    out
+}
+pub fn Model.bigram(me: Model, ctx: u16) -> Option<[u16; 5]> {
+    let lo: u64 = 0
+    let hi = me.bigrams.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = me.bigrams[mid].ctx
+        if c == ctx { return .Some(me.bigrams[mid].next) }
+        if c < ctx { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+pub fn Model.trigram(me: Model, a: u16, b: u16) -> Option<[u16; 3]> {
+    let key = (a.to_u32() << 16) | b.to_u32()
+    let lo: u64 = 0
+    let hi = me.trigrams.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = me.trigrams[mid].ab
+        if k == key { return .Some(me.trigrams[mid].next) }
+        if k < key { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+test "load embedded ngram model" {
+    provide { std.sys.Host } {
+        let m = Model.load("data/ngm.bin")?
+        assert m.len() > 1000
+        assert m.id_of("i") is .Some(_)
+        assert m.id_of("don't") is .Some(_)
+        assert m.id_of("adn") is .None
+        let i = m.id_of("i") ?? 0
+        let dont = m.id_of("don't") ?? 0
+        assert m.bigram(i) is .Some(_)
+        assert m.trigram(i, dont) is .Some(_)
+    }
+}

@@ -1,0 +1,143 @@
+namespace osk.events
+
+@derive(Copy, Eq)
+pub struct OskEvent {
+    pub code: u16
+    pub press: bool
+}
+
+@derive(Copy, Eq)
+pub enum TapError {
+    TooSmall
+}
+
+/// Build the press/release sequence for tapping a tap key.
+pub fn tap_events(k: osk.key.TapKey, casing: osk.mods.Casing, sticky: osk.mods.StickyMods, mut out: [OskEvent]) -> Result<u64, TapError> {
+    let mods = sticky.codes()
+    let nd: u64 = (if mods[0].is_some() { 1u64 } else { 0 })
+        + (if mods[1].is_some() { 1u64 } else { 0 })
+        + (if mods[2].is_some() { 1u64 } else { 0 })
+    let need_shift = if k.is_letter() { casing.letter_upper() } else { casing.symbol_shift() }
+    let needed = (nd + (if need_shift { 1u64 } else { 0 })) * 2 + 2
+    if out.len() < needed { return .Err(.TooSmall) }
+    let idx: u64 = 0
+    for m in mods {
+        if m is .Some(code) {
+            out[idx] = OskEvent { code, press: true }
+            idx += 1
+        }
+    }
+    if need_shift {
+        out[idx] = OskEvent { code: osk.key.KEY_LEFTSHIFT, press: true }
+        idx += 1
+    }
+    out[idx] = OskEvent { code: k.code(), press: true }
+    idx += 1
+    out[idx] = OskEvent { code: k.code(), press: false }
+    idx += 1
+    if need_shift {
+        out[idx] = OskEvent { code: osk.key.KEY_LEFTSHIFT, press: false }
+        idx += 1
+    }
+    let backwards = [mods[2], mods[1], mods[0]]
+    for m in backwards {
+        if m is .Some(code) {
+            out[idx] = OskEvent { code, press: false }
+            idx += 1
+        }
+    }
+    .Ok(idx)
+}
+
+pub fn sticky_presses(sticky: osk.mods.StickyMods) -> [u16; 3] {
+    let codes = [0u16; 3]
+    let mods = sticky.codes()
+    let slot: u64 = 0
+    for m in mods {
+        if m is .Some(c) {
+            if slot < 3 { codes[slot] = c }
+            slot += 1
+        }
+    }
+    codes
+}
+
+/// Remainder of word after partial with casing and trailing space.
+pub fn complete_word(word: str, partial: str, casing: osk.mods.Casing, mut out: [u32]) -> Option<u64> {
+    if !word.starts_with(partial) { return .None }
+    let rem: str = ""
+    let chars = word[partial.len()..].chars()
+    let i: u64 = 0
+    for c in chars {
+        let cp0: u32 = c
+        let cp = cp0
+        if cp >= 'a' && cp <= 'z' {
+            let upper = if i == 0 { casing.letter_upper() } else { casing.caps }
+            if upper { cp -= 32 }
+        }
+        rem.push_scalar(cp)
+        i += 1
+    }
+    let total = i + 1
+    if out.len() < total { return .None }
+    let slot: u64 = 0
+    for c in rem.chars() {
+        let u: u32 = c
+        out[slot] = u
+        slot += 1
+    }
+    out[slot] = ' '
+    .Some(total)
+}
+
+/// Edit turning typed partial into word: (backspaces, chars to type).
+pub fn replace_word(word: str, partial: str, typed: str, casing: osk.mods.Casing, mut out: [u32]) -> Option<(u64, u64)> {
+    if word.starts_with(partial) {
+        let n = complete_word(word, partial, casing, mut out) ?? 0
+        if n == 0 && !(word == partial) { return .None }
+        return .Some((0, n))
+    }
+    let keep: u64 = 0
+    let pi: u64 = 0
+    let pvec = Vec.new<u32>()
+    for c in partial.chars() {
+        let u: u32 = c
+        pvec.push(u)
+    }
+    for c in word.chars() {
+        if pi < pvec.len() && c == pvec[pi] { keep += 1; pi += 1 } else { break }
+    }
+    let erase = pvec.len() - keep
+    let tvec = Vec.new<u32>()
+    for c in typed.chars() {
+        let u: u32 = c
+        tvec.push(u)
+    }
+    let letters: u64 = 0
+    let caps: u64 = 0
+    for c in typed.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            letters += 1
+            if c >= 'A' && c <= 'Z' { caps += 1 }
+        }
+    }
+    let all_caps = letters >= 2 && caps == letters
+    let rest: Vec<u32> = []
+    let wi: u64 = 0
+    for c in word.chars() {
+        if wi >= keep {
+            let cp0: u32 = c
+            let cp = cp0
+            let upper = all_caps || (wi < tvec.len() && tvec[wi] >= 'A' && tvec[wi] <= 'Z')
+            if upper && cp >= 'a' && cp <= 'z' { cp -= 32 }
+            rest.push(cp)
+        }
+        wi += 1
+    }
+    rest.push(' ')
+    if out.len() < rest.len() { return .None }
+    for i in 0..rest.len() {
+        out[i] = rest[i]
+    }
+    .Some((erase, rest.len()))
+}

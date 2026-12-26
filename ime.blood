@@ -1,0 +1,112 @@
+// bandage-ignore-file test-only-definition -- Protocol constants are exercised by IME parser tests.
+namespace osk.ime
+
+// Opt-in zwp_input_method_v2 surrounding-text and password/private-field parser.
+// Fail-closed: unknown/missing/sensitive content types suppress learning & context.
+
+pub const MAX_SURROUNDING_BYTES: u64 = 512
+
+// zwp_text_input_v3 content_hint bitflags
+pub const HINT_NONE: u32 = 0x0
+pub const HINT_HIDDEN_TEXT: u32 = 0x40
+pub const HINT_SENSITIVE_DATA: u32 = 0x80
+
+// zwp_text_input_v3 content_purpose values
+pub const PURPOSE_NORMAL: u32 = 0
+pub const PURPOSE_PASSWORD: u32 = 8
+pub const PURPOSE_PIN: u32 = 9
+pub const PURPOSE_TERMINAL: u32 = 13
+
+pub struct FieldUpdate {
+    pub before: Option<str>
+    pub private: bool
+    pub changed: bool
+}
+
+pub enum PollEvent {
+    None
+    Update { update: FieldUpdate }
+    Unavailable
+}
+
+pub fn is_private_content_type(has_ct: bool, hint: u32, purpose: u32) -> bool {
+    if !has_ct { return true }
+    if (hint & (HINT_SENSITIVE_DATA | HINT_HIDDEN_TEXT)) != 0 { return true }
+    purpose == PURPOSE_PASSWORD || purpose == PURPOSE_PIN || purpose == PURPOSE_TERMINAL
+}
+
+// Dictation input blocking: fail-open on missing optional content_type (protocol default is normal)
+// and allow terminals, while strictly blocking explicit password/PIN/sensitive fields.
+pub fn is_dictation_blocked_content_type(has_ct: bool, hint: u32, purpose: u32) -> bool {
+    if !has_ct { return false }
+    if (hint & (HINT_SENSITIVE_DATA | HINT_HIDDEN_TEXT)) != 0 { return true }
+    purpose == PURPOSE_PASSWORD || purpose == PURPOSE_PIN
+}
+
+priv fn is_alnum(cp: u32) -> bool {
+    (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')
+        || (cp >= 0xC0 && cp <= 0x24F)
+}
+
+// Extract the safe cursor prefix from surrounding_text.
+// Returns (before, unsafe_or_selection).
+pub fn parse_surrounding(text: str, cursor: u32, anchor: u32, private: bool) -> (Option<str>, bool) {
+    let end = cursor.to_u64()
+    let bad_boundary = end > text.len() || !text.is_char_boundary(end)
+    let mid_word = false
+    if !bad_boundary && end < text.len() {
+        let dec = std.text.decode_char(text, end)
+        if is_alnum(dec.c) { mid_word = true }
+    }
+    let selection = cursor != anchor || bad_boundary || mid_word
+    if private || selection {
+        return (.None, selection)
+    }
+    let start = if end > MAX_SURROUNDING_BYTES {
+        let raw_start = end - MAX_SURROUNDING_BYTES
+        // Advance to next char boundary (ceil_char_boundary)
+        let s = raw_start
+        while s < end && !text.is_char_boundary(s) { s += 1 }
+        s
+    } else {
+        0u64
+    }
+    (.Some(text[start..end].clone()), false)
+}
+
+test "ime content type and surrounding text safety" {
+    assert !is_private_content_type(true, HINT_NONE, PURPOSE_NORMAL)
+    assert is_private_content_type(true, HINT_SENSITIVE_DATA, PURPOSE_NORMAL)
+    assert is_private_content_type(true, HINT_HIDDEN_TEXT, PURPOSE_NORMAL)
+    assert is_private_content_type(true, HINT_NONE, PURPOSE_PASSWORD)
+    assert is_private_content_type(true, HINT_NONE, PURPOSE_PIN)
+    assert is_private_content_type(true, HINT_NONE, PURPOSE_TERMINAL)
+    assert is_private_content_type(false, HINT_NONE, PURPOSE_NORMAL)
+    assert !is_dictation_blocked_content_type(false, HINT_NONE, PURPOSE_NORMAL)
+    assert !is_dictation_blocked_content_type(true, HINT_NONE, PURPOSE_TERMINAL)
+    assert is_dictation_blocked_content_type(true, HINT_NONE, PURPOSE_PASSWORD)
+    assert is_dictation_blocked_content_type(true, HINT_NONE, PURPOSE_PIN)
+    assert is_dictation_blocked_content_type(true, HINT_SENSITIVE_DATA, PURPOSE_NORMAL)
+    assert is_dictation_blocked_content_type(true, HINT_HIDDEN_TEXT, PURPOSE_NORMAL)
+
+    let r1 = parse_surrounding("hello wor", 9, 9, false)
+    assert r1.0 == .Some("hello wor") && !r1.1
+    let r2 = parse_surrounding("hello world", 5, 9, false)
+    assert r2.0 is .None && r2.1
+    let r3 = parse_surrounding("hello", 3, 3, false)
+    assert r3.0 is .None && r3.1
+    let r4 = parse_surrounding("secret", 6, 6, true)
+    assert r4.0 is .None && !r4.1
+
+    // 600 bytes of multibyte UTF-8 truncates on a valid char boundary
+    let long = ""
+    for _ in 0..300u64 { long.push("é") }
+    let r5 = parse_surrounding(long, long.len().to_u32(), long.len().to_u32(), false)
+    assert !r5.1
+    if r5.0 is .Some(b) {
+        assert b.len() <= MAX_SURROUNDING_BYTES
+        assert b.len() >= MAX_SURROUNDING_BYTES - 2
+    } else {
+        assert false
+    }
+}

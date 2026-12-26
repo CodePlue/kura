@@ -1,0 +1,344 @@
+namespace osk.infer_format
+
+// Zero-copy weight & tokenizer loaders for pure-Blood ASR/LLM inference:
+// 1. GGUF v2 / v3 (`GGUF` — Cohere Transcribe 2 / Nano GGUF, SmolLM2, etc.)
+// 2. Hugging Face Safetensors (`.safetensors`)
+
+pub const MAGIC_GGUF: u32 = 0x46554747
+
+// =========================================================================
+// GGUF v2 / v3 zero-copy loader
+// =========================================================================
+
+priv const GGUF_TYPE_UINT8: u32 = 0
+priv const GGUF_TYPE_INT8: u32 = 1
+priv const GGUF_TYPE_UINT16: u32 = 2
+priv const GGUF_TYPE_INT16: u32 = 3
+priv const GGUF_TYPE_UINT32: u32 = 4
+priv const GGUF_TYPE_INT32: u32 = 5
+priv const GGUF_TYPE_FLOAT32: u32 = 6
+priv const GGUF_TYPE_BOOL: u32 = 7
+priv const GGUF_TYPE_STRING: u32 = 8
+priv const GGUF_TYPE_ARRAY: u32 = 9
+priv const GGUF_TYPE_UINT64: u32 = 10
+priv const GGUF_TYPE_INT64: u32 = 11
+priv const GGUF_TYPE_FLOAT64: u32 = 12
+
+pub struct GgufFile {
+    pub map: std.ReadMap
+    pub version: u32
+    pub meta_u64: Map<str, u64>
+    pub meta_f32: Map<str, f32>
+    pub meta_str: Map<str, str>
+    pub tokens: Vec<str>
+    pub merges: Vec<str>
+    pub tensors: Map<str, osk.infer_ops.TensorDesc>
+}
+
+priv fn gguf_read_str(data: [u8], mut pos: u64) -> Option<str> {
+    if pos + 8 > data.len() { return .None }
+    let len = std.bytes.load_u64_le(data, pos)
+    pos += 8
+    if pos + len > data.len() { return .None }
+    let s = try { std.text.from_utf8_slice(data[pos..(pos + len)])? } catch { std.Malformed { .. } => "" }
+    pos += len
+    .Some(s)
+}
+
+priv fn gguf_skip_scalar(data: [u8], mut pos: u64, ty: u32) -> bool {
+    if ty == GGUF_TYPE_UINT8 || ty == GGUF_TYPE_INT8 || ty == GGUF_TYPE_BOOL {
+        if pos + 1 > data.len() { return false }
+        pos += 1; return true
+    }
+    if ty == GGUF_TYPE_UINT16 || ty == GGUF_TYPE_INT16 {
+        if pos + 2 > data.len() { return false }
+        pos += 2; return true
+    }
+    if ty == GGUF_TYPE_UINT32 || ty == GGUF_TYPE_INT32 || ty == GGUF_TYPE_FLOAT32 {
+        if pos + 4 > data.len() { return false }
+        pos += 4; return true
+    }
+    if ty == GGUF_TYPE_UINT64 || ty == GGUF_TYPE_INT64 || ty == GGUF_TYPE_FLOAT64 {
+        if pos + 8 > data.len() { return false }
+        pos += 8; return true
+    }
+    if ty == GGUF_TYPE_STRING {
+        return gguf_read_str(data, mut pos).is_some()
+    }
+    false
+}
+
+pub fn load_gguf_from_map(move map: std.ReadMap) -> Result<GgufFile, str> {
+    let data = map.view_of()
+    if data.len() < 24 {
+        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+        return .Err("gguf file too short")
+    }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != MAGIC_GGUF {
+        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+        return .Err("bad GGUF magic")
+    }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version < 2 || version > 3 {
+        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+        return .Err("unsupported GGUF version")
+    }
+    let n_tensors = std.bytes.load_u64_le(data, 8)
+    let n_kv = std.bytes.load_u64_le(data, 16)
+    let pos: u64 = 24
+
+    let meta_u64 = Map.new<str, u64>()
+    let meta_f32 = Map.new<str, f32>()
+    let meta_str = Map.new<str, str>()
+    let tokens = Vec.new<str>()
+    let merges = Vec.new<str>()
+
+    for _ in 0..n_kv {
+        let key = match gguf_read_str(data, mut pos) {
+            .Some(k) => k
+            .None => {
+                let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+                return .Err("truncated GGUF metadata key")
+            }
+        }
+        if pos + 4 > data.len() {
+            let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+            return .Err("truncated GGUF metadata type")
+        }
+        let vtype = std.bytes.load_u32_le(data, pos)
+        pos += 4
+        if vtype == GGUF_TYPE_UINT8 || vtype == GGUF_TYPE_BOOL {
+            meta_u64.insert(move key, data[pos].to_u64()); pos += 1
+        } else if vtype == GGUF_TYPE_INT8 {
+            meta_u64.insert(move key, data[pos].to_u64()); pos += 1
+        } else if vtype == GGUF_TYPE_UINT16 || vtype == GGUF_TYPE_INT16 {
+            meta_u64.insert(move key, std.bytes.load_u16_le(data, pos).to_u64()); pos += 2
+        } else if vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 {
+            meta_u64.insert(move key, std.bytes.load_u32_le(data, pos).to_u64()); pos += 4
+        } else if vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 {
+            meta_u64.insert(move key, std.bytes.load_u64_le(data, pos)); pos += 8
+        } else if vtype == GGUF_TYPE_FLOAT32 {
+            meta_f32.insert(move key, osk.infer_ops.load_f32_le(data, pos)); pos += 4
+        } else if vtype == GGUF_TYPE_FLOAT64 {
+            pos += 8
+        } else if vtype == GGUF_TYPE_STRING {
+            if gguf_read_str(data, mut pos) is .Some(val) {
+                meta_str.insert(move key, move val)
+            }
+        } else if vtype == GGUF_TYPE_ARRAY {
+            if pos + 12 > data.len() {
+                let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+                return .Err("truncated GGUF array")
+            }
+            let etype = std.bytes.load_u32_le(data, pos)
+            let count = std.bytes.load_u64_le(data, pos + 4)
+            pos += 12
+            let want_tokens = key == "tokenizer.ggml.tokens" && etype == GGUF_TYPE_STRING
+            let want_merges = key == "tokenizer.ggml.merges" && etype == GGUF_TYPE_STRING
+            for _ in 0..count {
+                if want_tokens {
+                    if gguf_read_str(data, mut pos) is .Some(tok) { tokens.push(move tok) }
+                } else if want_merges {
+                    if gguf_read_str(data, mut pos) is .Some(m) { merges.push(move m) }
+                } else {
+                    if !gguf_skip_scalar(data, mut pos, etype) {
+                        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+                        return .Err("truncated GGUF array element")
+                    }
+                }
+            }
+        } else {
+            let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+            return .Err("unknown GGUF metadata type")
+        }
+    }
+
+    // Read tensor directory (offsets relative to aligned tensor data section)
+    let raw_names = Vec.with_capacity<str>(n_tensors)
+    let raw_descs = Vec.with_capacity<osk.infer_ops.TensorDesc>(n_tensors)
+    for _ in 0..n_tensors {
+        let name = match gguf_read_str(data, mut pos) {
+            .Some(s) => s
+            .None => {
+                let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+                return .Err("truncated GGUF tensor name")
+            }
+        }
+        if pos + 4 > data.len() {
+            let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+            return .Err("truncated GGUF tensor dims")
+        }
+        let n_dims = std.bytes.load_u32_le(data, pos)
+        pos += 4
+        let d0: u64 = 1
+        let d1: u64 = 1
+        let d2: u64 = 1
+        let d3: u64 = 1
+        if n_dims >= 1 { d0 = std.bytes.load_u64_le(data, pos) }
+        if n_dims >= 2 { d1 = std.bytes.load_u64_le(data, pos + 8) }
+        if n_dims >= 3 { d2 = std.bytes.load_u64_le(data, pos + 16) }
+        if n_dims >= 4 { d3 = std.bytes.load_u64_le(data, pos + 24) }
+        pos += n_dims.to_u64() * 8
+        let dtype = std.bytes.load_u32_le(data, pos)
+        let rel_off = std.bytes.load_u64_le(data, pos + 4)
+        pos += 12
+        raw_names.push(move name)
+        raw_descs.push(osk.infer_ops.TensorDesc { offset: rel_off, n_dims, d0, d1, d2, d3, dtype })
+    }
+
+    let align = meta_u64.lookup("general.alignment") ?? 32u64
+    let data_base = if align > 0 { ((pos + align - 1) / align) * align } else { pos }
+    let tensors = Map.new<str, osk.infer_ops.TensorDesc>()
+    for i in 0..raw_names.len() {
+        let d = raw_descs[i]
+        let abs_desc = osk.infer_ops.TensorDesc {
+            offset: data_base + d.offset,
+            n_dims: d.n_dims, d0: d.d0, d1: d.d1, d2: d.d2, d3: d.d3, dtype: d.dtype,
+        }
+        tensors.insert(raw_names[i].clone(), abs_desc)
+    }
+    .Ok(GgufFile { map, version, meta_u64, meta_f32, meta_str, tokens, merges, tensors })
+}
+
+pub fn load_gguf(path: str) -> Result<GgufFile, str> needs { std.os.Libc } {
+    let map = try { std.os.mmap_ro(path)? } catch {
+        std.os.Errno { .. } => return .Err("cannot mmap $path")
+    }
+    load_gguf_from_map(move map)
+}
+
+// =========================================================================
+// Hugging Face Safetensors zero-copy loader
+// =========================================================================
+
+pub struct SafetensorsFile {
+    pub map: std.ReadMap
+    pub tensors: Map<str, osk.infer_ops.TensorDesc>
+}
+
+pub fn load_safetensors_from_map(move map: std.ReadMap) -> Result<SafetensorsFile, str> {
+    let data = map.view_of()
+    if data.len() < 8 {
+        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+        return .Err("safetensors too short")
+    }
+    let hdr_len = std.bytes.load_u64_le(data, 0)
+    if 8 + hdr_len > data.len() {
+        let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+        return .Err("truncated safetensors header")
+    }
+    let hdr_str = try { std.text.from_utf8_slice(data[8..(8 + hdr_len)])? } catch {
+        std.Malformed { .. } => {
+            let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+            return .Err("malformed safetensors JSON")
+        }
+    }
+    let root = try { std.json.decode<std.json.Value>(hdr_str)? } catch {
+        std.json.Bad { .. } => {
+            let _ = try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} }
+            return .Err("invalid safetensors JSON")
+        }
+    }
+    let data_base = 8 + hdr_len
+    let tensors = Map.new<str, osk.infer_ops.TensorDesc>()
+    if root is .Object { keys, values } {
+        let nk = keys.len()
+        for ki in 0..nk {
+            let name = keys[ki]
+            if name == "__metadata__" { continue }
+            let val = values[ki]
+            let dtype_s = match val.get_view("dtype") {
+                .Some(dv) => dv.as_str() ?? ""
+                .None => ""
+            }
+            let dtype: u32 = if dtype_s == "F32" { osk.infer_ops.DTYPE_F32 }
+                else if dtype_s == "F16" { osk.infer_ops.DTYPE_F16 }
+                else if dtype_s == "BF16" { osk.infer_ops.DTYPE_BF16 }
+                else { 999u32 }
+            if dtype != 999u32 {
+                let start_off: u64 = 0
+                if val.get_view("data_offsets") is .Some(ov) {
+                    if ov.at_view(0) is .Some(o0) {
+                        start_off = o0.as_u64() ?? 0
+                    }
+                }
+                // Reverse PyTorch row-major [outer..inner] -> GGML [d0=inner..outer]
+                let dims = Vec.new<u64>()
+                if val.get_view("shape") is .Some(.List { items }) {
+                    for si in 0..items.len() {
+                        if items[si].as_u64() is .Some(dv) { dims.push(dv) }
+                    }
+                }
+                let nd = dims.len().to_u32()
+                let d0: u64 = if dims.len() >= 1 { dims[dims.len() - 1] } else { 1 }
+                let d1: u64 = if dims.len() >= 2 { dims[dims.len() - 2] } else { 1 }
+                let d2: u64 = if dims.len() >= 3 { dims[dims.len() - 3] } else { 1 }
+                let d3: u64 = if dims.len() >= 4 { dims[dims.len() - 4] } else { 1 }
+                tensors.insert(name.clone(), osk.infer_ops.TensorDesc {
+                    offset: data_base + start_off, n_dims: nd, d0, d1, d2, d3, dtype,
+                })
+            }
+        }
+    }
+    .Ok(SafetensorsFile { map, tensors })
+}
+
+pub fn load_safetensors(path: str) -> Result<SafetensorsFile, str> needs { std.os.Libc } {
+    let map = try { std.os.mmap_ro(path)? } catch {
+        std.os.Errno { .. } => return .Err("cannot mmap $path")
+    }
+    load_safetensors_from_map(move map)
+}
+
+test "infer_format synthetic gguf and safetensors parsing" {
+    // 1. Synthetic Safetensors
+    let hdr = "{\"w\":{\"dtype\":\"F16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}"
+    let sb = std.bytes.Bytes.with_capacity(64)
+    sb.push_u64_le(hdr.len())
+    sb.push_str(hdr)
+    for _ in 0..16u64 { sb.push_byte(0) }
+    let smap = std.ReadMap.from_bytes(move sb)
+    let sf = match load_safetensors_from_map(move smap) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    defer { let _ = try { std.ReadMap.close(move sf.map)? } catch { std.os.Errno { .. } => {} } }
+    if sf.tensors.lookup("w") is .Some(td) {
+        assert td.dtype == osk.infer_ops.DTYPE_F16 && td.d0 == 4 && td.d1 == 2 && td.offset == 8 + hdr.len()
+    } else {
+        assert false
+    }
+
+    // 2. Synthetic GGUF v3 with 1 metadata key and 1 F32 tensor
+    let gb = std.bytes.Bytes.with_capacity(128)
+    gb.push_u32_le(MAGIC_GGUF)
+    gb.push_u32_le(3) // version
+    gb.push_u64_le(1) // n_tensors
+    gb.push_u64_le(1) // n_kv
+    let k = "general.architecture"
+    let v = "cohere_asr_v2"
+    gb.push_u64_le(k.len()); gb.push_str(k)
+    gb.push_u32_le(GGUF_TYPE_STRING)
+    gb.push_u64_le(v.len()); gb.push_str(v)
+    let tn = "enc.w"
+    gb.push_u64_le(tn.len()); gb.push_str(tn)
+    gb.push_u32_le(2) // n_dims
+    gb.push_u64_le(8); gb.push_u64_le(4)
+    gb.push_u32_le(osk.infer_ops.DTYPE_F32)
+    gb.push_u64_le(0) // rel_off
+    while gb.len() % 32 != 0 { gb.push_byte(0) }
+    for _ in 0..128u64 { gb.push_byte(0) }
+    let gmap = std.ReadMap.from_bytes(move gb)
+    let gf = match load_gguf_from_map(move gmap) {
+        .Ok(x) => x
+        .Err(_) => { assert false; return }
+    }
+    defer { let _ = try { std.ReadMap.close(move gf.map)? } catch { std.os.Errno { .. } => {} } }
+    assert gf.meta_str.lookup("general.architecture") == .Some("cohere_asr_v2")
+    if gf.tensors.lookup("enc.w") is .Some(td2) {
+        assert td2.d0 == 8 && td2.d1 == 4 && td2.dtype == osk.infer_ops.DTYPE_F32
+    } else {
+        assert false
+    }
+}

@@ -1,0 +1,885 @@
+namespace osk.neural
+
+// Local whole-word prediction (Chime-SMS-2M) by default.
+// `OSK_LANGUAGE_MODEL=smollm` selects the pure-Blood SmolLM2-135M GGUF Llama
+// inference engine + GPT-2 byte-level BPE tokenizer with KV-cache checkpointing.
+// Port of `osk-core/src/neural.rs` with zero C/C++/Candle/Rust dependencies.
+
+pub const MODEL_FILE: str = "smollm2-135m-q4_k_m.gguf"
+pub const TOKENIZER_FILE: str = "tokenizer.json"
+pub const MODEL_URL_BASE: str = "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main"
+priv const TOPK: u64 = 256
+priv const MAX_WORDS: u64 = 64
+priv const MAX_SEQ_LEN: u64 = 256
+
+pub fn model_dir() -> str needs { std.sys.Env } {
+    osk.platform.models_dir()
+}
+
+// =========================================================================
+// GPT-2 Byte-Level BPE Tokenizer (tokenizer.json & GGUF vocab/merges)
+// =========================================================================
+
+priv fn build_byte_to_cp() -> [u32; 256] {
+    let tbl = [0u32; 256]
+    let mapped = [false; 256]
+    for b in 33u64..127u64 { tbl[b] = b.to_u32(); mapped[b] = true }
+    for b in 161u64..173u64 { tbl[b] = b.to_u32(); mapped[b] = true }
+    for b in 174u64..256u64 { tbl[b] = b.to_u32(); mapped[b] = true }
+    let n: u32 = 0
+    for b in 0u64..256u64 {
+        if !mapped[b] {
+            tbl[b] = 256u32 + n
+            n += 1
+        }
+    }
+    tbl
+}
+
+priv fn build_cp_to_byte(b2c: [u32; 256]) -> Map<u32, u8> {
+    let m = Map.new<u32, u8>()
+    for b in 0u64..256u64 {
+        m.insert(b2c[b], b.to_u8())
+    }
+    m
+}
+
+pub struct BpeTokenizer {
+    pub vocab: Map<str, u32>
+    pub id_to_token: Vec<str>
+    pub merges: Map<str, u32>
+    pub byte_to_cp: [u32; 256]
+    pub cp_to_byte: Map<u32, u8>
+}
+
+pub fn BpeTokenizer.from_gguf(tokens: view Vec<str>, raw_merges: view Vec<str>) -> Result<BpeTokenizer, str> {
+    if tokens.is_empty() {
+        return .Err("no tokenizer.json and no vocab in the GGUF")
+    }
+    let vocab = Map.new<str, u32>()
+    let id_to_token = Vec.with_capacity<str>(tokens.len())
+    for i in 0..tokens.len() {
+        let t = tokens[i].clone()
+        vocab.insert(t.clone(), i.to_u32())
+        id_to_token.push(move t)
+    }
+    let merges = Map.new<str, u32>()
+    for i in 0..raw_merges.len() {
+        merges.insert(raw_merges[i].clone(), i.to_u32())
+    }
+    let b2c = build_byte_to_cp()
+    let c2b = build_cp_to_byte(b2c)
+    .Ok(BpeTokenizer { vocab, id_to_token, merges, byte_to_cp: b2c, cp_to_byte: c2b })
+}
+
+pub fn BpeTokenizer.from_json_str(raw: str) -> Result<BpeTokenizer, str> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .Err("invalid tokenizer.json")
+    }
+    let model = match root.get_view("model") {
+        .Some(v) => v
+        .None => return .Err("tokenizer.json missing model")
+    }
+    let vocab = Map.new<str, u32>()
+    let max_id: u64 = 0
+    if model.get_view("vocab") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if values[i].as_u64() is .Some(id) {
+                vocab.insert(keys[i].clone(), id.to_u32())
+                if id + 1 > max_id { max_id = id + 1 }
+            }
+        }
+    } else {
+        return .Err("tokenizer.json missing model.vocab")
+    }
+    if root.get_view("added_tokens") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.get_view("id") is .Some(idv) {
+                if idv.as_u64() is .Some(id) {
+                    if it.get_view("content") is .Some(cv) {
+                        if cv.as_str() is .Some(c) {
+                            vocab.insert(c.clone(), id.to_u32())
+                            if id + 1 > max_id { max_id = id + 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let id_to_token = Vec.with_capacity<str>(max_id)
+    for _ in 0..max_id { id_to_token.push("") }
+    let id_slice = id_to_token.slice_mut(0, max_id)
+    let vkeys = vocab.keys_view()
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        if vocab.lookup(k) is .Some(id) {
+            if id.to_u64() < max_id { id_slice[id.to_u64()] = k.clone() }
+        }
+    }
+    let merges = Map.new<str, u32>()
+    if model.get_view("merges") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let m = items[i]
+            if m.as_str() is .Some(s) {
+                merges.insert(s.clone(), i.to_u32())
+            } else if m is .List { items: pair } {
+                if pair.len() >= 2 {
+                    let a = pair[0].as_str() ?? ""
+                    let b = pair[1].as_str() ?? ""
+                    merges.insert("$a $b", i.to_u32())
+                }
+            }
+        }
+    }
+    let b2c = build_byte_to_cp()
+    let c2b = build_cp_to_byte(b2c)
+    .Ok(BpeTokenizer { vocab, id_to_token, merges, byte_to_cp: b2c, cp_to_byte: c2b })
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+// GPT-2 / SmolLM2 style pre-tokenization into chunks
+priv fn pretokenize(text: str) -> Vec<str> {
+    let chunks = Vec.new<str>()
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        // Newlines as separate chunks
+        if b == 10 || b == 13 {
+            let j = i + 1
+            while j < n && (bytes[j] == 10 || bytes[j] == 13) { j += 1 }
+            chunks.push(text[i..j].clone())
+            i = j
+            continue
+        }
+        // Contraction suffixes: 's, 't, 're, 've, 'm, 'll, 'd
+        if b == 39 && i + 1 < n {
+            let b1 = bytes[i + 1]
+            let b2: u8 = if i + 2 < n { bytes[i + 2] } else { 0 }
+            if b1 == 's' || b1 == 't' || b1 == 'm' || b1 == 'd' || b1 == 'S' || b1 == 'T' || b1 == 'M' || b1 == 'D' {
+                chunks.push(text[i..(i + 2)].clone())
+                i += 2
+                continue
+            }
+            if ((b1 == 'r' || b1 == 'v') && b2 == 'e') || (b1 == 'l' && b2 == 'l') {
+                chunks.push(text[i..(i + 3)].clone())
+                i += 3
+                continue
+            }
+        }
+        // Optional single leading space + word/digits/punct
+        let start = i
+        if b == 32 && i + 1 < n && bytes[i + 1] != 32 && bytes[i + 1] != 10 && bytes[i + 1] != 13 {
+            i += 1
+        }
+        let cur = bytes[i]
+        if is_ascii_alpha(cur) || cur >= 128 {
+            while i < n && (is_ascii_alpha(bytes[i]) || bytes[i] >= 128) { i += 1 }
+            chunks.push(text[start..i].clone())
+        } else if is_ascii_digit(cur) {
+            // SmolLM2 splits digits individually or in runs of up to 3; 1-digit chunks work cleanly with BPE
+            i += 1
+            chunks.push(text[start..i].clone())
+        } else if cur == 32 || cur == 9 {
+            while i < n && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+            chunks.push(text[start..i].clone())
+        } else {
+            while i < n && !is_ascii_alpha(bytes[i]) && !is_ascii_digit(bytes[i])
+                && bytes[i] != 32 && bytes[i] != 9 && bytes[i] != 10 && bytes[i] != 13 && bytes[i] < 128 {
+                if bytes[i] == 39 && i > start { break }
+                i += 1
+            }
+            chunks.push(text[start..i].clone())
+        }
+    }
+    chunks
+}
+
+pub fn BpeTokenizer.encode(me: BpeTokenizer, text: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let chunks = pretokenize(text)
+    for ch in chunks {
+        let raw = std.bytes.of_str(ch)
+        if raw.is_empty() { continue }
+        let syms = Vec.with_capacity<str>(raw.len())
+        for bi in 0..raw.len() {
+            let s = ""
+            s.push_scalar(me.byte_to_cp[raw[bi].to_u64()])
+            syms.push(move s)
+        }
+        // Iteratively apply lowest-rank BPE merge
+        loop {
+            if syms.len() < 2 { break }
+            let best_rank: u32 = 0xFFFFFFFFu32
+            let best_idx: u64 = 0
+            let found = false
+            let k: u64 = 0
+            while k + 1 < syms.len() {
+                let key = "${syms[k]} ${syms[k + 1]}"
+                if me.merges.lookup(key) is .Some(rank) {
+                    if !found || rank < best_rank {
+                        best_rank = rank
+                        best_idx = k
+                        found = true
+                    }
+                }
+                k += 1
+            }
+            if !found { break }
+            let merged = "${syms[best_idx]}${syms[best_idx + 1]}"
+            let next = Vec.with_capacity<str>(syms.len() - 1)
+            let j: u64 = 0
+            while j < syms.len() {
+                if j == best_idx {
+                    next.push(merged.clone())
+                    j += 2
+                } else {
+                    next.push(syms[j].clone())
+                    j += 1
+                }
+            }
+            syms = next
+        }
+        for s in syms {
+            if me.vocab.lookup(s) is .Some(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+pub fn BpeTokenizer.decode_token(me: BpeTokenizer, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= me.id_to_token.len() { return .None }
+    let tok = me.id_to_token[idx]
+    if tok.is_empty() { return .None }
+    let raw = std.bytes.Bytes.with_capacity(tok.len())
+    for c in tok.chars() {
+        let cp: u32 = c
+        if me.cp_to_byte.lookup(cp) is .Some(b) {
+            raw.push_byte(b)
+        } else {
+            return .None
+        }
+    }
+    try { .Some(raw.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+// =========================================================================
+// Pure-Blood SmolLM2 / Llama GGUF Inference Engine with KV-Cache Checkpoint
+// =========================================================================
+
+@derive(Copy)
+pub struct LlamaHParams {
+    pub vocab_size: u64
+    pub n_layers: u64
+    pub d_model: u64
+    pub ffn_dim: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub rms_eps: f32
+    pub rope_theta: f32
+    pub max_seq: u64
+}
+
+pub struct LlamaLayer {
+    pub attn_norm: Vec<f32>
+    pub attn_q: osk.infer_ops.TensorDesc
+    pub attn_k: osk.infer_ops.TensorDesc
+    pub attn_v: osk.infer_ops.TensorDesc
+    pub attn_o: osk.infer_ops.TensorDesc
+    pub ffn_norm: Vec<f32>
+    pub ffn_gate: osk.infer_ops.TensorDesc
+    pub ffn_up: osk.infer_ops.TensorDesc
+    pub ffn_down: osk.infer_ops.TensorDesc
+}
+
+pub struct LlamaModel {
+    pub file: osk.infer_format.GgufFile
+    pub hp: LlamaHParams
+    pub tok_embd: osk.infer_ops.TensorDesc
+    pub output_w: osk.infer_ops.TensorDesc
+    pub output_norm: Vec<f32>
+    pub layers: Vec<LlamaLayer>
+}
+
+pub struct KvCache {
+    pub k: Vec<f32> // [n_layers, n_kv_heads, cap, head_dim]
+    pub v: Vec<f32>
+    pub len: u64
+    pub cap: u64
+}
+
+pub fn KvCache.new(hp: LlamaHParams) -> KvCache {
+    let cap = hp.max_seq
+    let total = hp.n_layers * hp.n_kv_heads * cap * hp.head_dim
+    let k = Vec.with_capacity<f32>(total)
+    let v = Vec.with_capacity<f32>(total)
+    for _ in 0..total { k.push(0.0f32); v.push(0.0f32) }
+    KvCache { k, v, len: 0, cap }
+}
+
+pub fn KvCache.clone_cache(me: KvCache) -> KvCache {
+    KvCache { k: me.k.clone(), v: me.v.clone(), len: me.len, cap: me.cap }
+}
+
+priv fn req_tensor(tensors: view Map<str, osk.infer_ops.TensorDesc>, name: str) -> Result<osk.infer_ops.TensorDesc, str> {
+    match tensors.lookup(name) {
+        .Some(d) => .Ok(d)
+        .None => .Err("missing llama tensor: $name")
+    }
+}
+
+priv fn close_gguf(move f: osk.infer_format.GgufFile) {
+    let _ = try { std.ReadMap.close(move f.map)? } catch { std.os.Errno { .. } => {} }
+}
+
+pub fn LlamaModel.close(move me: LlamaModel) {
+    close_gguf(move me.file)
+}
+
+pub fn SmolLmSession.close(move me: SmolLmSession) {
+    me.model.close()
+}
+
+pub fn load_llama_gguf(path: str) -> Result<LlamaModel, str> needs { std.os.Libc } {
+    let file = match osk.infer_format.load_gguf(path) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let tok_embd = match req_tensor(file.tensors, "token_embd.weight") {
+        .Ok(d) => d
+        .Err(e) => { close_gguf(move file); return .Err(e) }
+    }
+    let output_w = match file.tensors.lookup("output.weight") {
+        .Some(d) => d
+        .None => tok_embd // tied embeddings (SmolLM2)
+    }
+    let out_norm_desc = match req_tensor(file.tensors, "output_norm.weight") {
+        .Ok(d) => d
+        .Err(e) => { close_gguf(move file); return .Err(e) }
+    }
+    let output_norm = osk.infer_ops.load_tensor_f32(file.map.view_of(), out_norm_desc)
+
+    let n_layers = file.meta_u64.lookup("llama.block_count") ?? 30u64
+    let d_model = file.meta_u64.lookup("llama.embedding_length") ?? tok_embd.d0
+    let vocab_size = file.meta_u64.lookup("llama.vocab_size") ?? tok_embd.d1
+    let ffn_dim = file.meta_u64.lookup("llama.feed_forward_length") ?? 1536u64
+    let n_heads = file.meta_u64.lookup("llama.attention.head_count") ?? 9u64
+    let n_kv_heads = file.meta_u64.lookup("llama.attention.head_count_kv") ?? 3u64
+    let head_dim = d_model / n_heads
+    let rms_eps = file.meta_f32.lookup("llama.attention.layer_norm_rms_epsilon") ?? 1e-5f32
+    let rope_theta = file.meta_f32.lookup("llama.rope.freq_base") ?? 100000.0f32
+
+    let hp = LlamaHParams {
+        vocab_size, n_layers, d_model, ffn_dim, n_heads, n_kv_heads, head_dim,
+        rms_eps, rope_theta, max_seq: MAX_SEQ_LEN,
+    }
+
+    let layers = Vec.with_capacity<LlamaLayer>(n_layers)
+    for i in 0..n_layers {
+        let an_d = match req_tensor(file.tensors, "blk.${i}.attn_norm.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let aq = match req_tensor(file.tensors, "blk.${i}.attn_q.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let ak = match req_tensor(file.tensors, "blk.${i}.attn_k.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let av = match req_tensor(file.tensors, "blk.${i}.attn_v.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let ao = match req_tensor(file.tensors, "blk.${i}.attn_output.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let fn_d = match req_tensor(file.tensors, "blk.${i}.ffn_norm.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let fg = match req_tensor(file.tensors, "blk.${i}.ffn_gate.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let fu = match req_tensor(file.tensors, "blk.${i}.ffn_up.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let fd = match req_tensor(file.tensors, "blk.${i}.ffn_down.weight") { .Ok(d) => d, .Err(e) => { close_gguf(move file); return .Err(e) } }
+        let data = file.map.view_of()
+        layers.push(LlamaLayer {
+            attn_norm: osk.infer_ops.load_tensor_f32(data, an_d),
+            attn_q: aq, attn_k: ak, attn_v: av, attn_o: ao,
+            ffn_norm: osk.infer_ops.load_tensor_f32(data, fn_d),
+            ffn_gate: fg, ffn_up: fu, ffn_down: fd,
+        })
+    }
+    .Ok(LlamaModel { file, hp, tok_embd, output_w, output_norm, layers })
+}
+
+// Run token IDs sequentially through the Llama model starting at `cache.len`,
+// updating `cache` in place and returning logits for the final token when `compute_logits` is true.
+pub fn LlamaModel.forward(
+    me: LlamaModel,
+    mut cache: KvCache,
+    ids: [u32],
+    compute_logits: bool,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hp = me.hp
+    let d = hp.d_model
+    let kv_dim = hp.n_kv_heads * hp.head_dim
+    let ffn_d = hp.ffn_dim
+    let data = me.file.map.view_of()
+    let emb_row_b = osk.infer_ops.dtype_row_bytes(me.tok_embd.dtype, d)
+    let layer_kv_stride = hp.n_kv_heads * cache.cap * hp.head_dim
+
+    let x = Vec.with_capacity<f32>(d)
+    let norm_buf = Vec.with_capacity<f32>(d)
+    let q = Vec.with_capacity<f32>(d)
+    let k = Vec.with_capacity<f32>(kv_dim)
+    let v = Vec.with_capacity<f32>(kv_dim)
+    let attn_out = Vec.with_capacity<f32>(d)
+    let proj = Vec.with_capacity<f32>(d)
+    let gate = Vec.with_capacity<f32>(ffn_d)
+    let up = Vec.with_capacity<f32>(ffn_d)
+    for _ in 0..d { x.push(0.0f32); norm_buf.push(0.0f32); q.push(0.0f32); attn_out.push(0.0f32); proj.push(0.0f32) }
+    for _ in 0..kv_dim { k.push(0.0f32); v.push(0.0f32) }
+    for _ in 0..ffn_d { gate.push(0.0f32); up.push(0.0f32) }
+
+    for ti in 0..ids.len() {
+        let pos = cache.len
+        if pos >= cache.cap { break }
+        let tok_id = ids[ti].to_u64()
+        let tid = if tok_id < hp.vocab_size { tok_id } else { 0u64 }
+        osk.infer_ops.dequant_row_into(
+            mut x.slice_mut(0, d), 0, data, me.tok_embd.dtype,
+            me.tok_embd.offset + tid * emb_row_b, d,
+        )
+
+        for li in 0..hp.n_layers {
+            let layer = me.layers[li]
+            osk.infer_ops.rms_norm_vec(mut norm_buf.slice_mut(0, d), 0, x.view_of(), 0, layer.attn_norm.view_of(), d, hp.rms_eps)
+            osk.infer_ops.linear_vec_par(mut q.slice_mut(0, d), norm_buf.view_of(), 0, data, layer.attn_q, .None)
+            osk.infer_ops.linear_vec_par(mut k.slice_mut(0, kv_dim), norm_buf.view_of(), 0, data, layer.attn_k, .None)
+            osk.infer_ops.linear_vec_par(mut v.slice_mut(0, kv_dim), norm_buf.view_of(), 0, data, layer.attn_v, .None)
+
+            osk.infer_ops.apply_rope_interleaved_inplace(mut q.slice_mut(0, d), 1, hp.n_heads, hp.head_dim, pos, hp.rope_theta)
+            osk.infer_ops.apply_rope_interleaved_inplace(mut k.slice_mut(0, kv_dim), 1, hp.n_kv_heads, hp.head_dim, pos, hp.rope_theta)
+
+            // Write K/V into cache at [li, kvh, pos, :]
+            let kc_m = cache.k.slice_mut(li * layer_kv_stride, layer_kv_stride)
+            let vc_m = cache.v.slice_mut(li * layer_kv_stride, layer_kv_stride)
+            let kv = k.view_of()
+            let vv = v.view_of()
+            for kvh in 0..hp.n_kv_heads {
+                let dst = (kvh * cache.cap + pos) * hp.head_dim
+                let src = kvh * hp.head_dim
+                for dd in 0..hp.head_dim {
+                    kc_m[dst + dd] = kv[src + dd]
+                    vc_m[dst + dd] = vv[src + dd]
+                }
+            }
+
+            let kc_v = cache.k.view_of()[(li * layer_kv_stride)..((li + 1) * layer_kv_stride)]
+            let vc_v = cache.v.view_of()[(li * layer_kv_stride)..((li + 1) * layer_kv_stride)]
+            osk.infer_ops.attn_gqa_step(
+                mut attn_out.slice_mut(0, d), q.view_of(), kc_v, vc_v,
+                pos + 1, cache.cap, hp.n_heads, hp.n_kv_heads, hp.head_dim,
+            )
+
+            osk.infer_ops.linear_vec_par(mut proj.slice_mut(0, d), attn_out.view_of(), 0, data, layer.attn_o, .None)
+            osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, d), proj.view_of(), 1.0f32, d)
+
+            // FFN (SwiGLU)
+            osk.infer_ops.rms_norm_vec(mut norm_buf.slice_mut(0, d), 0, x.view_of(), 0, layer.ffn_norm.view_of(), d, hp.rms_eps)
+            osk.infer_ops.linear_vec_par(mut gate.slice_mut(0, ffn_d), norm_buf.view_of(), 0, data, layer.ffn_gate, .None)
+            osk.infer_ops.linear_vec_par(mut up.slice_mut(0, ffn_d), norm_buf.view_of(), 0, data, layer.ffn_up, .None)
+            osk.infer_ops.swiglu_inplace(mut gate.slice_mut(0, ffn_d), up.view_of(), ffn_d)
+            osk.infer_ops.linear_vec_par(mut proj.slice_mut(0, d), gate.view_of(), 0, data, layer.ffn_down, .None)
+            osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, d), proj.view_of(), 1.0f32, d)
+        }
+        cache.len = pos + 1
+    }
+
+    if !compute_logits {
+        return Vec.new<f32>()
+    }
+    osk.infer_ops.rms_norm_vec(mut norm_buf.slice_mut(0, d), 0, x.view_of(), 0, me.output_norm.view_of(), d, hp.rms_eps)
+    let logits = Vec.with_capacity<f32>(hp.vocab_size)
+    for _ in 0..hp.vocab_size { logits.push(0.0f32) }
+    osk.infer_ops.linear_vec_par(mut logits.slice_mut(0, hp.vocab_size), norm_buf.view_of(), 0, data, me.output_w, .None)
+    logits
+}
+
+pub struct Checkpoint {
+    pub ids: Vec<u32>
+    pub cache: KvCache
+}
+
+pub struct SmolLmSession {
+    pub model: LlamaModel
+    pub tokenizer: BpeTokenizer
+    pub cp: Option<Checkpoint>
+}
+
+pub fn SmolLmSession.load_from_dir(dir: str) -> Result<SmolLmSession, str> needs { std.sys.Fs, std.os.Libc } {
+    let model_path = std.path.join(dir, MODEL_FILE)
+    let model = match load_llama_gguf(model_path) {
+        .Ok(m) => m
+        .Err(e) => return .Err("failed to load model: $e")
+    }
+    let tok_path = std.path.join(dir, TOKENIZER_FILE)
+    let tok_exists = try { std.sys.Fs.exists(tok_path)? } catch { std.sys.IoError { .. } => false }
+    let tokenizer = if tok_exists {
+        let raw = try { std.sys.Fs.read_text(tok_path)? } catch {
+            std.sys.IoError { .. } => { model.close(); return .Err("failed to load model: cannot read tokenizer.json") }
+            std.Malformed { .. } => { model.close(); return .Err("failed to load model: malformed tokenizer.json") }
+        }
+        match BpeTokenizer.from_json_str(raw) {
+            .Ok(t) => t
+            .Err(e) => { model.close(); return .Err("failed to load model: $e") }
+        }
+    } else {
+        match BpeTokenizer.from_gguf(model.file.tokens, model.file.merges) {
+            .Ok(t) => t
+            .Err(e) => { model.close(); return .Err("failed to load model: $e") }
+        }
+    }
+    .Ok(SmolLmSession { model, tokenizer, cp: .None })
+}
+
+priv fn vec_starts_with_u32(a: view Vec<u32>, pref: view Vec<u32>) -> bool {
+    if pref.len() > a.len() { return false }
+    for i in 0..pref.len() {
+        if a[i] != pref[i] { return false }
+    }
+    true
+}
+
+priv fn rsplit_space_head(s: str) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 32 {
+            return .Some(s[..i].clone())
+        }
+    }
+    .None
+}
+
+pub fn smollm_logits(
+    model: view LlamaModel,
+    tokenizer: view BpeTokenizer,
+    mut cp: Option<Checkpoint>,
+    prompt: str,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ids = tokenizer.encode(prompt)
+    if ids.is_empty() { return Vec.new<f32>() }
+    let stable = match rsplit_space_head(prompt) {
+        .Some(head) => tokenizer.encode(head)
+        .None => Vec.new<u32>()
+    }
+    let max_seq = model.hp.max_seq
+    let reusable = !stable.is_empty()
+        && stable.len() < ids.len()
+        && ids.len() <= max_seq
+        && vec_starts_with_u32(ids, stable)
+    if !reusable {
+        let start: u64 = if ids.len() > max_seq { ids.len() - max_seq } else { 0 }
+        let cache = KvCache.new(model.hp)
+        return model.forward(mut cache, ids.view_of()[start..ids.len()], true)
+    }
+
+    let base_opt = std.mem.take(mut cp)
+    let base = match base_opt {
+        .Some(c) => {
+            if c.ids.len() == stable.len() && vec_starts_with_u32(c.ids, stable) {
+                c
+            } else if vec_starts_with_u32(stable, c.ids) {
+                let tail_start = c.ids.len()
+                let _ = model.forward(mut c.cache, stable.view_of()[tail_start..stable.len()], false)
+                Checkpoint { ids: stable, cache: c.cache }
+            } else {
+                let cache = KvCache.new(model.hp)
+                let _ = model.forward(mut cache, stable.view_of(), false)
+                Checkpoint { ids: stable, cache }
+            }
+        }
+        .None => {
+            let cache = KvCache.new(model.hp)
+            let _ = model.forward(mut cache, stable.view_of(), false)
+            Checkpoint { ids: stable, cache }
+        }
+    }
+    let scratch = base.cache.clone_cache()
+    let tail_start = base.ids.len()
+    let out = model.forward(mut scratch, ids.view_of()[tail_start..ids.len()], true)
+    cp = .Some(base)
+    out
+}
+
+pub fn SmolLmSession.logits(mut me: SmolLmSession, prompt: str) -> Vec<f32> needs { std.tasks.Tasks } {
+    smollm_logits(me.model, me.tokenizer, mut me.cp, prompt)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    try { b.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn clean_candidate_word(decoded: str) -> Option<str> {
+    if !decoded.starts_with(" ") { return .None }
+    let s = decoded[1..].trim()
+    if s.is_empty() || s.len() > 31 { return .None }
+    let first = std.text.byte(s, 0)
+    let first_alnum = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_alnum { return .None }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { return .None }
+    }
+    .Some(ascii_lower_str(s))
+}
+
+pub fn smollm_predict(
+    model: view LlamaModel,
+    tokenizer: view BpeTokenizer,
+    mut cp: Option<Checkpoint>,
+    prompt: str,
+) -> Vec<str> needs { std.tasks.Tasks } {
+    // Frame the sentence as speech inside the model (matches osk-core/src/neural.rs)
+    let ctx = "Conversation:\nA: "
+    if !prompt.is_empty() {
+        let b0 = std.text.byte(prompt, 0)
+        if b0 >= 'a' && b0 <= 'z' {
+            let up = std.bytes.Bytes.with_capacity(prompt.len())
+            up.push_byte(b0 - 32)
+            for i in 1..prompt.len() { up.push_byte(std.text.byte(prompt, i)) }
+            let cap = try { up.into_str()? } catch { std.Malformed { .. } => prompt.clone() }
+            ctx.push(cap)
+        } else {
+            ctx.push(prompt)
+        }
+    }
+    let logits = smollm_logits(model, tokenizer, mut cp, ctx)
+    if logits.is_empty() { return Vec.new<str>() }
+
+    // Select top-K token IDs (insertion into bounded K-best buffer: O(V * K) with early skip)
+    let top_ids = Vec.with_capacity<u32>(TOPK)
+    let top_vals = Vec.with_capacity<f32>(TOPK)
+    let min_val: f32 = -1e30f32
+    for i in 0..logits.len() {
+        let val = logits[i]
+        if top_ids.len() == TOPK && val <= min_val { continue }
+        let pos = top_ids.len()
+        while pos > 0 && val > top_vals[pos - 1] {
+            pos -= 1
+        }
+        if top_ids.len() < TOPK {
+            top_ids.push(0)
+            top_vals.push(0.0f32)
+        }
+        let j = top_ids.len() - 1
+        while j > pos {
+            top_ids[j] = top_ids[j - 1]
+            top_vals[j] = top_vals[j - 1]
+            j -= 1
+        }
+        top_ids[pos] = i.to_u32()
+        top_vals[pos] = val
+        min_val = top_vals[top_vals.len() - 1]
+    }
+
+    let words = Vec.new<str>()
+    for id in top_ids {
+        if tokenizer.decode_token(id) is .Some(dec) {
+            if clean_candidate_word(dec) is .Some(w) {
+                if !words.contains(w) {
+                    words.push(move w)
+                    if words.len() >= MAX_WORDS { break }
+                }
+            }
+        }
+    }
+    words
+}
+
+pub fn SmolLmSession.predict(mut me: SmolLmSession, prompt: str) -> Vec<str> needs { std.tasks.Tasks } {
+    smollm_predict(me.model, me.tokenizer, mut me.cp, prompt)
+}
+
+// =========================================================================
+// Unified NeuralEngine facade (Chime by default, SmolLM2 via env or new_at)
+// =========================================================================
+
+pub struct NeuralEngine {
+    pub is_smollm: bool
+    pub chime: Option<osk.chime.Model>
+    pub chime_session: osk.chime.Session
+    pub smollm_model: Option<LlamaModel>
+    pub smollm_tok: Option<BpeTokenizer>
+    pub smollm_cp: Option<Checkpoint>
+    pub cache: Map<str, Vec<str>>
+    pub asked: Vec<str>
+    pub errors: Vec<str>
+}
+
+pub fn NeuralEngine.embedded(data_dir: str) -> Option<NeuralEngine> needs { std.sys.Fs } {
+    let m = try { osk.chime.load(data_dir)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(NeuralEngine {
+        is_smollm: false,
+        chime: .Some(move m),
+        chime_session: osk.chime.Session.new(),
+        smollm_model: .None,
+        smollm_tok: .None,
+        smollm_cp: .None,
+        cache: Map.new<str, Vec<str>>(),
+        asked: Vec.new<str>(),
+        errors: Vec.new<str>(),
+    })
+}
+
+pub fn NeuralEngine.close(move me: NeuralEngine) {
+    let NeuralEngine { smollm_model, .. } = move me
+    match smollm_model {
+        .Some(m) => m.close()
+        .None => {}
+    }
+}
+
+pub fn NeuralEngine.new_at(dir: str) -> Option<NeuralEngine> needs { std.sys.Fs, std.os.Libc } {
+    let mp = std.path.join(dir, MODEL_FILE)
+    let present = try { std.sys.Fs.exists(mp)? } catch { std.sys.IoError { .. } => false }
+    if !present { return .None }
+    match SmolLmSession.load_from_dir(dir) {
+        .Ok(s) => {
+            let SmolLmSession { model, tokenizer, .. } = move s
+            .Some(NeuralEngine {
+                is_smollm: true,
+                chime: .None,
+                chime_session: osk.chime.Session.new(),
+                smollm_model: .Some(move model),
+                smollm_tok: .Some(move tokenizer),
+                smollm_cp: .None,
+                cache: Map.new<str, Vec<str>>(),
+                asked: Vec.new<str>(),
+                errors: Vec.new<str>(),
+            })
+        }
+        .Err(e) => {
+            let errors = Vec.new<str>()
+            errors.push(move e)
+            .Some(NeuralEngine {
+                is_smollm: true,
+                chime: .None,
+                chime_session: osk.chime.Session.new(),
+                smollm_model: .None,
+                smollm_tok: .None,
+                smollm_cp: .None,
+                cache: Map.new<str, Vec<str>>(),
+                asked: Vec.new<str>(),
+                errors,
+            })
+        }
+    }
+}
+
+pub fn NeuralEngine.new(data_dir: str) -> Option<NeuralEngine> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if std.sys.Env.var("OSK_LANGUAGE_MODEL") is .Some(v) {
+        if v.trim() == "smollm" {
+            let candidates: Vec<str> = [model_dir(), data_dir.clone(), "../osk-core/data", "osk-core/data"]
+            for c in candidates {
+                match NeuralEngine.new_at(c) {
+                    .Some(eng) => return .Some(move eng)
+                    .None => {}
+                }
+            }
+        }
+    }
+    NeuralEngine.embedded(data_dir)
+}
+
+pub fn NeuralEngine.immediate(me: NeuralEngine) -> bool {
+    !me.is_smollm
+}
+
+pub fn NeuralEngine.request(mut me: NeuralEngine, prompts: Vec<str>) needs { std.tasks.Tasks } {
+    if !me.is_smollm { return }
+    me.asked = prompts.clone()
+    if me.smollm_model is .Some(model) {
+        if me.smollm_tok is .Some(tok) {
+            for p in prompts {
+                if !me.cache.contains(p) {
+                    let words = smollm_predict(model, tok, mut me.smollm_cp, p)
+                    me.cache.insert(p.clone(), move words)
+                }
+            }
+        }
+    }
+}
+
+pub fn NeuralEngine.answer(mut me: NeuralEngine, prompt: str) -> Option<Vec<str>> needs { std.tasks.Tasks } {
+    if !me.is_smollm {
+        if me.chime is .Some(m) {
+            return .Some(me.chime_session.predict(m, prompt))
+        }
+        return .None
+    }
+    if me.cache.lookup(prompt) is .Some(w) {
+        return .Some(w)
+    }
+    if me.smollm_model is .Some(model) {
+        if me.smollm_tok is .Some(tok) {
+            let words = smollm_predict(model, tok, mut me.smollm_cp, prompt)
+            me.cache.insert(prompt.clone(), words.clone())
+            return .Some(words)
+        }
+    }
+    .None
+}
+
+pub fn NeuralEngine.take_errors(mut me: NeuralEngine) -> Vec<str> {
+    let out = me.errors.clone()
+    me.errors.clear()
+    out
+}
+
+test "bpe tokenizer encode decode and space prefix" {
+    let toks: Vec<str> = ["h", "e", "l", "o", "Ġ", "w", "r", "d", "he", "hel", "hell", "hello", "Ġw", "Ġwo", "Ġwor", "Ġworl", "Ġworld"]
+    let merges: Vec<str> = ["h e", "he l", "hel l", "hell o", "Ġ w", "Ġw o", "Ġwo r", "Ġwor l", "Ġworl d"]
+    let tok = match BpeTokenizer.from_gguf(toks, merges) {
+        .Ok(t) => t
+        .Err(_) => { assert false; return }
+    }
+    let ids = tok.encode("hello world")
+    assert ids.len() == 2
+    assert ids[0] == 11 && ids[1] == 16
+    assert tok.decode_token(11) == .Some("hello")
+    assert tok.decode_token(16) == .Some(" world")
+    assert clean_candidate_word(" World") == .Some("world")
+    assert clean_candidate_word("world") is .None
+}
+
+test "neural new_at missing returns none and corrupt surfaces error" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("osk-neural-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        match NeuralEngine.new_at(dir.path()) {
+            .Some(e) => { e.close(); assert false }
+            .None => {}
+        }
+
+        let bad_model = std.path.join(dir.path(), MODEL_FILE)
+        std.sys.write_text(bad_model, "not a gguf model")?
+        match NeuralEngine.new_at(dir.path()) {
+            .Some(eng) => {
+                let errs = eng.take_errors()
+                assert !errs.is_empty()
+                assert errs[0].starts_with("failed to load model:")
+                assert eng.take_errors().is_empty()
+                eng.close()
+            }
+            .None => { assert false }
+        }
+    }
+}

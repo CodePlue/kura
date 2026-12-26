@@ -1,0 +1,205 @@
+namespace osk.tools.click
+
+// Pure-Blood port of `oskclick`: drives `zwlr_virtual_pointer_v1` over Wayland
+// wire protocol (move, click, double-click, hold, drag, drag_rel).
+// Coordinates are absolute in the global compositor space (1920x1200 extents).
+
+priv const BTN_LEFT: u32 = 0x110
+priv const BTN_RELEASED: u32 = 0
+priv const BTN_PRESSED: u32 = 1
+
+// zwlr_virtual_pointer_manager_v1 requests
+priv const VP_MGR_CREATE: u16 = 0
+// zwlr_virtual_pointer_v1 requests
+priv const VP_MOTION: u16 = 0
+priv const VP_MOTION_ABSOLUTE: u16 = 1
+priv const VP_BUTTON: u16 = 2
+priv const VP_FRAME: u16 = 4
+priv const VP_DESTROY: u16 = 8
+
+priv fn now_ms_u32() -> u32 needs { std.sys.Clock } {
+    (osk.platform.now_ms() & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn send_motion_abs(mut conn: osk.wayland.WlConn, vp: u32, x: u32, y: u32) needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_u32_le(now_ms_u32())
+    b.push_u32_le(x)
+    b.push_u32_le(y)
+    b.push_u32_le(1920u32)
+    b.push_u32_le(1200u32)
+    let _ = conn.send_msg(vp, VP_MOTION_ABSOLUTE, b.view_of(), .None)
+    let _ = conn.send_empty(vp, VP_FRAME)
+    let _ = conn.flush()
+}
+
+priv fn send_motion_rel(mut conn: osk.wayland.WlConn, vp: u32, dx: f64, dy: f64) needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(now_ms_u32())
+    b.push_u32_le(osk.wayland.f64_to_fixed(dx).to_u32())
+    b.push_u32_le(osk.wayland.f64_to_fixed(dy).to_u32())
+    let _ = conn.send_msg(vp, VP_MOTION, b.view_of(), .None)
+    let _ = conn.send_empty(vp, VP_FRAME)
+    let _ = conn.flush()
+}
+
+priv fn send_button(mut conn: osk.wayland.WlConn, vp: u32, state: u32) needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    let _ = conn.send_u32x3(vp, VP_BUTTON, now_ms_u32(), BTN_LEFT, state)
+    let _ = conn.send_empty(vp, VP_FRAME)
+    let _ = conn.flush()
+}
+
+priv fn parse_u32_arg(s: str) -> Option<u32> {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v > 0xFFFFFFFFu64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn roundtrip(mut conn: osk.wayland.WlConn, reg_id: u32, mut seat_id: u32, mut vp_mgr_id: u32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let cb = conn.alloc_id()
+    if !conn.send_u32(osk.wayland.WL_DISPLAY_ID, osk.wayland.WL_DISPLAY_SYNC, cb) { return false }
+    if !conn.flush() { return false }
+    let done = false
+    while !done && !conn.dead {
+        let pr = conn.wait_readable(3000)
+        if pr <= 0 { return false }
+        if !conn.read_nonblocking() { return false }
+        loop {
+            match conn.pop_event() {
+                .Some(ev) => {
+                    if ev.obj_id == cb && ev.opcode == 0 {
+                        done = true
+                    } else if ev.obj_id == reg_id && ev.opcode == 0 && ev.payload.len() >= 12 {
+                        let name = std.bytes.load_u32_le(ev.payload.view_of(), 0)
+                        let off: u64 = 4
+                        if osk.wayland.read_wl_str(ev.payload.view_of(), mut off) is .Some(iface) {
+                            if off + 4 <= ev.payload.len() {
+                                let ver = std.bytes.load_u32_le(ev.payload.view_of(), off)
+                                if iface == "wl_seat" && seat_id == 0 {
+                                    let bv = if ver < 5 { ver } else { 5u32 }
+                                    seat_id = conn.bind_global(reg_id, name, iface, bv)
+                                } else if iface == "zwlr_virtual_pointer_manager_v1" && vp_mgr_id == 0 {
+                                    let bv = if ver < 2 { ver } else { 2u32 }
+                                    vp_mgr_id = conn.bind_global(reg_id, name, iface, bv)
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    let _ = conn.flush()
+    done
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: oskclick <move|click|double-click|hold|drag|drag_rel> <x> <y> [hold_ms|x1 y1 steps]")
+        return 2
+    }
+    let cmd = args[1]
+    let x = match parse_u32_arg(args[2]) {
+        .Some(v) => v
+        .None => { std.sys.Stdio.eprintln("oskclick: invalid x '${args[2]}'"); return 2 }
+    }
+    let y = match parse_u32_arg(args[3]) {
+        .Some(v) => v
+        .None => { std.sys.Stdio.eprintln("oskclick: invalid y '${args[3]}'"); return 2 }
+    }
+    let hold_ms: u32 = if args.len() > 4 { parse_u32_arg(args[4]) ?? 0u32 } else { 0u32 }
+    let x1: u32 = x
+    let y1: u32 = y
+    let steps: u32 = 8
+    if cmd == "drag" || cmd == "drag_rel" {
+        if args.len() > 4 { x1 = parse_u32_arg(args[4]) ?? x }
+        if args.len() > 5 { y1 = parse_u32_arg(args[5]) ?? y }
+        if args.len() > 6 { steps = parse_u32_arg(args[6]) ?? 8u32 }
+        if steps == 0 { steps = 1 }
+    }
+
+    let conn = match osk.wayland.WlConn.connect() {
+        .Some(c) => c
+        .None => { std.sys.Stdio.eprintln("oskclick: no wayland display"); return 1 }
+    }
+    defer { conn.close() }
+
+    let reg_id = conn.alloc_id()
+    let _ = conn.send_u32(osk.wayland.WL_DISPLAY_ID, osk.wayland.WL_DISPLAY_GET_REGISTRY, reg_id)
+    let seat_id: u32 = 0
+    let vp_mgr_id: u32 = 0
+    if !roundtrip(mut conn, reg_id, mut seat_id, mut vp_mgr_id) || vp_mgr_id == 0 {
+        std.sys.Stdio.eprintln("oskclick: no zwlr_virtual_pointer_manager_v1 global")
+        return 1
+    }
+
+    let vp_id = conn.alloc_id()
+    let _ = conn.send_u32x2(vp_mgr_id, VP_MGR_CREATE, seat_id, vp_id)
+    send_motion_abs(mut conn, vp_id, x, y)
+    osk.platform.sleep_ms(60)
+
+    if cmd == "move" {
+        // already positioned
+    } else if cmd == "click" {
+        send_button(mut conn, vp_id, BTN_PRESSED)
+        osk.platform.sleep_ms(40)
+        send_button(mut conn, vp_id, BTN_RELEASED)
+    } else if cmd == "double-click" {
+        for _ in 0..2u64 {
+            send_button(mut conn, vp_id, BTN_PRESSED)
+            osk.platform.sleep_ms(40)
+            send_button(mut conn, vp_id, BTN_RELEASED)
+            osk.platform.sleep_ms(120)
+        }
+    } else if cmd == "hold" {
+        send_button(mut conn, vp_id, BTN_PRESSED)
+        osk.platform.sleep_ms(hold_ms)
+        send_button(mut conn, vp_id, BTN_RELEASED)
+    } else if cmd == "drag" {
+        send_button(mut conn, vp_id, BTN_PRESSED)
+        osk.platform.sleep_ms(40)
+        let s: u32 = 1
+        while s <= steps {
+            let dx = x1.to_i64() - x.to_i64()
+            let dy = y1.to_i64() - y.to_i64()
+            let tx_i = x.to_i64() + (dx * s.to_i64()) / steps.to_i64()
+            let ty_i = y.to_i64() + (dy * s.to_i64()) / steps.to_i64()
+            let tx = (if tx_i < 0 { -tx_i } else { tx_i }).to_u32()
+            let ty = (if ty_i < 0 { -ty_i } else { ty_i }).to_u32()
+            send_motion_abs(mut conn, vp_id, tx, ty)
+            osk.platform.sleep_ms(20)
+            s += 1
+        }
+        send_button(mut conn, vp_id, BTN_RELEASED)
+    } else if cmd == "drag_rel" {
+        send_button(mut conn, vp_id, BTN_PRESSED)
+        osk.platform.sleep_ms(40)
+        let sx = (x1.to_i64() - x.to_i64()).to_f64() / steps.to_f64()
+        let sy = (y1.to_i64() - y.to_i64()).to_f64() / steps.to_f64()
+        for _ in 0..steps.to_u64() {
+            send_motion_rel(mut conn, vp_id, sx, sy)
+            osk.platform.sleep_ms(20)
+        }
+        send_button(mut conn, vp_id, BTN_RELEASED)
+    } else {
+        std.sys.Stdio.eprintln("oskclick: unknown command $cmd")
+        let _ = conn.send_empty(vp_id, VP_DESTROY)
+        let _ = conn.flush()
+        return 2
+    }
+    osk.platform.sleep_ms(80)
+    let _ = conn.send_empty(vp_id, VP_DESTROY)
+    let _ = conn.flush()
+    0
+}
+
+test "oskclick arg parsing and fixed point" {
+    assert parse_u32_arg("42") == .Some(42u32)
+    assert parse_u32_arg("bad") is .None
+    assert osk.wayland.f64_to_fixed(1.5) == 384
+    assert osk.wayland.f64_to_fixed(-2.25) == -576
+}

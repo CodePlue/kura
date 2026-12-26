@@ -1,0 +1,169 @@
+// bandage-ignore-file test-only-definition -- Metrics helpers are exercised by numerical contract tests.
+namespace osk.metrics
+
+pub const GAP_S: f64 = 0.072
+pub const PILL_S: f64 = 0.62
+pub const KEY_R_S: f64 = 0.16
+pub const FONT_CHAR_S: f64 = 0.43
+pub const FONT_LABEL_S: f64 = 0.285
+pub const U0: f64 = 46.0
+pub const ASPECT_MAX: f64 = 1.5
+pub const THEME_COLUMNS: u64 = 2
+pub const OPENING_COLUMNS: u64 = 5
+
+@derive(Copy)
+pub struct Metrics {
+    pub s: f64
+    pub g: f64
+    pub margin: f64
+    pub bar_h: f64
+    pub pill_h: f64
+    pub pill_gap: f64
+    pub key_r: f64
+    pub case_r: f64
+    pub pill_r: f64
+    pub font_char: f64
+    pub font_label: f64
+    pub unit_x: f64
+    pub row_h: f64
+}
+
+pub fn Metrics.new(width: f64, height: f64, cols: i32, rows: u64) -> Metrics {
+    let cols_i = if cols < 1 { 1i32 } else { cols }
+    let cols_u = cols_i.to_f64() / 20.0
+    let rows_f = (if rows < 1 { 1u64 } else { rows }).to_f64()
+    let s_w = width / (cols_u + 4.0 * GAP_S)
+    let s_h = height / (rows_f + PILL_S + 6.0 * GAP_S)
+    let s = if s_w < s_h { s_w } else { s_h }
+    let g = GAP_S * s
+    let margin = 2.0 * g
+    let pill_h = PILL_S * s
+    let bar_h = pill_h + 2.0 * g
+    let key_r = KEY_R_S * s
+    let row_h = (height - bar_h - 2.0 * margin) / rows_f
+    let type_scale = (s * row_h).sqrt().min(s * 1.45)
+    Metrics {
+        s, g, margin, bar_h, pill_h,
+        pill_gap: g * 1.4, key_r,
+        case_r: key_r + margin + 0.5 * g,
+        pill_r: pill_h / 2.0,
+        font_char: FONT_CHAR_S * type_scale,
+        font_label: FONT_LABEL_S * type_scale,
+        unit_x: (width - 2.0 * margin) / cols_u,
+        row_h,
+    }
+}
+
+pub fn Metrics.font_sug(me: Metrics) -> f64 { 0.34 * me.s }
+pub fn Metrics.font_chip(me: Metrics) -> f64 { 0.30 * me.s }
+pub fn Metrics.font_menu(me: Metrics) -> f64 { 0.26 * me.s }
+pub fn Metrics.icon_w(me: Metrics) -> f64 { me.pill_h }
+pub fn Metrics.pill_y(me: Metrics) -> f64 { me.margin + 0.5 * me.g }
+pub fn Metrics.menu_col_w(me: Metrics) -> f64 { 2.65 * me.s }
+pub fn Metrics.menu_card_h(me: Metrics) -> f64 { 0.58 * me.s }
+pub fn Metrics.menu_col_gap(me: Metrics) -> f64 { 0.12 * me.s }
+pub fn Metrics.menu_row_gap(me: Metrics) -> f64 { 0.08 * me.s }
+pub fn Metrics.menu_pad(me: Metrics) -> f64 { 0.20 * me.s }
+pub fn Metrics.menu_toggle_h(me: Metrics) -> f64 { 0.67 * me.s }
+pub fn Metrics.menu_toggle_gap(me: Metrics) -> f64 { 0.55 * me.s }
+pub fn Metrics.menu_r(me: Metrics) -> f64 { 0.24 * me.s }
+pub fn Metrics.menu_item_r(me: Metrics) -> f64 { 0.14 * me.s }
+pub fn Metrics.menu_dot_r(me: Metrics) -> f64 { 0.15 * me.s }
+pub fn Metrics.menu_text_pad(me: Metrics) -> f64 { 0.18 * me.s }
+pub fn Metrics.menu_below_bar(me: Metrics) -> f64 { 0.04 * me.s }
+
+pub fn Metrics.menu_section_gap(me: Metrics) -> f64 { 0.44 * me.s }
+pub fn Metrics.menu_pane_gap(me: Metrics) -> f64 { 0.36 * me.s }
+pub fn Metrics.menu_left_w(me: Metrics) -> f64 { 3.0 * me.menu_col_w() + 2.0 * me.menu_col_gap() }
+pub fn Metrics.menu_right_w(me: Metrics) -> f64 {
+    THEME_COLUMNS.to_f64() * me.menu_col_w() + (THEME_COLUMNS - 1).to_f64() * me.menu_col_gap()
+}
+
+pub fn Metrics.menu_size(me: Metrics, avail_w: f64, avail_h: f64, themes: u64, control_rows: u64, openings: u64) -> (f64, f64, f64) {
+    if !me.s.is_finite() || me.s <= 0.0 { return (0.0, 0.0, 0.0) }
+    let t_cols = THEME_COLUMNS
+    let t_rows = (themes + t_cols - 1) / t_cols
+    let right_h = if t_rows == 0 { 0.0 } else {
+        me.menu_section_gap()
+            + t_rows.to_f64() * me.menu_card_h()
+            + (t_rows - 1).to_f64() * me.menu_row_gap()
+    }
+    let o_cols = OPENING_COLUMNS
+    let o_rows = (openings + o_cols - 1) / o_cols
+    let open_h = if o_rows == 0 { 0.0 } else {
+        me.menu_section_gap()
+            + o_rows.to_f64() * me.menu_card_h()
+            + (o_rows - 1).to_f64() * me.menu_row_gap()
+    }
+    let left_h = control_rows.to_f64() * me.menu_toggle_h()
+        + (if control_rows > 0 { control_rows - 1 } else { 0 }).to_f64() * me.menu_row_gap()
+        + open_h
+    let content_h = if left_h > right_h { left_h } else { right_h }
+    let w = 2.0 * me.menu_pad() + me.menu_left_w() + me.menu_pane_gap() + me.menu_right_w()
+    let h = 2.0 * me.menu_pad() + content_h
+    let k = (U0 / me.s).max(1.0).min(avail_w / w).min(avail_h / h).max(0.0)
+    (w * k, h * k, k)
+}
+
+pub fn Metrics.clamp_size(w: i32, h: i32, cols: i32, rows: u64) -> (i32, i32) {
+    if w <= 0 || h <= 0 || cols <= 0 || rows == 0 { return (w, h) }
+    let cols_u = cols.to_f64() / 20.0
+    let rows_f = rows.to_f64()
+    let s_h = h.to_f64() / (rows_f + PILL_S + 6.0 * GAP_S)
+    let w_max = s_h * (ASPECT_MAX * cols_u + 4.0 * GAP_S)
+    let w2 = w.to_f64().min(w_max).floor().to_i32()
+    let s_w = w2.to_f64() / (cols_u + 4.0 * GAP_S)
+    let h_max = s_w * (rows_f + PILL_S + 6.0 * GAP_S)
+    let h2 = h.to_f64().min(h_max).floor().to_i32()
+    (w2, h2)
+}
+
+pub fn m(w: i32, h: i32) -> Metrics {
+    Metrics.new(w.to_f64(), h.to_f64(), 320, 5)
+}
+
+pub fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9 * b.abs().max(1.0)
+}
+
+test "scale resolves margin circularity" {
+    let pairs: Vec<(i32, i32)> = [(675, 219), (747, 271), (1100, 260), (480, 170), (2000, 200), (600, 500)]
+    for pair in pairs {
+        let w = pair.0
+        let h = pair.1
+        let mt = m(w, h)
+        let ux = (w.to_f64() - 2.0 * mt.margin) / 16.0
+        let rh = (h.to_f64() - mt.bar_h - 2.0 * mt.margin) / 5.0
+        assert close(mt.s, ux.min(rh))
+        assert close(mt.g, GAP_S * mt.s)
+        assert close(mt.margin, 2.0 * mt.g)
+        assert close(mt.bar_h, mt.pill_h + 2.0 * mt.g)
+        assert close(mt.pill_r, mt.pill_h / 2.0)
+        assert close(2.0 * mt.margin + 16.0 * mt.unit_x, w.to_f64())
+        assert close(mt.bar_h + 2.0 * mt.margin + 5.0 * mt.row_h, h.to_f64())
+    }
+}
+
+test "clamp leaves in-range sizes alone" {
+    assert Metrics.clamp_size(675, 219, 320, 5) == (675, 219)
+    assert Metrics.clamp_size(747, 271, 320, 5) == (747, 271)
+    assert Metrics.clamp_size(480, 170, 320, 5) == (480, 170)
+    assert Metrics.clamp_size(0, 0, 320, 5) == (0, 0)
+    assert Metrics.clamp_size(675, 219, 0, 0) == (675, 219)
+}
+
+test "clamp stops width past aspect max" {
+    let out = Metrics.clamp_size(1600, 200, 320, 5)
+    assert out.1 == 200
+    assert out.0 < 1600
+    let mt = Metrics.new(out.0.to_f64(), 200.0, 320, 5)
+    assert mt.unit_x / mt.row_h > 1.4
+}
+
+test "clamp stops height past aspect min" {
+    let out = Metrics.clamp_size(600, 500, 320, 5)
+    assert out.0 == 600
+    assert out.1 < 500
+    let mt = Metrics.new(600.0, out.1.to_f64(), 320, 5)
+    assert mt.unit_x / mt.row_h < 1.1
+}

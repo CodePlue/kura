@@ -1,0 +1,610 @@
+namespace osk.cli
+
+priv const PREVIEW_CLOSE_MS: u64 = 2160
+priv const PREVIEW_END_MS: u64 = PREVIEW_CLOSE_MS + osk.motion.EXIT_MS
+
+priv fn usage() -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("Kura v${osk.platform.APP_VERSION} — Native cross-platform (Wayland & Windows) on-screen keyboard & local voice dictation\n")
+    b.push_str("usage: kura [OPTIONS]\n")
+    b.push_str("  --version, -V             Print version and exit\n")
+    b.push_str("  --check-update            Check GitHub Releases for a newer version\n")
+    b.push_str("  --update                  Download and install the latest GitHub Release\n")
+    b.push_str("  --selftest                Run the 81-case headless behavior contract\n")
+    b.push_str("  --predict PREFIX          Print suggestions for PREFIX and exit\n")
+    b.push_str("  --render OUT.PNG          Write a headless PNG snapshot (alias --snap)\n")
+    b.push_str("  --bench-frames N          Benchmark N headless frames and exit\n")
+    b.push_str("  --typed TEXT              Seed predictor for --render / --bench-frames\n")
+    b.push_str("  --theme NAME              Select color theme (12 themes + legacy aliases)\n")
+    b.push_str("  --opening NAME            Select opening animation (Arcane, Clockwork, Anvil, ...)\n")
+    b.push_str("  --size WxH                Surface dimensions for --render / --bench-frames\n")
+    b.push_str("  --scale FACTOR            Display scale factor for --render (default 1)\n")
+    b.push_str("  --menu                    Show Control Center menu in --render\n")
+    b.push_str("  --numpad                  Enable number pad in --render\n")
+    b.push_str("  --edit-nav                Show Nav edit toolbar in --render\n")
+    b.push_str("  --pick-nav SLOT           Show Nav key picker for SLOT in --render\n")
+    b.push_str("  --motion-preview MS       Preview typing, pill, hold and exit (0-${PREVIEW_END_MS} ms) in --render\n")
+    b.push_str("  --preview [0-9]           Enable interactive 0-9 visual preview mode (live or --render)\n")
+    b.push_str("  --update-preview [VER]    Show the top-bar update download icon in --render\n")
+    b.push_str("  --summon [MS]             Preview opening at MS in --render (default 40)\n")
+    b.push_str("  --voice-preview [MS]      Preview voice dictation pill at MS in --render\n")
+    b.push_str("  --transcribe-file WAV     Transcribe a 16 kHz mono 16-bit WAV offline (--profile, --keep-fillers)\n")
+    b.push_str("  --stream-file WAV         Stream a 16 kHz mono 16-bit WAV in live chunks (--stream-step MS, --keep-fillers)\n")
+    b.push_str("  --voice-levels            Check configured microphone level for 4.8 seconds\n")
+    b.push_str("  --dictate-test SECS       Record mic for SECS, transcribe offline (--keep-fillers)\n")
+    b.push_str("  --via-probe               Probe USB hidraw for a VIA keyboard and exit\n")
+    b.push_str("  --download-model          Download Cohere Transcribe 2 Nano & SmolLM2 models into data dir\n")
+    b.push_str("  --backend auto|vk|uinput|win32|noop  Injection backend (default auto)\n")
+    b.push_str("  --type TEXT               Inject TEXT via backend and exit\n")
+    b.push_str("  --list-words              List learned words and exit\n")
+    b.push_str("  --learn-word WORD         Teach a word to user history and exit\n")
+    b.push_str("  --forget-word WORD        Forget a word from user history and exit\n")
+    b.push_str("  --clear-words             Clear all learned words and exit\n")
+    b.push_str("  --no-chime                Disable embedded Chime neural ranking\n")
+    try { b.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parent_dir(p: str) -> str {
+    let bs: [u8] = p
+    let last: i64 = -1
+    for i in 0..bs.len() {
+        if bs[i] == '/' || bs[i] == '\\' { last = i.to_i64() }
+    }
+    if last <= 0 { return "" }
+    p[..last.to_u64()].clone()
+}
+
+priv fn resolve_data_dir(exe_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if osk.platform.env_var_compat("KURA_DATA_DIR", "OSK_DATA_DIR") is .Some(d) {
+        return d
+    }
+    let candidates = Vec.new<str>()
+    let exe_dir = parent_dir(exe_path)
+    if !exe_dir.is_empty() {
+        candidates.push(std.path.join(exe_dir, "data"))
+        let prefix = parent_dir(exe_dir)
+        if !prefix.is_empty() {
+            candidates.push(std.path.join(std.path.join(std.path.join(prefix, "share"), "kura"), "data"))
+        }
+    }
+    candidates.push(std.path.join(osk.platform.data_base_dir(), "data"))
+    if std.os.target() is .Linux {
+        candidates.push("/usr/local/share/kura/data")
+        candidates.push("/usr/share/kura/data")
+    }
+    candidates.push("data")
+    for c in candidates {
+        let ngm = std.path.join(c, "ngm.bin")
+        let ok = try { std.sys.Fs.exists(ngm)? } catch { std.sys.IoError { .. } => false }
+        if ok { return c.clone() }
+    }
+    "data"
+}
+
+priv fn arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let prefix = "$flag="
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == flag {
+            if i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+            return .None
+        }
+        if a.starts_with(prefix) {
+            return .Some(a[prefix.len()..].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn parse_size(s: str) -> Option<(f64, f64)> {
+    let pos = match try { s.find("x")? } catch { std.NotFound { .. } => return .None } {
+        p => p
+    }
+    let ws = s[..pos].trim()
+    let hs = s[pos + 1..].trim()
+    let w = try { std.num.parse_f64(ws)? } catch { std.Malformed { .. } => return .None }
+    let h = try { std.num.parse_f64(hs)? } catch { std.Malformed { .. } => return .None }
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        return .Some((w, h))
+    }
+    .None
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn load_chime_opt(dir: str, disabled: bool) -> Option<osk.chime.Model> needs { std.sys.Fs } {
+    if disabled { return .None }
+    try { .Some(osk.chime.load(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn run_words_cli(
+    list_words: bool,
+    learn_word: Option<str>,
+    forget_word: Option<str>,
+    clear_words: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, osk.platform.Native, std.Unsafe, std.os.Libc } {
+    let p = osk.predict.Predictor.new()
+    let loaded = try {
+        osk.history.load_history(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+    if !loaded {
+        std.sys.Stdio.eprintln("osk: cannot read history")
+        return 1
+    }
+    if forget_word is .Some(w) {
+        if p.forget_word(w) {
+            write_line("forgot '$w'")
+        } else {
+            std.sys.Stdio.eprintln("osk: word '$w' is not in learned history")
+            return 1
+        }
+    }
+    if learn_word is .Some(w) {
+        if p.learn_word(w, 1) {
+            write_line("learned '$w'")
+        } else {
+            std.sys.Stdio.eprintln("osk: invalid word '$w'")
+            return 1
+        }
+    }
+    if clear_words {
+        let count = p.learned_words().len()
+        p.clear_learned()
+        write_line("cleared $count learned words")
+    }
+    if list_words {
+        for item in p.learned_words() {
+            write_line("${item.count}\t${item.word}")
+        }
+    }
+    let _ = try {
+        osk.history.save_history_if_dirty(mut p)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("osk: saving learned history failed")
+    }
+    0
+}
+
+priv fn download_models() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let dir = osk.platform.models_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let files: Vec<(str, str, str)> = [
+        ("cohere-transcribe-2-nano", std.path.join(dir, osk.dictate.MODEL_FILE), osk.dictate.MODEL_URL),
+        ("smollm", std.path.join(dir, "smollm2-135m-q4_k_m.gguf"), "https://huggingface.co/lmstudio-community/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"),
+        ("tokenizer", std.path.join(dir, "tokenizer.json"), "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer.json"),
+    ]
+    let rc: u8 = 0
+    for item in files {
+        let name = item.0
+        let dest = item.1
+        let url = item.2
+        let present = try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => false }
+        if present {
+            write_line("osk: $name already present: $dest")
+            continue
+        }
+        write_line("osk: downloading $name from $url")
+        if !osk.dictate.download_file(url, dest, false) {
+            std.sys.Stdio.eprintln("osk: download failed: $url")
+            rc = 1
+        }
+    }
+    rc
+}
+
+// Drive only the ephemeral renderer's no-op backend. The scripted inputs
+// follow the same path as real taps, including the drag threshold on pills.
+priv fn preview_motion(mut st: osk.state.OskState, ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    let geom = st.geometry()
+    let t: u64 = 0
+    loop {
+        let now = 1000 + t
+        if t == 80 { st.press_key(206, now) } // H
+        if t == 240 { st.press_key(103, now) } // E
+        if t == 400 { st.press_key(209, now) } // L
+        if t == 1104 { st.press_key(300, now) } // Shift
+        if t == 160 || t == 320 || t == 480 || t == 1888 { st.release_key(false, now) }
+        if t == 736 || t == 848 {
+            let pill = geom.sugg[0]
+            st.on_button(osk.state.BTN_LEFT, t == 736, pill.x + 0.5 * pill.w, pill.y + 0.5 * pill.h, now)
+        }
+        if t == PREVIEW_CLOSE_MS {
+            let x = geom.close_btn
+            st.on_button(osk.state.BTN_LEFT, true, x.x + x.w * 0.5, x.y + x.h * 0.5, now)
+        }
+        let _ = st.poll_timers(now)
+        if t == ms { break }
+        t = if t + 16 < ms { t + 16 } else { ms }
+    }
+}
+
+priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.tasks.Tasks, osk.platform.Native, std.Unsafe, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--voice-daemon" {
+        let vargs = Vec.with_capacity<str>(args.len())
+        for i in 1..args.len() { vargs.push(args[i].clone()) }
+        return osk.voice.run_cli(vargs)
+    }
+    if has_flag(args, "--version") || has_flag(args, "-V") {
+        write_line("${osk.platform.APP_SLUG} ${osk.platform.APP_VERSION}")
+        return 0
+    }
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        let raw = std.bytes.of_str(usage())
+        let _ = try { std.sys.Stdio.write_out_no_sigpipe(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+        return 0
+    }
+
+    let exe_path = if std.os.target() is .Windows {
+        osk.win32.current_exe_path()
+    } else {
+        match std.os.argv0_bytes() {
+            .Some(b) => try { b.into_str()? } catch { std.Malformed { .. } => "" }
+            .None => ""
+        }
+    }
+    osk.update.cleanup_old_binary(exe_path)
+
+    if has_flag(args, "--check-update") {
+        match osk.update.check_latest() {
+            .Some(info) => {
+                write_line("Update available: v${info.version} (current v${osk.platform.APP_VERSION}) — ${info.html_url}")
+                return 0
+            }
+            .None => {
+                write_line("Kura v${osk.platform.APP_VERSION} is up to date.")
+                return 0
+            }
+        }
+    }
+    if has_flag(args, "--update") {
+        match osk.update.check_latest() {
+            .Some(info) => {
+                write_line("Updating Kura v${osk.platform.APP_VERSION} -> v${info.version}...")
+                match osk.update.install_update(info, exe_path) {
+                    .Ok(_) => {
+                        write_line("Updated successfully.")
+                        return 0
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("kura: update failed: $e")
+                        return 1
+                    }
+                }
+            }
+            .None => {
+                write_line("Kura v${osk.platform.APP_VERSION} is already up to date.")
+                return 0
+            }
+        }
+    }
+
+    if has_flag(args, "--via-probe") {
+        write_line(osk.via.probe_line())
+        return 0
+    }
+
+    if has_flag(args, "--download-model") {
+        return download_models()
+    }
+
+    let remove_fillers = !has_flag(args, "--keep-fillers")
+
+    if arg_value(args, "--stream-file") is .Some(wav_path) {
+        let step_ms: u64 = match arg_value(args, "--stream-step") {
+            .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            .None => 0u64
+        }
+        match osk.dictate.stream_file_demo_opts(wav_path, step_ms, remove_fillers) {
+            .Ok(summary) => { write_line(summary); return 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("osk: streaming failed: $e"); return 1 }
+        }
+    }
+
+    if arg_value(args, "--transcribe-file") is .Some(wav_path) {
+        let show_prof = has_flag(args, "--profile")
+        match osk.dictate.transcribe_file_profiled_opts(wav_path, remove_fillers) {
+            .Ok(res) => {
+                write_line("load ${res.0} ms, transcribe ${res.1} ms: ${res.2}")
+                if show_prof {
+                    write_line("profile: ${res.3.format()}")
+                }
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("osk: transcription failed: $e")
+                return 1
+            }
+        }
+    }
+
+    if has_flag(args, "--voice-levels") {
+        let profile = osk.voice_text.load("")
+        write_line("Pause briefly, then speak at your normal volume.")
+        match osk.dictate.calibrate(profile.source) {
+            .Ok(report) => { write_line(report); return 0 }
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1 }
+        }
+    }
+    if arg_value(args, "--dictate-test") is .Some(sec_s) {
+        let secs = try { std.num.parse_u64(sec_s)? } catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("osk: invalid --dictate-test '$sec_s'"); return 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("osk: invalid --dictate-test '$sec_s'"); return 2 }
+        }
+        match osk.dictate.record_and_transcribe_opts(secs, remove_fillers) {
+            .Ok(text) => { write_line(text); return 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("osk: dictation failed: $e"); return 1 }
+        }
+    }
+
+    // History management commands need no language files
+    let list_words = has_flag(args, "--list-words")
+    let clear_words = has_flag(args, "--clear-words")
+    let learn_word = arg_value(args, "--learn-word")
+    let forget_word = arg_value(args, "--forget-word")
+    if list_words || clear_words || learn_word.is_some() || forget_word.is_some() {
+        return run_words_cli(list_words, learn_word, forget_word, clear_words)
+    }
+
+    // --type TEXT needs only injection backend
+    if arg_value(args, "--type") is .Some(text) {
+        let mode_s = arg_value(args, "--backend") ?? "auto"
+        let mode = match osk.backend.BackendMode.from_str(mode_s) {
+            .Some(m) => m
+            .None => {
+                std.sys.Stdio.eprintln("osk: invalid --backend '$mode_s' (expected auto, vk, uinput, win32, noop)")
+                return 2
+            }
+        }
+        let be = match osk.backend.Backend.init(mode) {
+            .Ok(b) => b
+            .Err(e) => { std.sys.Stdio.eprintln("osk: $e"); return 1 }
+        }
+        defer { be.destroy() }
+        osk.platform.sleep_ms(300)
+        let map = osk.typekey.CharMap.new()
+        let rec = osk.typekey.KeyRec.new()
+        match osk.typekey.type_text(mut rec, map, text) {
+            .Ok(_) => {
+                for ev in rec.events {
+                    if ev.press { be.press(ev.code) } else { be.release(ev.code) }
+                    if !ev.press { osk.platform.sleep_ms(20) }
+                }
+                be.pump()
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("osk: no key for codepoint ${e.c}")
+                return 1
+            }
+        }
+    }
+
+    // Hide an Explorer-spawned console immediately before loading language/chime data
+    // so the console window never flashes or steals focus during startup.
+    let want_selftest = has_flag(args, "--selftest")
+    let want_predict = has_flag(args, "--predict")
+    let render_path: Option<str> = match arg_value(args, "--render") {
+        .Some(p) => .Some(p)
+        .None => arg_value(args, "--snap")
+    }
+    let bench_str = arg_value(args, "--bench-frames")
+    let live_overlay = !want_selftest && !want_predict && render_path.is_none() && bench_str.is_none()
+    if live_overlay && (std.os.target() is .Windows) {
+        osk.win32.hide_owned_console()
+    }
+
+    let data_dir = resolve_data_dir(exe_path)
+    let lang = try { osk.language.load(data_dir)? } catch {
+        std.sys.IoError { .. } => {
+            if want_selftest {
+                std.sys.Stdio.eprintln("osk: failed to load language data from $data_dir")
+                return 1
+            }
+            osk.language.Language.empty()
+        }
+        std.Malformed { .. } => {
+            if want_selftest {
+                std.sys.Stdio.eprintln("osk: malformed language data in $data_dir")
+                return 1
+            }
+            osk.language.Language.empty()
+        }
+    }
+
+    // --selftest
+    if want_selftest {
+        let report = osk.selftest.run(lang)
+        write_line(report.format())
+        return if report.ok() { 0 } else { 1 }
+    }
+
+    let no_chime = has_flag(args, "--no-chime")
+
+    // --predict PREFIX
+    if want_predict {
+        let prefix = arg_value(args, "--predict") ?? ""
+        let chime = load_chime_opt(data_dir, no_chime)
+        let pred = osk.predict.Predictor.new()
+        pred.set_learning(false)
+        let ctl = osk.controller.Controller.with_chime(
+            osk.controller.ControllerConfig.new(),
+            move pred,
+            move lang,
+            move chime,
+        )
+        ctl.sync_field(.Some(prefix), false, true)
+        let row = ctl.suggestions()
+        let out = ""
+        for i in 0..row.len() {
+            if i > 0 { out.push(" ") }
+            out.push(row[i])
+        }
+        write_line(out)
+        return 0
+    }
+
+    // Headless --render / --snap / --bench-frames
+    if render_path.is_some() || bench_str.is_some() {
+        let typed = arg_value(args, "--typed")
+        let theme = arg_value(args, "--theme")
+        let menu = has_flag(args, "--menu")
+        let chime = load_chime_opt(data_dir, no_chime)
+        let st = osk.state.OskState.new_ephemeral(move lang, move chime, typed, theme, menu)
+        if has_flag(args, "--numpad") { st.set_numpad(true) }
+        if has_flag(args, "--preview") || arg_value(args, "--preview").is_some() {
+            let v: u64 = match arg_value(args, "--preview") {
+                .Some(s) => try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => osk.preview.DEFAULT_VARIANT, std.Overflow { .. } => osk.preview.DEFAULT_VARIANT }
+                .None => osk.preview.DEFAULT_VARIANT
+            }
+            st.preview.enable(v)
+        }
+        if has_flag(args, "--update-preview") || arg_value(args, "--update-preview").is_some() {
+            let ver = arg_value(args, "--update-preview") ?? "0.2.0"
+            st.set_update_preview(ver)
+        }
+        if has_flag(args, "--edit-nav") { st.set_nav_edit_mode(true) }
+        if arg_value(args, "--pick-nav") is .Some(slot_s) {
+            let slot = try { std.num.parse_u64(slot_s)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            st.set_nav_edit_mode(true)
+            if slot < st.nav_slots.len() {
+                st.nav_picker_slot = .Some(slot)
+                st.last_picker_slot = slot
+                st.picker_anim = 1.0
+            }
+        }
+        if arg_value(args, "--opening") is .Some(op_name) {
+            if osk.openings.index_by_name(op_name) is .Some(idx) { st.opening_idx = idx }
+        }
+        if has_flag(args, "--summon") {
+            let ms: u64 = match arg_value(args, "--summon") {
+                .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 40u64, std.Overflow { .. } => 40u64 }
+                .None => 40u64
+            }
+            st.set_summon_preview(ms)
+        }
+        if has_flag(args, "--voice-preview") {
+            let ms: u64 = match arg_value(args, "--voice-preview") {
+                .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 1400u64, std.Overflow { .. } => 1400u64 }
+                .None => 1400u64
+            }
+            st.set_voice_preview(ms)
+            if std.sys.Env.var("OSK_VOICE_COMPACT") == .Some("1") {
+                st.dict_preview = ""
+                st.dict_partial = ""
+            }
+        }
+        if arg_value(args, "--size") is .Some(sz_s) {
+            match parse_size(sz_s) {
+                .Some(sz) => { st.size_w = sz.0; st.size_h = sz.1 }
+                .None => {
+                    std.sys.Stdio.eprintln("osk: invalid --size '$sz_s', expected positive WxH")
+                    return 2
+                }
+            }
+        }
+        if arg_value(args, "--motion-preview") is .Some(at) {
+            let ms = try { std.num.parse_u64(at)? } catch {
+                std.Malformed { .. } => PREVIEW_END_MS + 1
+                std.Overflow { .. } => PREVIEW_END_MS + 1
+            }
+            if ms > PREVIEW_END_MS {
+                std.sys.Stdio.eprintln("osk: --motion-preview expects 0-${PREVIEW_END_MS} milliseconds")
+                return 2
+            }
+            preview_motion(mut st, ms)
+        }
+        let scale_120: i32 = 120
+        if arg_value(args, "--scale") is .Some(sc_s) {
+            let sc = try { std.num.parse_f64(sc_s)? } catch { std.Malformed { .. } => 1.0 }
+            if sc > 0.25 && sc <= 4.0 { scale_120 = (sc * 120.0 + 0.5).floor().to_i32() }
+        }
+        if bench_str is .Some(n_s) {
+            let frames = try { std.num.parse_u64(n_s)? } catch {
+                std.Malformed { .. } => 60u64
+                std.Overflow { .. } => 60u64
+            }
+            let res = osk.render.bench_headless_frames(mut st, frames)
+            let ms_x100 = (res.0 * 100.0 + 0.5).floor().to_u64()
+            let whole = ms_x100 / 100
+            let frac = ms_x100 % 100
+            let fpad = if frac < 10 { "0$frac" } else { "$frac" }
+            write_line("osk (blood) headless $frames frames, mean ${whole}.${fpad} ms")
+        }
+        if render_path is .Some(out) {
+            if !osk.render.render_headless_png(mut st, out, scale_120) {
+                std.sys.Stdio.eprintln("osk: failed to render PNG to $out")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    // Live Wayland layer-shell overlay
+    let mode_s = arg_value(args, "--backend") ?? "auto"
+    let mode = match osk.backend.BackendMode.from_str(mode_s) {
+        .Some(m) => m
+        .None => {
+            std.sys.Stdio.eprintln("osk: invalid --backend '$mode_s' (expected auto, vk, uinput, win32, noop)")
+            return 2
+        }
+    }
+    let be = match osk.backend.Backend.init(mode) {
+        .Ok(b) => b
+        .Err(e) => {
+            std.sys.Stdio.eprintln("osk: $e")
+            if std.os.target() is .Windows { osk.win32.show_error_dialog("osk: $e") }
+            return 1
+        }
+    }
+    let chime = load_chime_opt(data_dir, no_chime)
+    let theme = arg_value(args, "--theme")
+    let st = osk.state.OskState.new_live(move lang, move chime, move be, theme)
+    st.exe_path = exe_path
+    if has_flag(args, "--preview") || arg_value(args, "--preview").is_some() {
+        let v: u64 = match arg_value(args, "--preview") {
+            .Some(s) => try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => osk.preview.DEFAULT_VARIANT, std.Overflow { .. } => osk.preview.DEFAULT_VARIANT }
+            .None => osk.preview.DEFAULT_VARIANT
+        }
+        st.preview.enable(v)
+    }
+    osk.ui_host.run_overlay(mut st)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix } {
+    provide { std.tasks.PoolTasks, osk.platform.Native, std.Unsafe, std.os.Libc } {
+        run_main()
+    }
+}
+
+test "main selftest" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let report = osk.selftest.run(lang)
+        assert report.ok()
+    }
+}

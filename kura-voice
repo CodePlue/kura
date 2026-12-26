@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable launcher for the standalone Kura voice dictation daemon (`kura-voice`).
+# Resolves the sibling `kura` binary automatically and optionally detects the
+# focused app class on Hyprland, Sway, or Niri when per-app rules exist in voice.tsv.
+
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -x "${SELF_DIR}/kura" ]]; then
+    KURA_BIN="${SELF_DIR}/kura"
+elif command -v kura >/dev/null 2>&1; then
+    KURA_BIN="$(command -v kura)"
+else
+    echo "kura-voice: cannot find 'kura' binary" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    --start|--toggle)
+        app="${KURA_VOICE_APP:-${OSK_VOICE_APP:-}}"
+        cfg="${KURA_VOICE_CONFIG:-${OSK_VOICE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kura/voice.tsv}}"
+        if [[ ! -f "$cfg" && -f "${XDG_CONFIG_HOME:-$HOME/.config}/osk/voice.tsv" ]]; then
+            cfg="${XDG_CONFIG_HOME:-$HOME/.config}/osk/voice.tsv"
+        fi
+        if [[ -z "$app" && -r "$cfg" ]] && grep -q '^app	' "$cfg"; then
+            if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+                app="$(hyprctl -j activewindow 2>/dev/null | jq -r '.class // empty' 2>/dev/null || true)"
+            elif [[ -n "${SWAYSOCK:-}" ]] && command -v swaymsg >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+                app="$(swaymsg -t get_tree 2>/dev/null | jq -r '.. | select(.focused? == true) | (.app_id // .window_properties.class // empty)' 2>/dev/null | head -n1 || true)"
+            elif [[ -n "${NIRI_SOCKET:-}" ]] && command -v niri >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+                app="$(niri msg -j focused-window 2>/dev/null | jq -r '.app_id // empty' 2>/dev/null || true)"
+            fi
+        fi
+        if [[ -n "$app" ]]; then
+            exec "$KURA_BIN" --voice-daemon "$@" --app "$app"
+        fi
+        ;;
+esac
+
+exec "$KURA_BIN" --voice-daemon "$@"

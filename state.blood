@@ -1,0 +1,2664 @@
+// bandage-ignore-file test-only-definition -- State inspection methods are exercised by headless UI tests.
+namespace osk.state
+
+// Complete interactive UI state for osk (keys, modifiers, suggestions,
+// drag/resize, settings Control Center, programmable Nav editor & picker).
+
+pub const TOAST_MS: u64 = 1500
+pub const PILL_DRAG_THRESHOLD: f64 = 6.0
+pub const DICT_FRAME_MS: u64 = 33
+pub const ANIM_FRAME_MS: u64 = 16
+
+@derive(Copy, Eq)
+pub enum DictState {
+    Idle
+    Recording
+    Transcribing
+}
+
+pub const BTN_LEFT: i32 = 272
+pub const BTN_RIGHT: i32 = 273
+
+pub const DRAG_NONE: i32 = 0
+pub const DRAG_MOVE: i32 = 1
+pub const DRAG_RESIZE: i32 = 2
+pub const DRAG_PILL: i32 = 3
+pub const DRAG_NAV_SLOT: i32 = 4
+
+@derive(Copy)
+pub struct KeyAnim {
+    pub id: u64
+    pub hover: f64
+    pub hov_vel: f64
+    pub stroke: Option<osk.motion.Stroke>
+    pub mod_t: f64
+    pub mod_vel: f64
+}
+
+pub struct SuggAnim {
+    pub word: str
+    pub prev_word: str
+    pub opacity: f64
+    pub op_vel: f64
+    pub text_t: f64
+    pub changed_at: Option<u64>
+    pub stroke: Option<osk.motion.Stroke>
+    pub hover: f64
+    pub hov_vel: f64
+}
+
+priv fn default_sugg_anims() -> Vec<SuggAnim> {
+    let out = Vec.with_capacity<SuggAnim>(5)
+    for _ in 0..5u64 {
+        out.push(SuggAnim {
+            word: "", prev_word: "",
+            opacity: 0.0, op_vel: 0.0,
+            text_t: 1.0, changed_at: .None, stroke: .None,
+            hover: 0.0, hov_vel: 0.0,
+        })
+    }
+    out
+}
+
+// Critically damped approximation for hover, opacity and modifier colours.
+// Key travel and the effect sequences use the sampled Rune tracks in motion.blood.
+priv fn spring_step(x: f64, v: f64, target: f64, dt_s: f64, dur_s: f64) -> (f64, f64, bool) {
+    let dx = x - target
+    if dx.abs() <= 0.002 && v.abs() <= 0.02 {
+        return (target, 0.0, false)
+    }
+    let omega = 6.283185307179586 / dur_s.max(0.02)
+    let u = (omega * dt_s).clamp(0.0, 4.0)
+    let e = 1.0 / (1.0 + u + 0.5 * u * u + 0.1666667 * u * u * u + 0.0416667 * u * u * u * u)
+    let c2 = v + omega * dx
+    let nx = (target + e * (dx + c2 * dt_s)).clamp(0.0, 1.0)
+    let nv = e * (v - omega * c2 * dt_s)
+    if (nx - target).abs() <= 0.002 && nv.abs() <= 0.02 {
+        (target, 0.0, true)
+    } else {
+        (nx, nv, true)
+    }
+}
+
+priv fn approach(cur: f64, target: f64, dt_ms: f64, tau_ms: f64) -> (f64, bool) {
+    let diff = target - cur
+    if diff.abs() <= 0.003 {
+        return (target, false)
+    }
+    let u = (dt_ms / tau_ms).clamp(0.0, 4.0)
+    let factor = 1.0 - 1.0 / (1.0 + u + 0.5 * u * u + 0.1667 * u * u * u)
+    let next = cur + diff * factor
+    if (target - next).abs() <= 0.003 {
+        (target, true)
+    } else {
+        (next, true)
+    }
+}
+
+pub struct MenuRects {
+    pub top_y: f64
+    pub panel: osk.geometry.Rect
+    pub scale: f64
+    pub pad: f64
+    pub col_gap: f64
+    pub row_gap: f64
+    pub control_h: f64
+    pub divider_x: f64
+    pub sw_prediction: osk.geometry.Rect
+    pub sw_tab_accept: osk.geometry.Rect
+    pub sw_numpad: osk.geometry.Rect
+    pub sw_always_on_top: osk.geometry.Rect
+    pub sw_stream_dictation: osk.geometry.Rect
+    pub sw_remove_fillers: osk.geometry.Rect
+    pub nav_left: osk.geometry.Rect
+    pub nav_right: osk.geometry.Rect
+    pub nav_edit_btn: osk.geometry.Rect
+    pub opening_heading_x: f64
+    pub opening_heading_y: f64
+    pub opening_heading_w: f64
+    pub opening_heading_h: f64
+    pub opening_cards: Vec<osk.geometry.Rect>
+    pub theme_heading_x: f64
+    pub theme_heading_y: f64
+    pub theme_heading_w: f64
+    pub theme_heading_h: f64
+    pub theme_cards: Vec<osk.geometry.Rect>
+}
+
+pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64) -> MenuRects {
+    let m = geom.metrics
+    let top_y = geom.bar.h
+    let panel_y = geom.bar.h + m.menu_below_bar()
+    let sz = m.menu_size(size_w - 2.0 * m.margin, size_h - panel_y - m.margin, osk.theme.THEME_COUNT, 4, osk.openings.OPENING_COUNT)
+    let width = sz.0
+    let height = sz.1
+    let k = sz.2
+    let scale = m.s * k / osk.metrics.U0
+    let panel_x = (geom.menu_btn.x + geom.menu_btn.w - width).max(m.margin)
+    let panel = osk.geometry.Rect { x: panel_x, y: panel_y, w: width, h: height }
+
+    let pad = m.menu_pad() * k
+    let col_gap = m.menu_col_gap() * k
+    let row_gap = m.menu_row_gap() * k
+    let pane_gap = m.menu_pane_gap() * k
+    let left_x = panel_x + pad
+    let left_w = m.menu_left_w() * k
+    let divider_x = left_x + left_w + pane_gap * 0.5
+    let right_x = left_x + left_w + pane_gap
+    let right_w = m.menu_right_w() * k
+    let toggle_w = (left_w - col_gap).max(0.0)
+    let control_h = m.menu_toggle_h() * k
+
+    let y0 = panel_y + pad
+    let sw_prediction = osk.geometry.Rect { x: left_x, y: y0, w: toggle_w * 0.4, h: control_h }
+    let sw_tab_accept = osk.geometry.Rect { x: left_x + toggle_w * 0.4 + col_gap, y: y0, w: toggle_w * 0.6, h: control_h }
+
+    let y1 = y0 + control_h + row_gap
+    let sw_numpad = osk.geometry.Rect { x: left_x, y: y1, w: toggle_w * 0.4, h: control_h }
+    let sw_always_on_top = osk.geometry.Rect { x: left_x + toggle_w * 0.4 + col_gap, y: y1, w: toggle_w * 0.6, h: control_h }
+
+    let y2 = y1 + control_h + row_gap
+    let sw_stream_dictation = osk.geometry.Rect { x: left_x, y: y2, w: toggle_w * 0.4, h: control_h }
+    let sw_remove_fillers = osk.geometry.Rect { x: left_x + toggle_w * 0.4 + col_gap, y: y2, w: toggle_w * 0.6, h: control_h }
+
+    let y3 = y2 + control_h + row_gap
+    let edit_w = 89.0 * scale
+    let edit_h = 30.0 * scale
+    let nav_edit_btn = osk.geometry.Rect {
+        x: left_x + left_w - edit_w,
+        y: y3 + (control_h - edit_h) * 0.5,
+        w: edit_w,
+        h: edit_h,
+    }
+    let radio_w = 57.0 * scale
+    let radio_h = 27.0 * scale
+    let sides_w = 2.0 * radio_w + 4.0 * scale
+    let sides_x = (nav_edit_btn.x - 10.0 * scale - sides_w).max(left_x + left_w * 0.35)
+    let radio_y = y3 + (control_h - radio_h) * 0.5
+    let nav_left = osk.geometry.Rect { x: sides_x + 2.0 * scale, y: radio_y, w: radio_w, h: radio_h }
+    let nav_right = osk.geometry.Rect { x: sides_x + 2.0 * scale + radio_w, y: radio_y, w: radio_w, h: radio_h }
+
+    // Left bottom: Opening animation picker (5 columns x 2 rows of one-word pills)
+    let opening_heading_x = left_x
+    let opening_heading_y = y3 + control_h
+    let opening_heading_w = left_w
+    let opening_heading_h = m.menu_section_gap() * k
+    let openings_y = opening_heading_y + opening_heading_h
+    let o_cols = osk.metrics.OPENING_COLUMNS
+    let o_gap = col_gap * 0.75
+    let o_card_w = ((left_w - (o_cols - 1).to_f64() * o_gap) / o_cols.to_f64()).max(1.0)
+    let card_h = m.menu_card_h() * k
+    let opening_cards = Vec.with_capacity<osk.geometry.Rect>(osk.openings.OPENING_COUNT)
+    for idx in 0..osk.openings.OPENING_COUNT {
+        let r = idx / o_cols
+        let c = idx % o_cols
+        opening_cards.push(osk.geometry.Rect {
+            x: left_x + c.to_f64() * (o_card_w + o_gap),
+            y: openings_y + r.to_f64() * (card_h + row_gap),
+            w: o_card_w,
+            h: card_h,
+        })
+    }
+
+    // Right column: Theme cards (2 columns x 6 rows)
+    let theme_heading_x = right_x
+    let theme_heading_y = panel_y + pad
+    let theme_heading_w = right_w
+    let theme_heading_h = m.menu_section_gap() * k
+    let themes_y = theme_heading_y + theme_heading_h
+    let card_w = m.menu_col_w() * k
+    let theme_cards = Vec.with_capacity<osk.geometry.Rect>(osk.theme.THEME_COUNT)
+    for idx in 0..osk.theme.THEME_COUNT {
+        let r = idx / osk.metrics.THEME_COLUMNS
+        let c = idx % osk.metrics.THEME_COLUMNS
+        theme_cards.push(osk.geometry.Rect {
+            x: right_x + c.to_f64() * (card_w + col_gap),
+            y: themes_y + r.to_f64() * (card_h + row_gap),
+            w: card_w,
+            h: card_h,
+        })
+    }
+
+    MenuRects {
+        top_y, panel, scale, pad, col_gap, row_gap, control_h, divider_x,
+        sw_prediction, sw_tab_accept, sw_numpad, sw_always_on_top,
+        sw_stream_dictation, sw_remove_fillers,
+        nav_left, nav_right, nav_edit_btn,
+        opening_heading_x, opening_heading_y, opening_heading_w, opening_heading_h, opening_cards,
+        theme_heading_x, theme_heading_y, theme_heading_w, theme_heading_h, theme_cards,
+    }
+}
+
+pub struct NavEditBarRects {
+    pub add_btn: osk.geometry.Rect
+    pub flip_btn: osk.geometry.Rect
+    pub revert_btn: osk.geometry.Rect
+    pub defaults_btn: osk.geometry.Rect
+    pub done_btn: osk.geometry.Rect
+}
+
+pub fn compute_nav_edit_bar_rects(geom: osk.geometry.Geometry) -> NavEditBarRects {
+    let m = geom.metrics
+    let y = m.pill_y()
+    let h = m.pill_h
+    let gap = m.pill_gap.max(5.0)
+    let left = m.margin + 0.5 * m.g + m.pill_h + m.pill_gap
+    let right = (geom.mic_btn.x - m.pill_gap).max(left)
+    let avail = (right - left).max(0.0)
+    let w_add = (m.s * 1.35).min(avail * 0.17)
+    let w_flip = (m.s * 2.15).min(avail * 0.27)
+    let w_rev = (m.s * 1.45).min(avail * 0.18)
+    let w_def = (m.s * 1.65).min(avail * 0.20)
+    let w_done = (m.s * 1.25).min(avail * 0.16)
+    let total = w_add + w_flip + w_rev + w_def + w_done + 4.0 * gap
+    let x = left + ((avail - total) * 0.5).max(0.0)
+    let add_btn = osk.geometry.Rect { x, y, w: w_add, h }
+    x = x + w_add + gap
+    let flip_btn = osk.geometry.Rect { x, y, w: w_flip, h }
+    x = x + w_flip + gap
+    let revert_btn = osk.geometry.Rect { x, y, w: w_rev, h }
+    x = x + w_rev + gap
+    let defaults_btn = osk.geometry.Rect { x, y, w: w_def, h }
+    x = x + w_def + gap
+    let done_btn = osk.geometry.Rect { x, y, w: w_done, h }
+    NavEditBarRects { add_btn, flip_btn, revert_btn, defaults_btn, done_btn }
+}
+
+pub struct PickerItemRect {
+    pub cat_idx: u64
+    pub rect: osk.geometry.Rect
+}
+
+pub struct NavPickerRects {
+    pub top_y: f64
+    pub panel: osk.geometry.Rect
+    pub k: f64
+    pub pad: f64
+    pub header_h: f64
+    pub remove_btn: osk.geometry.Rect
+    pub close_btn: osk.geometry.Rect
+    pub scroll_area: osk.geometry.Rect
+    pub max_scroll: f64
+    pub items: Vec<PickerItemRect>
+}
+
+pub fn compute_nav_picker_rects(
+    geom: osk.geometry.Geometry,
+    size_w: f64,
+    size_h: f64,
+    nav_side: osk.nav.NavSide,
+    nav_len: u64,
+    scroll: f64,
+) -> NavPickerRects {
+    let m = geom.metrics
+    let top_y = geom.bar.h
+    let avail_w = (size_w - 2.0 * m.margin).max(200.0)
+    let avail_h = (size_h - top_y - m.margin).max(140.0)
+    let base_w = 420.0
+    let k = (avail_w / base_w).min(avail_h / 200.0).min(1.0)
+    let panel_w = base_w * k
+    let panel_h = (avail_h - 6.0).clamp(130.0, 238.0)
+    let pad = 8.0 * k
+
+    let main_cols = osk.geometry.grid_cols(osk.layout.layout_compact())
+    let nav_col_count = osk.geometry.nav_cols_for(nav_len)
+    let nav_block_x = m.margin + match nav_side {
+        .Right => main_cols.to_f64() / 20.0 * m.unit_x
+        .Left => 0.0
+    }
+    let nav_block_w = nav_col_count.to_f64() * m.unit_x
+    let ideal_x = match nav_side {
+        .Right => nav_block_x - 6.0 - panel_w
+        .Left => nav_block_x + nav_block_w + 6.0
+    }
+    let max_x = (size_w - m.margin - panel_w).max(m.margin)
+    let panel_x = ideal_x.clamp(m.margin, max_x)
+    let max_y = (size_h - m.margin - panel_h).max(top_y)
+    let panel_y = (top_y + 3.0).min(max_y)
+    let panel = osk.geometry.Rect { x: panel_x, y: panel_y, w: panel_w, h: panel_h }
+
+    let header_h = 30.0 * k
+    let close_sz = 20.0 * k
+    let close_btn = osk.geometry.Rect {
+        x: panel_x + panel_w - pad - close_sz,
+        y: panel_y + (header_h - close_sz) * 0.5,
+        w: close_sz,
+        h: close_sz,
+    }
+    let rem_w = 54.0 * k
+    let remove_btn = osk.geometry.Rect {
+        x: close_btn.x - 5.0 * k - rem_w,
+        y: close_btn.y,
+        w: rem_w,
+        h: close_sz,
+    }
+    let scroll_area = osk.geometry.Rect {
+        x: panel_x,
+        y: panel_y + header_h + 1.0,
+        w: panel_w,
+        h: (panel_h - header_h - 1.0).max(0.0),
+    }
+
+    let cat = osk.nav.catalog()
+    let cats: [osk.nav.NavCategory; 4] = [.Nav, .Edit, .Media, .Fn]
+    let gap = 3.5 * k
+    let row_gap = 4.0 * k
+    let per_row: u64 = 6
+    let btn_w = (panel_w - 2.0 * pad - (per_row.to_f64() - 1.0) * gap) / per_row.to_f64()
+    let btn_h = 19.0 * k
+    let sec_h = 14.0 * k
+    let y = scroll_area.y + 6.0 * k - scroll
+    let content_top = scroll_area.y + 6.0 * k
+    let cy = content_top
+    let items = Vec.with_capacity<PickerItemRect>(cat.len())
+
+    for ci in 0..4u64 {
+        let want = cats[ci]
+        y = y + sec_h + row_gap
+        cy = cy + sec_h + row_gap
+        let col: u64 = 0
+        for idx in 0..cat.len() {
+            if cat[idx].category == want {
+                let rx = panel_x + pad + col.to_f64() * (btn_w + gap)
+                items.push(PickerItemRect {
+                    cat_idx: idx,
+                    rect: osk.geometry.Rect { x: rx, y, w: btn_w, h: btn_h },
+                })
+                col += 1
+                if col == per_row {
+                    col = 0
+                    y = y + btn_h + row_gap
+                    cy = cy + btn_h + row_gap
+                }
+            }
+        }
+        if col > 0 {
+            y = y + btn_h + row_gap
+            cy = cy + btn_h + row_gap
+        }
+    }
+    let content_h = (cy - content_top) + 12.0 * k
+    let max_scroll = (content_h - scroll_area.h).max(0.0)
+
+    NavPickerRects {
+        top_y, panel, k, pad, header_h, remove_btn, close_btn, scroll_area, max_scroll, items,
+    }
+}
+
+// Input and rendering both depend on the same layout parameters. Their
+// caches refresh independently since input can arrive between frames.
+pub struct GeometryCache {
+    pub geom: osk.geometry.Geometry
+    w: f64
+    h: f64
+    numpad: bool
+    side: osk.nav.NavSide
+    slots: Vec<u64>
+}
+
+pub fn GeometryCache.new() -> GeometryCache {
+    GeometryCache { geom: osk.geometry.Geometry.empty(), w: -1.0, h: -1.0, numpad: false, side: .Right, slots: [] }
+}
+
+pub fn GeometryCache.refresh(mut me: GeometryCache, w: f64, h: f64, numpad: bool, side: osk.nav.NavSide, slots: Vec<u64>) -> bool {
+    if me.w == w && me.h == h && me.numpad == numpad && me.side == side && me.slots == slots {
+        return false
+    }
+    me.geom = osk.geometry.compute_geometry_for(w, h, numpad, side, slots)
+    me.w = w
+    me.h = h
+    me.numpad = numpad
+    me.side = side
+    me.slots = slots.clone()
+    true
+}
+
+pub struct OskState {
+    hit: GeometryCache
+    main_rows: Vec<Vec<osk.key.Key>>
+    pub ctl: osk.controller.Controller
+    pub backend: osk.backend.Backend
+    pub interaction: osk.interaction.Interaction
+    pub pos_x: f64
+    pub pos_y: f64
+    pub size_w: f64
+    pub size_h: f64
+    pub numpad: bool
+    pub always_on_top: bool
+    pub stream_dictation: bool
+    pub remove_fillers: bool
+    pub nav_side: osk.nav.NavSide
+    pub nav_slots: Vec<u64>
+    pub nav_edit_mode: bool
+    pub nav_edit_backup_slots: Option<Vec<u64>>
+    pub nav_edit_backup_side: osk.nav.NavSide
+    pub nav_confirm_reset: bool
+    pub nav_picker_slot: Option<u64>
+    pub nav_picker_scroll: f64
+    pub nav_drag_slot: Option<u64>
+    pub nav_drag_origin_x: f64
+    pub nav_drag_origin_y: f64
+    pub nav_drag_moved: bool
+    pub nav_drag_backup_slots: Option<Vec<u64>>
+    pub nav_drag_backup_side: osk.nav.NavSide
+    pub theme_idx: u64
+    pub preview_theme_idx: Option<u64>
+    pub opening_idx: u64
+    pub hover_opening_idx: Option<u64>
+    pub menu_open: bool
+    pub toast_msg: Option<str>
+    pub toast_until: u64
+    pub persist_user_data: bool
+    pub exit_start_ms: Option<u64>
+    pub exit_t: f64
+    pub reduced_motion: bool
+    pub hover_key: Option<u64>
+    pub hover_sugg: Option<u64>
+    pub hover_x: f64
+    pub hover_y: f64
+    pub pointer_inside: bool
+    pub drag_mode: i32
+    pub drag_start_px: f64
+    pub drag_start_py: f64
+    pub drag_origin_x: f64
+    pub drag_origin_y: f64
+    pub resize_origin_w: f64
+    pub resize_origin_h: f64
+    pub drag_pill_idx: u64
+    pub drag_tracker: osk.geometry.DragTracker
+    pub drag_frac_x: f64
+    pub drag_frac_y: f64
+    pub has_relative_pointer: bool
+    pub pill_drag_active: bool
+    pub quit_requested: bool
+    pub geometry_dirty: bool
+    pub layer_dirty: bool
+    pub redraw_needed: bool
+    pub last_export_sig: str
+    pub summon_pending: bool
+    pub summon_start_ms: Option<u64>
+    pub summon_elapsed_ms: u64
+    pub arcane_summon: bool
+    pub anim_last_ms: u64
+    pub key_anims: Vec<KeyAnim>
+    pub sugg_anims: Vec<SuggAnim>
+    pub sugg_targets: Vec<str>
+    pub hover_chrome: i32 // 0=none, 1=mic, 2=menu, 3=close, 4=resize, 5=update
+    pub mic_hover: f64
+    pub mic_armed_anim: f64
+    pub menu_hover: f64
+    pub close_hover: f64
+    pub resize_hover: f64
+    pub update_hover: f64
+    pub update_available: Option<osk.update.ReleaseInfo>
+    pub update_downloading: bool
+    pub update_check_pending: bool
+    pub update_cmd: i32 // 0=none, 1=install_now
+    pub update_relaunch_path: Option<str>
+    pub auto_check_updates: bool
+    pub exe_path: str
+    pub menu_anim: f64
+    pub picker_anim: f64
+    pub last_picker_slot: u64
+    pub tog_pred: f64
+    pub tog_tab: f64
+    pub tog_num: f64
+    pub tog_top: f64
+    pub tog_stream: f64
+    pub tog_fillers: f64
+    pub nav_side_anim: f64 // 0.0 = Left, 1.0 = Right
+    pub theme_from_idx: u64
+    pub theme_to_idx: u64
+    pub theme_blend: f64
+    pub dict_preview: str
+    pub dict_partial: str
+    pub dict_cancelled: bool
+    pub dict_state: DictState
+    pub dict_cmd: i32 // 0=none, 1=start_record, 2=stop_and_transcribe
+    pub dict_frame_due: u64
+    pub voice_pill: osk.voice.PillMotion
+    pub voice_meter: osk.voice.OscState
+    pub voice_pill_start_ms: u64
+    pub voice_pill_fade_ms: u64
+    pub voice_pill_now: u64
+    pub voice_pill_visible: bool
+    pub voice_pill_portal: f64
+    pub voice_pill_closing: bool
+    pub ime_active: bool
+    pub preview: osk.preview.PreviewState
+}
+
+priv fn compute_initial_size(cfg: osk.config.Config) -> (f64, f64) {
+    let total_cols = osk.geometry.total_cols_for(cfg.numpad, cfg.nav_slots.len())
+    let rows = osk.layout.layout_compact().rows.len()
+    if cfg.req_w >= osk.geometry.MIN_W && cfg.req_h >= osk.geometry.MIN_H {
+        return osk.geometry.clamp_size_for(cfg.req_w, cfg.req_h, total_cols, rows)
+    }
+    let base = osk.geometry.default_surface_size_for(cfg.numpad)
+    let extra_nav = osk.geometry.nav_cols_for(cfg.nav_slots.len()) - 1
+    if extra_nav > 0 {
+        let base_cols = osk.geometry.total_cols_for(cfg.numpad, osk.nav.NAV_ROWS).to_f64()
+        let scaled_w = (base.0 * (total_cols.to_f64() / base_cols)).round().to_i32()
+        return osk.geometry.clamp_size_for(scaled_w, base.1.round().to_i32(), total_cols, rows)
+    }
+    base
+}
+
+pub fn OskState.new_live(
+    move lang: osk.language.Language,
+    move chime: Option<osk.chime.Model>,
+    move backend: osk.backend.Backend,
+    theme_override: Option<str>,
+) -> OskState needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    let pred = osk.predict.Predictor.new()
+    let persist = try {
+        osk.history.configure_prediction_live(mut pred)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("osk: cannot read learned words, learning disabled")
+            false
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("osk: malformed learned words, learning disabled")
+            false
+        }
+    }
+    let cfg = osk.config.load()
+    let theme_idx = cfg.theme_idx
+    if theme_override is .Some(name) {
+        if osk.theme.index_by_name(name) is .Some(idx) { theme_idx = idx }
+    } else if std.sys.Env.var("OSK_THEME") is .Some(name) {
+        if osk.theme.index_by_name(name) is .Some(idx) { theme_idx = idx }
+    }
+    let opening_idx = cfg.opening_idx
+    if std.sys.Env.var("OSK_OPEN_ANIMATION") is .Some(name) {
+        if osk.openings.index_by_name(name) is .Some(idx) { opening_idx = idx }
+    }
+    let ctl_cfg = osk.controller.ControllerConfig {
+        prediction: cfg.prediction,
+        tab_accepts_prediction: cfg.tab_accepts_prediction,
+    }
+    let ctl = osk.controller.Controller.with_chime(move ctl_cfg, move pred, move lang, move chime)
+    let sz = compute_initial_size(cfg)
+    let st = OskState {
+        hit: GeometryCache.new(), main_rows: osk.layout.main_rows(),
+        ctl, backend,
+        interaction: .Idle,
+        pos_x: cfg.pos_x, pos_y: cfg.pos_y,
+        size_w: sz.0, size_h: sz.1,
+        numpad: cfg.numpad, always_on_top: cfg.always_on_top,
+        stream_dictation: cfg.stream_dictation, remove_fillers: cfg.remove_fillers,
+        nav_side: cfg.nav_side, nav_slots: cfg.nav_slots,
+        nav_edit_mode: false, nav_edit_backup_slots: .None, nav_edit_backup_side: .Right,
+        nav_confirm_reset: false, nav_picker_slot: .None, nav_picker_scroll: 0.0,
+        nav_drag_slot: .None, nav_drag_origin_x: 0.0, nav_drag_origin_y: 0.0,
+        nav_drag_moved: false, nav_drag_backup_slots: .None, nav_drag_backup_side: .Right,
+        theme_idx, preview_theme_idx: .None, opening_idx, hover_opening_idx: .None, menu_open: false,
+        toast_msg: .None, toast_until: 0,
+        persist_user_data: persist,
+        exit_start_ms: .None, exit_t: 0.0,
+        reduced_motion: std.sys.Env.var("OSK_REDUCED_MOTION") == .Some("1"),
+        hover_key: .None, hover_sugg: .None,
+        hover_x: -1.0, hover_y: -1.0, pointer_inside: false,
+        drag_mode: DRAG_NONE, drag_start_px: 0.0, drag_start_py: 0.0,
+        drag_origin_x: cfg.pos_x, drag_origin_y: cfg.pos_y,
+        resize_origin_w: sz.0, resize_origin_h: sz.1,
+        drag_pill_idx: 0, drag_tracker: osk.geometry.DragTracker.new(),
+        drag_frac_x: 0.0, drag_frac_y: 0.0,
+        has_relative_pointer: false, pill_drag_active: false,
+        quit_requested: false, geometry_dirty: false, layer_dirty: false,
+        redraw_needed: true, last_export_sig: "",
+        summon_pending: true, summon_start_ms: .None, summon_elapsed_ms: 0,
+        arcane_summon: std.sys.Env.var("OSK_OPEN_ANIMATION") != .Some("spring"),
+        anim_last_ms: 0, key_anims: Vec.with_capacity<KeyAnim>(16),
+        sugg_anims: default_sugg_anims(),
+        sugg_targets: ["", "", "", "", ""],
+        hover_chrome: 0,
+        mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
+        update_hover: 0.0, update_available: .None, update_downloading: false,
+        update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
+        auto_check_updates: cfg.auto_check_updates, exe_path: "",
+        menu_anim: 0.0, picker_anim: 0.0, last_picker_slot: 0,
+        tog_pred: if cfg.prediction { 1.0 } else { 0.0 },
+        tog_tab: if cfg.tab_accepts_prediction { 1.0 } else { 0.0 },
+        tog_num: if cfg.numpad { 1.0 } else { 0.0 },
+        tog_top: if cfg.always_on_top { 1.0 } else { 0.0 },
+        tog_stream: if cfg.stream_dictation { 1.0 } else { 0.0 },
+        tog_fillers: if cfg.remove_fillers { 1.0 } else { 0.0 },
+        nav_side_anim: if cfg.nav_side is .Left { 0.0 } else { 1.0 },
+        theme_from_idx: theme_idx, theme_to_idx: theme_idx, theme_blend: 1.0,
+        dict_state: .Idle, dict_preview: "", dict_partial: "", dict_cancelled: false, dict_cmd: 0, dict_frame_due: 0,
+        voice_pill: osk.voice.PillMotion.empty(),
+        voice_meter: osk.voice.OscState.empty(),
+        voice_pill_start_ms: 0, voice_pill_fade_ms: 0, voice_pill_now: 0,
+        voice_pill_visible: false, voice_pill_portal: 0.0, voice_pill_closing: false,
+        ime_active: false,
+        preview: osk.preview.PreviewState.from_env(),
+    }
+    st.export_key_rects()
+    st
+}
+
+pub fn OskState.new_ephemeral(
+    move lang: osk.language.Language,
+    move chime: Option<osk.chime.Model>,
+    typed: Option<str>,
+    theme_name: Option<str>,
+    menu_open: bool,
+) -> OskState needs { std.sys.Env } {
+    let sz = osk.geometry.default_surface_size()
+    let pred = osk.predict.Predictor.new()
+    pred.set_learning(false)
+    let ctl = osk.controller.Controller.with_chime(
+        osk.controller.ControllerConfig.new(),
+        move pred,
+        move lang,
+        move chime,
+    )
+    if typed is .Some(text) {
+        ctl.sync_field(.Some(text.clone()), false, true)
+    }
+    let theme_idx = osk.theme.DEFAULT_THEME_IDX
+    if theme_name is .Some(n) {
+        if osk.theme.index_by_name(n) is .Some(idx) { theme_idx = idx }
+    } else if std.sys.Env.var("OSK_THEME") is .Some(n) {
+        if osk.theme.index_by_name(n) is .Some(idx) { theme_idx = idx }
+    }
+    let init_suggs = default_sugg_anims()
+    let init_targets: Vec<str> = ["", "", "", "", ""]
+    if ctl.prediction() {
+        let cur = ctl.suggestions()
+        let sn = if cur.len() < 5 { cur.len() } else { 5 }
+        for i in 0..sn {
+            if !cur[i].is_empty() {
+                init_targets[i] = cur[i].clone()
+                init_suggs[i] = SuggAnim {
+                    word: cur[i].clone(), prev_word: "",
+                    opacity: 1.0, op_vel: 0.0,
+                    text_t: 1.0, changed_at: .None, stroke: .None,
+                    hover: 0.0, hov_vel: 0.0,
+                }
+            }
+        }
+    }
+    OskState {
+        hit: GeometryCache.new(), main_rows: osk.layout.main_rows(),
+        ctl, backend: osk.backend.Backend.noop(),
+        interaction: .Idle,
+        pos_x: osk.geometry.DEFAULT_POS_X, pos_y: osk.geometry.DEFAULT_POS_Y,
+        size_w: sz.0, size_h: sz.1,
+        numpad: false, always_on_top: true,
+        stream_dictation: true, remove_fillers: true,
+        nav_side: .Right, nav_slots: osk.nav.default_nav_slots(),
+        nav_edit_mode: false, nav_edit_backup_slots: .None, nav_edit_backup_side: .Right,
+        nav_confirm_reset: false, nav_picker_slot: .None, nav_picker_scroll: 0.0,
+        nav_drag_slot: .None, nav_drag_origin_x: 0.0, nav_drag_origin_y: 0.0,
+        nav_drag_moved: false, nav_drag_backup_slots: .None, nav_drag_backup_side: .Right,
+        theme_idx, preview_theme_idx: .None, opening_idx: osk.openings.DEFAULT_OPENING_IDX, hover_opening_idx: .None, menu_open,
+        toast_msg: .None, toast_until: 0,
+        persist_user_data: false,
+        exit_start_ms: .None, exit_t: 0.0,
+        reduced_motion: std.sys.Env.var("OSK_REDUCED_MOTION") == .Some("1"),
+        hover_key: .None, hover_sugg: .None,
+        hover_x: -1.0, hover_y: -1.0, pointer_inside: false,
+        drag_mode: DRAG_NONE, drag_start_px: 0.0, drag_start_py: 0.0,
+        drag_origin_x: osk.geometry.DEFAULT_POS_X, drag_origin_y: osk.geometry.DEFAULT_POS_Y,
+        resize_origin_w: sz.0, resize_origin_h: sz.1,
+        drag_pill_idx: 0, drag_tracker: osk.geometry.DragTracker.new(),
+        drag_frac_x: 0.0, drag_frac_y: 0.0,
+        has_relative_pointer: false, pill_drag_active: false,
+        quit_requested: false, geometry_dirty: false, layer_dirty: false,
+        redraw_needed: true, last_export_sig: "",
+        summon_pending: false, summon_start_ms: .None, summon_elapsed_ms: 0,
+        arcane_summon: std.sys.Env.var("OSK_OPEN_ANIMATION") != .Some("spring"),
+        anim_last_ms: 0, key_anims: Vec.with_capacity<KeyAnim>(16),
+        sugg_anims: init_suggs,
+        sugg_targets: init_targets,
+        hover_chrome: 0,
+        mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
+        update_hover: 0.0, update_available: .None, update_downloading: false,
+        update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
+        auto_check_updates: false, exe_path: "",
+        menu_anim: if menu_open { 1.0 } else { 0.0 }, picker_anim: 0.0, last_picker_slot: 0,
+        tog_pred: 1.0, tog_tab: 1.0, tog_num: 0.0, tog_top: 1.0, tog_stream: 1.0, tog_fillers: 1.0, nav_side_anim: 1.0,
+        theme_from_idx: theme_idx, theme_to_idx: theme_idx, theme_blend: 1.0,
+        dict_state: .Idle, dict_preview: "", dict_partial: "", dict_cancelled: false, dict_cmd: 0, dict_frame_due: 0,
+        voice_pill: osk.voice.PillMotion.empty(),
+        voice_meter: osk.voice.OscState.empty(),
+        voice_pill_start_ms: 0, voice_pill_fade_ms: 0, voice_pill_now: 0,
+        voice_pill_visible: false, voice_pill_portal: 0.0, voice_pill_closing: false,
+        ime_active: false,
+        preview: osk.preview.PreviewState.off(),
+    }
+}
+
+pub fn OskState.on_first_frame(mut me: OskState, now: u64) {
+    if me.summon_pending {
+        me.summon_pending = false
+        if me.reduced_motion { return }
+        me.summon_start_ms = .Some(now)
+        me.summon_elapsed_ms = 0
+        me.anim_last_ms = now
+    }
+}
+
+priv fn OskState.open_duration(me: OskState) -> u64 {
+    if me.arcane_summon { osk.openings.duration_ms(me.opening_idx) } else { osk.motion.OPEN_MS }
+}
+
+pub fn OskState.replay_opening(mut me: OskState, now: u64) {
+    if me.reduced_motion { return }
+    me.summon_pending = false
+    me.summon_start_ms = .Some(now)
+    me.summon_elapsed_ms = 0
+    me.anim_last_ms = now
+    me.redraw_needed = true
+}
+
+priv fn OskState.finish_opening(mut me: OskState) {
+    if !me.summon_pending && me.summon_start_ms.is_none() { return }
+    me.summon_pending = false
+    me.summon_start_ms = .None
+    me.redraw_needed = true
+}
+
+pub fn OskState.set_summon_preview(mut me: OskState, ms: u64) {
+    me.summon_pending = false
+    me.summon_start_ms = if !me.reduced_motion && ms < me.open_duration() { .Some(0) } else { .None }
+    me.summon_elapsed_ms = ms
+    me.redraw_needed = true
+}
+
+pub fn OskState.set_voice_preview(mut me: OskState, ms: u64) {
+    let t = ms.to_f64() / 1000.0
+    if ms < 3000 {
+        let lv = [0.0f32; 32]
+        for i in 0..32u64 {
+            let ti = t - 0.03 * (31 - i).to_f64()
+            if ti >= 0.45 {
+                let v = 0.41 + 0.32 * std.f32.sin((ti * 12.0).to_f32()).to_f64()
+                    + 0.22 * std.f32.sin((ti * 23.0).to_f32()).to_f64()
+                lv[i] = v.clamp(0.0, 1.0).to_f32()
+            }
+        }
+        me.dict_preview = "Can you send me"
+        me.dict_partial = "the updated version…"
+        let meter = osk.voice.OscState { levels: lv, prev_voiced: true, speech_hold: 4 }
+        me.voice_meter = meter
+        me.voice_pill = osk.voice.PillMotion.empty()
+        me.voice_pill.start()
+        me.voice_pill_start_ms = 0
+        me.voice_pill_fade_ms = 0
+        me.voice_pill_now = ms
+        me.voice_pill_visible = true
+        me.voice_pill_closing = false
+        me.mic_armed_anim = 1.0
+        let raw_steps = ms / 20u64
+        let steps = if raw_steps > 60u64 { 60u64 } else { raw_steps }
+        for _ in 0..steps { me.voice_pill.listen(meter, 0.02) }
+        if ms >= 700u64 { me.voice_pill.begin_decode(ms) }
+        if ms >= 800u64 { me.voice_pill.preview(ms, true) }
+        if ms >= 1000u64 { me.voice_pill.delivered(ms, true, "sample") }
+        let open_u = (ms.to_f64() / 240.0).clamp(0.0, 1.0)
+        let inv = 1.0 - open_u
+        let open_e = 1.0 - inv * inv * inv
+        if ms >= 2600u64 {
+            me.dict_state = .Idle
+            me.voice_pill.set_listening(false)
+            me.voice_pill.set_processing(false)
+            me.voice_pill_closing = true
+            me.voice_pill_fade_ms = 2600
+            let exit_u = ((ms - 2600).to_f64() / 260.0).clamp(0.0, 1.0)
+            me.voice_pill_portal = (open_e * (1.0 - exit_u * exit_u)).clamp(0.0, 1.0)
+            me.mic_armed_anim = (1.0 - exit_u).clamp(0.0, 1.0)
+            for _ in 0..6u64 { me.voice_pill.coast(0.025) }
+        } else if ms >= 1800u64 {
+            me.dict_state = .Transcribing
+            me.voice_pill.mark_finalizing(ms)
+            me.voice_pill_portal = open_e
+            for _ in 0..8u64 { me.voice_pill.coast(0.025) }
+        } else {
+            me.dict_state = .Recording
+            me.voice_pill_portal = open_e
+        }
+    } else {
+        me.dict_state = .Idle
+        me.voice_pill_visible = false
+        me.voice_pill_portal = 0.0
+        me.voice_pill_closing = false
+        me.mic_armed_anim = 0.0
+    }
+    me.redraw_needed = true
+}
+
+pub fn OskState.sync_sugg_targets(mut me: OskState) {
+    let show = !me.nav_edit_mode && me.toast_msg.is_none() && !me.voice_pill_visible && me.ctl.prediction()
+    if !show {
+        for i in 0..5u64 { me.sugg_targets[i] = "" }
+        return
+    }
+    let suggs = me.ctl.suggestions()
+    for i in 0..5u64 {
+        me.sugg_targets[i] = if i < suggs.len() { suggs[i].clone() } else { "" }
+    }
+}
+
+pub fn OskState.apply_field_update(mut me: OskState, u: osk.ime.FieldUpdate) needs { std.sys.Env, std.sys.Fs } {
+    me.ctl.sync_field(u.before, u.private, u.changed)
+    me.sync_sugg_targets()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.disable_learning(mut me: OskState, reason: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("osk: input method unavailable ($reason); disabling learning for this session.")
+    me.ctl.predictor.set_learning(false)
+    me.ctl.sync_field(.None, true, true)
+    me.ime_active = false
+    me.sync_sugg_targets()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.on_mic(mut me: OskState, now: u64) needs { osk.platform.Native } {
+    match me.dict_state {
+        .Idle => {
+            if me.dict_cmd == 0 {
+                me.dict_state = .Transcribing
+                me.dict_cancelled = false
+                me.dict_preview = ""
+                me.dict_partial = ""
+                me.dict_cmd = 1
+                me.voice_pill = osk.voice.PillMotion.empty()
+                me.voice_pill.set_processing(true)
+                me.voice_meter = osk.voice.OscState.empty()
+                me.voice_pill_visible = true
+                me.voice_pill_start_ms = now
+                me.voice_pill_fade_ms = 0
+                me.voice_pill_closing = false
+                me.voice_pill_now = now
+                me.voice_pill_portal = if me.reduced_motion { 1.0 } else { 0.0 }
+                me.redraw_needed = true
+            }
+        }
+        .Recording => {
+            me.dict_cmd = 2
+            me.dict_state = .Transcribing
+            me.voice_pill.mark_finalizing(now)
+            me.voice_pill_now = now
+            me.redraw_needed = true
+        }
+        .Transcribing => {}
+    }
+}
+
+pub fn OskState.take_dict_cmd(mut me: OskState) -> i32 {
+    let c = me.dict_cmd
+    me.dict_cmd = 0
+    c
+}
+
+pub fn OskState.take_update_cmd(mut me: OskState) -> i32 {
+    let c = me.update_cmd
+    me.update_cmd = 0
+    c
+}
+
+pub fn OskState.set_update_preview(mut me: OskState, version: str) {
+    let ver = osk.update.normalize_version(version)
+    me.update_available = .Some(osk.update.ReleaseInfo {
+        version: if ver.is_empty() { "0.2.0" } else { ver },
+        asset_url: "",
+        asset_name: "",
+        html_url: "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest",
+    })
+    me.redraw_needed = true
+}
+
+pub fn OskState.on_dict_blocked(mut me: OskState, now: u64) {
+    me.dict_state = .Idle
+    me.voice_pill_visible = false
+    me.voice_pill_fade_ms = 0
+    me.voice_pill_portal = 0.0
+    me.voice_pill_closing = false
+    me.show_toast("Dictation blocked in this field", now)
+}
+
+pub fn OskState.on_dict_started(mut me: OskState, ok: bool, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    if ok && me.dict_cancelled { return }
+    if ok {
+        let rec = osk.typekey.KeyRec.new()
+        let _ = me.ctl.release_held(mut rec)
+        me.backend.flush_rec(mut rec)
+        me.dict_state = .Recording
+        me.dict_frame_due = now
+        if !me.voice_pill_visible || me.voice_pill_closing {
+            me.voice_pill = osk.voice.PillMotion.empty()
+            me.voice_pill_start_ms = now
+            me.voice_pill_visible = true
+        }
+        me.voice_pill.start()
+        me.voice_pill.set_processing(false)
+        me.voice_meter = osk.voice.OscState.empty()
+        me.voice_pill_fade_ms = 0
+        me.voice_pill_closing = false
+        me.voice_pill_now = now
+        me.redraw_needed = true
+    } else {
+        me.dict_state = .Idle
+        me.voice_pill.set_listening(false)
+        me.voice_pill.set_processing(false)
+        me.voice_pill.set_failed(0)
+        if me.voice_pill_visible {
+            me.voice_pill_fade_ms = now
+        }
+        me.show_toast("Mic unavailable", now)
+    }
+}
+
+pub fn OskState.on_dict_levels(mut me: OskState, meter: osk.voice.OscState, now: u64) {
+    if me.dict_state is .Recording {
+        me.voice_meter = meter
+        me.voice_pill_now = now
+        me.dict_frame_due = now + DICT_FRAME_MS
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.on_dict_processing(mut me: OskState, now: u64) {
+    if !(me.dict_state is .Idle) {
+        me.voice_pill_now = now
+        me.voice_pill.begin_decode(now)
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.on_dict_preview(mut me: OskState, now: u64, recognized: bool) {
+    if !(me.dict_state is .Idle) {
+        me.voice_pill_now = now
+        me.voice_pill.preview(now, recognized)
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.on_dict_finalizing(mut me: OskState, now: u64) {
+    if me.dict_cancelled { return }
+    me.dict_state = .Transcribing
+    me.voice_pill.mark_finalizing(now)
+    me.voice_pill_now = now
+    me.redraw_needed = true
+}
+
+pub fn OskState.on_dict_done(mut me: OskState, ok: bool, now: u64) {
+    me.dict_preview = ""
+    me.dict_partial = ""
+    me.dict_state = .Idle
+    me.voice_pill.set_listening(false)
+    me.voice_pill.set_processing(false)
+    if !ok && !me.dict_cancelled {
+        me.voice_pill.set_failed(1)
+    }
+    if me.voice_pill_visible {
+        me.voice_pill_fade_ms = if me.dict_cancelled {
+            now
+        } else if !ok {
+            now + 900
+        } else if me.voice_pill.visible_until() > now {
+            me.voice_pill.visible_until()
+        } else {
+            now + 100
+        }
+    }
+    me.voice_pill_now = now
+    me.redraw_needed = true
+}
+
+pub fn OskState.on_dict_text(mut me: OskState, mut ime: osk.wayland.WlIme,
+    mut delivery: osk.voice.Delivery, text: str, now: u64) needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    if text.is_empty() || me.dict_cancelled { return }
+    if me.interaction is .Press { me.interaction = .Idle }
+    let rel = osk.typekey.KeyRec.new()
+    let _ = me.ctl.release_held(mut rel)
+    me.backend.flush_rec(mut rel)
+    me.ctl.reset_prediction()
+    let sent = delivery.insert(mut ime, mut me.backend, text, 0)
+    me.voice_pill_now = now
+    me.voice_pill.delivered(now, sent, text)
+    if !sent {
+        me.show_toast("Could not insert dictation", now)
+    }
+    me.redraw_needed = true
+}
+
+pub fn OskState.active_theme(me: OskState) -> osk.theme.Theme {
+    let idx = me.preview_theme_idx ?? me.theme_idx
+    osk.theme.theme_at(idx)
+}
+
+pub fn OskState.blended_theme(me: OskState) -> osk.theme.Theme {
+    if me.theme_blend >= 0.999 || me.theme_from_idx == me.theme_to_idx {
+        return osk.theme.theme_at(me.theme_to_idx)
+    }
+    osk.theme.mix_theme(
+        osk.theme.theme_at(me.theme_from_idx),
+        osk.theme.theme_at(me.theme_to_idx),
+        me.theme_blend,
+    )
+}
+
+pub fn OskState.key_anim(me: OskState, id: u64) -> (f64, osk.motion.Pose, f64) {
+    for ka in me.key_anims {
+        if ka.id == id { return (ka.hover, osk.motion.pose(ka.stroke, me.anim_last_ms), ka.mod_t) }
+    }
+    (0.0, osk.motion.pose(.None, 0), 0.0)
+}
+
+priv fn OskState.ensure_key_anim(mut me: OskState, id: u64) {
+    for ka in me.key_anims {
+        if ka.id == id { return }
+    }
+    me.key_anims.push(KeyAnim {
+        id, hover: 0.0, hov_vel: 0.0, stroke: .None, mod_t: 0.0, mod_vel: 0.0,
+    })
+}
+
+priv fn OskState.strike(mut me: OskState, id: u64, down: bool, now: u64) {
+    me.ensure_key_anim(id)
+    for i in 0..me.key_anims.len() {
+        if me.key_anims[i].id == id {
+            let old = me.key_anims[i].stroke
+            me.key_anims[i].stroke = if down { .Some(osk.motion.down(old, now)) } else { .Some(osk.motion.up(old, now)) }
+            return
+        }
+    }
+}
+
+priv fn OskState.confirm_pill(mut me: OskState, idx: u64, now: u64) {
+    if idx < me.sugg_anims.len() {
+        let old = me.sugg_anims[idx].stroke
+        me.sugg_anims[idx].stroke = .Some(osk.motion.up(old, now))
+    }
+}
+
+pub fn OskState.has_visible_suggs(me: OskState) -> bool {
+    for i in 0..5u64 {
+        if me.sugg_anims[i].opacity > 0.005 && !me.sugg_anims[i].word.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn OskState.is_key_mod_active(me: OskState, id: u64) -> bool {
+    if id < osk.nav.NAV_ID_BASE {
+        let row = id / 100
+        let col = id % 100
+        if row >= me.main_rows.len() || col >= me.main_rows[row].len() { return false }
+        return me.ctl.mods.key_visual(me.main_rows[row][col]).is_active()
+    }
+    if me.key_by_id(id) is .Some(k) { return me.ctl.mods.key_visual(k).is_active() }
+    false
+}
+
+priv fn OskState.ensure_active_mod_anims(mut me: OskState) {
+    // Main layout modifier key IDs (row*100 + index): Caps(200), LShift(300), RShift(311),
+    // LCtrl(400), LWin(401), LAlt(402), RAlt(404), RCtrl(405).
+    let mod_ids: [u64; 8] = [200, 300, 311, 400, 401, 402, 404, 405]
+    for i in 0..8u64 {
+        if me.is_key_mod_active(mod_ids[i]) {
+            me.ensure_key_anim(mod_ids[i])
+        }
+    }
+}
+
+pub fn OskState.geometry(me: OskState) -> osk.geometry.Geometry {
+    osk.geometry.compute_geometry_for(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots)
+}
+
+priv fn OskState.refresh_hit_targets(mut me: OskState) {
+    let _ = me.hit.refresh(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots)
+}
+
+pub fn OskState.current_config(me: OskState) -> osk.config.Config {
+    osk.config.Config {
+        theme_idx: me.theme_idx,
+        opening_idx: me.opening_idx,
+        numpad: me.numpad,
+        always_on_top: me.always_on_top,
+        nav_side: me.nav_side,
+        nav_slots: me.nav_slots.clone(),
+        pos_x: me.pos_x,
+        pos_y: me.pos_y,
+        req_w: me.size_w.round().to_i32(),
+        req_h: me.size_h.round().to_i32(),
+        prediction: me.ctl.prediction(),
+        tab_accepts_prediction: me.ctl.tab_accepts_prediction(),
+        remove_fillers: me.remove_fillers,
+        stream_dictation: me.stream_dictation,
+        auto_check_updates: me.auto_check_updates,
+    }
+}
+
+pub fn OskState.save_config(me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    if !me.persist_user_data { return }
+    if osk.config.config_path() is .Some(p) {
+        let cfg = me.current_config()
+        let _ = try {
+            osk.config.save_to(p, cfg, me.size_w.round().to_i32(), me.size_h.round().to_i32())?
+        } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+pub fn OskState.save_history(mut me: OskState) needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+    if !me.persist_user_data { return }
+    let _ = try {
+        osk.history.save_history_if_dirty(mut me.ctl.predictor)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn OskState.export_key_rects(mut me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    let path = match std.sys.Env.var("OSK_KEY_RECTS") {
+        .Some(p) => p.trim()
+        .None => return
+    }
+    if path.is_empty() { return }
+    let w = me.size_w.max(0.0).round().to_u32()
+    let h = me.size_h.max(0.0).round().to_u32()
+    let suggs = if me.ctl.prediction() { me.ctl.suggestions() } else { Vec.new<str>() }
+    let sig = "$w:$h:${me.numpad}:${me.nav_side.as_str()}:${me.nav_slots.len()}:"
+    for s in me.nav_slots { sig.push("$s,") }
+    for w2 in suggs { sig.push(w2); sig.push("|") }
+    if sig == me.last_export_sig { return }
+    let geom = me.geometry()
+    let json = osk.geometry.format_key_rects_json(geom, w, h, suggs)
+    let raw = std.bytes.of_str(json)
+    let _ = try { std.sys.Fs.write_atomic(path, raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+    me.last_export_sig = sig
+}
+
+pub fn OskState.show_toast(mut me: OskState, msg: str, now: u64) {
+    me.toast_msg = .Some(msg.clone())
+    me.toast_until = now + TOAST_MS
+    me.redraw_needed = true
+}
+
+priv fn OskState.key_by_id(me: OskState, id: u64) -> Option<osk.key.Key> {
+    if id >= osk.nav.PAD_ID_BASE {
+        let rel = id - osk.nav.PAD_ID_BASE
+        let row = rel / 100
+        let offset = rel % 100
+        let pad = osk.layout.pad_keys()
+        if row >= pad.len() || offset >= pad[row].len() { return .None }
+        return .Some(pad[row][offset].clone())
+    }
+    if id >= osk.nav.NAV_ID_BASE {
+        let slot = id - osk.nav.NAV_ID_BASE
+        if slot >= me.nav_slots.len() { return .None }
+        let spec = osk.nav.spec_at(me.nav_slots[slot])
+        return match spec.action {
+            .Key { key } => .Some(key)
+            _ => .None
+        }
+    }
+    let row = id / 100
+    let idx = id % 100
+    if row >= me.main_rows.len() || idx >= me.main_rows[row].len() { return .None }
+    .Some(me.main_rows[row][idx].clone())
+}
+
+priv fn OskState.nav_action_by_id(me: OskState, id: u64) -> Option<osk.nav.NavAction> {
+    if id >= osk.nav.NAV_ID_BASE && id < osk.nav.NAV_ID_BASE + me.nav_slots.len() {
+        return .Some(osk.nav.spec_at(me.nav_slots[id - osk.nav.NAV_ID_BASE]).action)
+    }
+    .None
+}
+
+priv fn OskState.apply_step(mut me: OskState, step: osk.interaction.Step, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    me.interaction = step.next.clone()
+    if step.release_key {
+        me.ctl.now_ms = now
+        let rec = osk.typekey.KeyRec.new()
+        let released = me.ctl.release_key(mut rec)
+        if released { me.backend.flush_rec(mut rec) }
+    }
+    if step.flash is .Some(id) {
+        me.strike(id, false, now)
+    }
+    me.redraw_needed = true
+}
+
+priv fn OskState.resize_for_cols_change(mut me: OskState, old_cols: i32) {
+    let new_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    if new_cols == old_cols { return }
+    let target_w = (me.size_w * (new_cols.to_f64() / old_cols.to_f64())).round().to_i32()
+    let rows = osk.layout.layout_compact().rows.len()
+    let sz = osk.geometry.clamp_size_for(target_w, me.size_h.round().to_i32(), new_cols, rows)
+    if (sz.0 - me.size_w).abs() >= 1.0 || (sz.1 - me.size_h).abs() >= 1.0 {
+        me.size_w = sz.0
+        me.size_h = sz.1
+        me.geometry_dirty = true
+    }
+}
+
+pub fn OskState.set_numpad(mut me: OskState, enabled: bool) needs { std.sys.Env, std.sys.Fs } {
+    if enabled == me.numpad { return }
+    let old_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    me.numpad = enabled
+    me.resize_for_cols_change(old_cols)
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.set_always_on_top(mut me: OskState, enabled: bool) needs { std.sys.Env, std.sys.Fs } {
+    if enabled == me.always_on_top { return }
+    me.always_on_top = enabled
+    me.layer_dirty = true
+    me.save_config()
+    me.redraw_needed = true
+}
+
+pub fn OskState.set_nav_edit_mode(mut me: OskState, enabled: bool) {
+    me.nav_edit_mode = enabled
+    me.nav_confirm_reset = false
+    if enabled {
+        me.menu_open = false
+        me.preview_theme_idx = .None
+        if me.nav_edit_backup_slots is .None {
+            me.nav_edit_backup_slots = .Some(me.nav_slots.clone())
+            me.nav_edit_backup_side = me.nav_side
+        }
+    } else {
+        me.nav_edit_backup_slots = .None
+        me.nav_picker_slot = .None
+        me.nav_drag_slot = .None
+        me.nav_drag_moved = false
+        me.nav_drag_backup_slots = .None
+    }
+    me.redraw_needed = true
+}
+
+pub fn OskState.has_nav_edit_changes(me: OskState) -> bool {
+    if me.nav_edit_backup_slots is .Some(bak) {
+        if me.nav_side != me.nav_edit_backup_side { return true }
+        if bak.len() != me.nav_slots.len() { return true }
+        for i in 0..bak.len() {
+            if bak[i] != me.nav_slots[i] { return true }
+        }
+    }
+    false
+}
+
+pub fn OskState.toggle_nav_side(mut me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    me.nav_confirm_reset = false
+    me.nav_side = me.nav_side.flipped()
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.add_nav_slot(mut me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    if me.nav_slots.len() >= osk.nav.MAX_NAV_SLOTS { return }
+    me.nav_confirm_reset = false
+    let old_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    let blank_idx = osk.nav.index_by_id("none") ?? 0
+    me.nav_slots.push(blank_idx)
+    let new_slot = me.nav_slots.len() - 1
+    me.resize_for_cols_change(old_cols)
+    me.nav_picker_slot = .Some(new_slot)
+    me.nav_picker_scroll = 0.0
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.remove_nav_slot(mut me: OskState, slot: u64) needs { std.sys.Env, std.sys.Fs } {
+    if me.nav_slots.len() <= osk.nav.MIN_NAV_SLOTS || slot >= me.nav_slots.len() { return }
+    me.nav_confirm_reset = false
+    let old_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    let next = Vec.with_capacity<u64>(me.nav_slots.len() - 1)
+    for i in 0..me.nav_slots.len() {
+        if i != slot { next.push(me.nav_slots[i]) }
+    }
+    me.nav_slots = next
+    me.nav_picker_slot = .None
+    me.nav_drag_slot = .None
+    me.nav_drag_moved = false
+    me.nav_drag_backup_slots = .None
+    me.resize_for_cols_change(old_cols)
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.revert_nav_edit(mut me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    let bak = match me.nav_edit_backup_slots {
+        .Some(b) => b.clone()
+        .None => return
+    }
+    me.nav_confirm_reset = false
+    let old_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    me.nav_slots = bak
+    me.nav_side = me.nav_edit_backup_side
+    me.nav_picker_slot = .None
+    me.nav_drag_slot = .None
+    me.nav_drag_moved = false
+    me.nav_drag_backup_slots = .None
+    me.resize_for_cols_change(old_cols)
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.press_nav_defaults(mut me: OskState) needs { std.sys.Env, std.sys.Fs } {
+    if !me.nav_confirm_reset {
+        me.nav_confirm_reset = true
+        me.redraw_needed = true
+        return
+    }
+    me.nav_confirm_reset = false
+    let old_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+    me.nav_slots = osk.nav.default_nav_slots()
+    me.nav_side = .Right
+    me.nav_picker_slot = .None
+    me.nav_drag_slot = .None
+    me.nav_drag_moved = false
+    me.nav_drag_backup_slots = .None
+    me.resize_for_cols_change(old_cols)
+    me.save_config()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.assign_nav_slot(mut me: OskState, slot: u64, cat_idx: u64) needs { std.sys.Env, std.sys.Fs } {
+    if slot < me.nav_slots.len() && cat_idx < osk.nav.catalog().len() {
+        me.nav_confirm_reset = false
+        me.nav_slots[slot] = cat_idx
+        me.nav_picker_slot = .None
+        me.save_config()
+        me.export_key_rects()
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.press_key(mut me: OskState, id: u64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    if !(me.dict_state is .Idle) {
+        if me.key_by_id(id) is .Some(key) {
+            if key.code_u16() == osk.key.KEY_ESC {
+                me.dict_cancelled = true
+                me.dict_cmd = 2
+                me.dict_state = .Transcribing
+                me.voice_pill.set_listening(false)
+                me.voice_pill.set_processing(false)
+                if me.voice_pill_visible { me.voice_pill_fade_ms = now }
+                me.show_toast("Cancelled", now)
+                return
+            }
+        }
+    }
+    // While dictation records, any other key finishes it without typing.
+    if me.dict_state is .Recording {
+        me.on_mic(now)
+        return
+    }
+    if me.nav_action_by_id(id) is .Some(action) {
+        match action {
+            .Blank => return
+            .Chord { mods, key } => {
+                let rec = osk.typekey.KeyRec.new()
+                me.ctl.press_chord(mods, key, mut rec)
+                me.backend.flush_rec(mut rec)
+                me.strike(id, false, now)
+                me.export_key_rects()
+                me.redraw_needed = true
+                return
+            }
+            .Key => {}
+        }
+    }
+    let k = match me.key_by_id(id) { .Some(v) => v, .None => return }
+    if me.preview.select_key(k.code_u16()) is .Some(label) {
+        let step = osk.interaction.step(me.interaction, .Press { key: id, repeat: false, now })
+        me.apply_step(step, now)
+        me.strike(id, true, now)
+        me.show_toast(label, now)
+        return
+    }
+    let rec = osk.typekey.KeyRec.new()
+    let clicked = me.ctl.press_key(k.clone(), now, mut rec)
+    me.backend.flush_rec(mut rec)
+    me.save_history()
+    let repeat = (clicked is .Tapped { accepted: false }) && k.repeat
+    let step = osk.interaction.step(me.interaction, .Press { key: id, repeat, now })
+    me.apply_step(step, now)
+    me.strike(id, true, now)
+    if clicked is .Tapped { accepted: true } { me.confirm_pill(0, now) }
+    me.ensure_active_mod_anims()
+    me.sync_sugg_targets()
+    me.export_key_rects()
+}
+
+pub fn OskState.release_key(mut me: OskState, cancelled: bool, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    let ev: osk.interaction.Event = if cancelled { .Leave } else { .Release }
+    let step = osk.interaction.step(me.interaction, ev)
+    me.apply_step(step, now)
+}
+
+pub fn OskState.click_suggestion(mut me: OskState, idx: u64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    let rec = osk.typekey.KeyRec.new()
+    if me.ctl.commit_suggestion(idx, mut rec) is .Err(_) {
+        if idx < me.sugg_anims.len() { me.sugg_anims[idx].stroke = .None }
+        me.show_toast("Could not insert suggestion", now)
+        return
+    }
+    me.backend.flush_rec(mut rec)
+    me.confirm_pill(idx, now)
+    me.save_history()
+    me.sync_sugg_targets()
+    me.export_key_rects()
+    me.redraw_needed = true
+}
+
+pub fn OskState.forget_suggestion(mut me: OskState, idx: u64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+    let suggs = me.ctl.suggestions()
+    if idx < suggs.len() && !suggs[idx].is_empty() {
+        let word = suggs[idx].clone()
+        let _ = me.ctl.forget_word(word.clone())
+        me.save_history()
+        me.sync_sugg_targets()
+        me.export_key_rects()
+        me.show_toast("Forgot '$word'", now)
+    }
+}
+
+priv fn OskState.begin_move(mut me: OskState, px: f64, py: f64, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    me.drag_mode = DRAG_MOVE
+    me.drag_start_px = px
+    me.drag_start_py = py
+    me.drag_origin_x = me.pos_x
+    me.drag_origin_y = me.pos_y
+    me.drag_tracker.reset()
+    me.drag_frac_x = 0.0
+    me.drag_frac_y = 0.0
+    me.has_relative_pointer = false
+    let step = osk.interaction.step(me.interaction, .StartMove { x: me.pos_x.to_i32(), y: me.pos_y.to_i32() })
+    me.apply_step(step, now)
+}
+
+pub fn OskState.on_relative_motion(mut me: OskState, dx: f64, dy: f64) {
+    if !(me.interaction is .Move) { return }
+    me.has_relative_pointer = true
+    me.drag_frac_x = me.drag_frac_x + dx
+    me.drag_frac_y = me.drag_frac_y + dy
+    let ix = me.drag_frac_x.trunc().to_i32()
+    let iy = me.drag_frac_y.trunc().to_i32()
+    if ix == 0 && iy == 0 { return }
+    me.drag_frac_x = me.drag_frac_x - ix.to_f64()
+    me.drag_frac_y = me.drag_frac_y - iy.to_f64()
+    let allow_neg = std.os.target() is .Windows
+    if !allow_neg && me.pos_x + ix.to_f64() < 0.0 { me.drag_frac_x = 0.0 }
+    if !allow_neg && me.pos_y + iy.to_f64() < 0.0 { me.drag_frac_y = 0.0 }
+    let nx = if allow_neg { me.pos_x + ix.to_f64() } else { (me.pos_x + ix.to_f64()).max(0.0) }
+    let ny = if allow_neg { me.pos_y + iy.to_f64() } else { (me.pos_y + iy.to_f64()).max(0.0) }
+    if nx != me.pos_x || ny != me.pos_y {
+        me.pos_x = nx
+        me.pos_y = ny
+        me.geometry_dirty = true
+    }
+}
+
+pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    me.hover_x = px
+    me.hover_y = py
+    me.pointer_inside = true
+    let dx = px - me.drag_start_px
+    let dy = py - me.drag_start_py
+
+    if me.drag_mode == DRAG_PILL {
+        if !me.pill_drag_active && (dx * dx + dy * dy).sqrt() >= PILL_DRAG_THRESHOLD {
+            me.pill_drag_active = true
+            me.sugg_anims[me.drag_pill_idx].stroke = .None
+            me.redraw_needed = true
+            me.begin_move(px, py, now)
+            me.drag_mode = DRAG_PILL
+        }
+        if me.pill_drag_active && !me.has_relative_pointer {
+            let d = me.drag_tracker.step(px - me.drag_start_px, py - me.drag_start_py, me.pos_x, me.pos_y)
+            if d.0 != 0 || d.1 != 0 {
+                let allow_neg = std.os.target() is .Windows
+                me.pos_x = if allow_neg { me.pos_x + d.0.to_f64() } else { (me.pos_x + d.0.to_f64()).max(0.0) }
+                me.pos_y = if allow_neg { me.pos_y + d.1.to_f64() } else { (me.pos_y + d.1.to_f64()).max(0.0) }
+                me.geometry_dirty = true
+            }
+        }
+        return
+    }
+    if me.drag_mode == DRAG_MOVE {
+        if !me.has_relative_pointer {
+            let d = me.drag_tracker.step(dx, dy, me.pos_x, me.pos_y)
+            if d.0 != 0 || d.1 != 0 {
+                let allow_neg = std.os.target() is .Windows
+                me.pos_x = if allow_neg { me.pos_x + d.0.to_f64() } else { (me.pos_x + d.0.to_f64()).max(0.0) }
+                me.pos_y = if allow_neg { me.pos_y + d.1.to_f64() } else { (me.pos_y + d.1.to_f64()).max(0.0) }
+                me.geometry_dirty = true
+            }
+        }
+        return
+    }
+    if me.drag_mode == DRAG_RESIZE {
+        let req_w = (me.resize_origin_w + dx).round().to_i32()
+        let req_h = (me.resize_origin_h + dy).round().to_i32()
+        let total_cols = osk.geometry.total_cols_for(me.numpad, me.nav_slots.len())
+        let rows = osk.layout.layout_compact().rows.len()
+        let sz = osk.geometry.clamp_size_for(req_w, req_h, total_cols, rows)
+        if (sz.0 - me.size_w).abs() >= 1.0 || (sz.1 - me.size_h).abs() >= 1.0 {
+            me.size_w = sz.0
+            me.size_h = sz.1
+            me.geometry_dirty = true
+            me.redraw_needed = true
+            me.export_key_rects()
+        }
+        return
+    }
+    if me.drag_mode == DRAG_NAV_SLOT {
+        if me.nav_drag_slot is .Some(active) {
+            if !me.nav_drag_moved && (dx * dx + dy * dy).sqrt() >= PILL_DRAG_THRESHOLD {
+                me.nav_drag_moved = true
+                me.nav_picker_slot = .None
+            }
+            if me.nav_drag_moved {
+                me.refresh_hit_targets()
+                let geom = me.hit.geom
+                let main_cols = osk.geometry.grid_cols(osk.layout.layout_compact())
+                let nav_col_count = osk.geometry.nav_cols_for(me.nav_slots.len())
+                let nav_start_x = geom.metrics.margin + match me.nav_side {
+                    .Right => main_cols.to_f64() / 20.0 * geom.metrics.unit_x
+                    .Left => 0.0
+                }
+                let nav_end_x = nav_start_x + nav_col_count.to_f64() * geom.metrics.unit_x
+                let grid_top = geom.metrics.bar_h + geom.metrics.margin
+                let target_row = ((py - grid_top) / geom.metrics.row_h).floor().clamp(0.0, (osk.nav.NAV_ROWS - 1).to_f64()).to_u64()
+                let target_col = ((px - nav_start_x) / geom.metrics.unit_x).floor().clamp(0.0, (nav_col_count - 1).to_f64()).to_u64()
+                let max_slot = if me.nav_slots.len() > 0 { me.nav_slots.len() - 1 } else { 0 }
+                let target_slot = target_col * osk.nav.NAV_ROWS + target_row
+                if target_slot > max_slot { target_slot = max_slot }
+                if target_slot != active && active < me.nav_slots.len() {
+                    let tmp = me.nav_slots[active]
+                    me.nav_slots[active] = me.nav_slots[target_slot]
+                    me.nav_slots[target_slot] = tmp
+                    me.nav_drag_slot = .Some(target_slot)
+                    me.export_key_rects()
+                    me.redraw_needed = true
+                }
+                let outside = px < nav_start_x || px > nav_end_x
+                if outside && dx.abs() >= geom.metrics.unit_x * 2.0 {
+                    let want: osk.nav.NavSide = if px < me.size_w * 0.5 { .Left } else { .Right }
+                    if want != me.nav_side {
+                        me.nav_side = want
+                        me.export_key_rects()
+                        me.redraw_needed = true
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Hover state updates
+    me.refresh_hit_targets()
+    let geom = me.hit.geom
+    let next_chrome: i32 = if geom.mic_btn.contains(px, py) { 1 }
+        else if geom.menu_btn.contains(px, py) { 2 }
+        else if geom.close_btn.contains(px, py) { 3 }
+        else if !me.menu_open && geom.resize_handle.contains(px, py) { 4 }
+        else if !me.nav_edit_mode && (me.update_available.is_some() || me.update_downloading) && geom.update_btn.contains(px, py) { 5 }
+        else { 0 }
+    if next_chrome != me.hover_chrome {
+        me.hover_chrome = next_chrome
+        me.redraw_needed = true
+    }
+
+    if me.menu_open {
+        let mr = compute_menu_rects(geom, me.size_w, me.size_h)
+        let prev = me.preview_theme_idx
+        let next_prev: Option<u64> = .None
+        for idx in 0..mr.theme_cards.len() {
+            if mr.theme_cards[idx].contains(px, py) {
+                next_prev = .Some(idx)
+                break
+            }
+        }
+        let prev_open = me.hover_opening_idx
+        let next_open: Option<u64> = .None
+        for idx in 0..mr.opening_cards.len() {
+            if mr.opening_cards[idx].contains(px, py) {
+                next_open = .Some(idx)
+                break
+            }
+        }
+        if next_prev != prev || next_open != prev_open {
+            me.preview_theme_idx = next_prev
+            me.hover_opening_idx = next_open
+            me.redraw_needed = true
+        }
+        return
+    }
+    let next_key: Option<u64> = .None
+    for c in geom.keys.view_of() {
+        if c.is_blank && !me.nav_edit_mode { continue }
+        if c.rect.contains(px, py) {
+            next_key = .Some(c.id)
+            break
+        }
+    }
+    let next_sugg: Option<u64> = .None
+    if !me.nav_edit_mode && me.ctl.prediction() && geom.bar.contains(px, py) {
+        let suggs = me.ctl.suggestions()
+        let sn = if suggs.len() < osk.geometry.MAX_SUGG { suggs.len() } else { osk.geometry.MAX_SUGG }
+        for i in 0..sn {
+            if !suggs[i].is_empty() && geom.sugg[i].contains(px, py) {
+                next_sugg = .Some(i)
+                break
+            }
+        }
+    }
+    if next_key != me.hover_key || next_sugg != me.hover_sugg {
+        if next_key is .Some(kid) { me.ensure_key_anim(kid) }
+        me.hover_key = next_key
+        me.hover_sugg = next_sugg
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.on_leave(mut me: OskState, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    me.pointer_inside = false
+    if me.drag_mode == DRAG_PILL && !me.pill_drag_active {
+        me.sugg_anims[me.drag_pill_idx].stroke = .None
+        me.drag_mode = DRAG_NONE
+        me.redraw_needed = true
+    }
+    if me.hover_key.is_some() || me.hover_sugg.is_some() || me.preview_theme_idx.is_some() || me.hover_opening_idx.is_some() || me.hover_chrome != 0 {
+        me.hover_key = .None
+        me.hover_sugg = .None
+        me.preview_theme_idx = .None
+        me.hover_opening_idx = .None
+        me.hover_chrome = 0
+        me.redraw_needed = true
+    }
+    if me.interaction is .Press {
+        me.release_key(true, now)
+    }
+}
+
+pub fn OskState.on_scroll(mut me: OskState, dy: f64) {
+    if me.nav_picker_slot is .Some(_) {
+        let geom = me.geometry()
+        let pr = compute_nav_picker_rects(geom, me.size_w, me.size_h, me.nav_side, me.nav_slots.len(), me.nav_picker_scroll)
+        let next = (me.nav_picker_scroll + dy * 1.5).clamp(0.0, pr.max_scroll)
+        if (next - me.nav_picker_scroll).abs() > 0.1 {
+            me.nav_picker_scroll = next
+            me.redraw_needed = true
+        }
+    }
+}
+
+pub fn OskState.on_configure(mut me: OskState, w: f64, h: f64) needs { std.sys.Env, std.sys.Fs } {
+    if w >= osk.geometry.MIN_W.to_f64() && h >= osk.geometry.MIN_H.to_f64() {
+        if (w - me.size_w).abs() >= 1.0 || (h - me.size_h).abs() >= 1.0 {
+            me.size_w = w
+            me.size_h = h
+            me.export_key_rects()
+        }
+    }
+    me.redraw_needed = true
+}
+
+pub fn OskState.begin_exit(mut me: OskState, now: u64) needs { osk.platform.Native, std.Unsafe } {
+    if me.exit_start_ms.is_some() { return }
+    me.finish_opening()
+    // Release the real keyboard before the first frame of dismissal.
+    let rec = osk.typekey.KeyRec.new()
+    let _ = me.ctl.release_held(mut rec)
+    me.backend.flush_rec(mut rec)
+    me.interaction = .Idle
+    me.drag_mode = DRAG_NONE
+    me.exit_start_ms = .Some(now)
+    me.anim_last_ms = now
+    me.redraw_needed = true
+    me.quit_requested = me.reduced_motion
+}
+
+pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64, py: f64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    if me.exit_start_ms.is_some() { return }
+    if pressed { me.finish_opening() }
+    me.refresh_hit_targets()
+    let geom = me.hit.geom
+
+    if !pressed {
+        if me.drag_mode == DRAG_PILL {
+            let was_drag = me.pill_drag_active
+            let pidx = me.drag_pill_idx
+            me.drag_mode = DRAG_NONE
+            me.pill_drag_active = false
+            if was_drag {
+                me.drag_tracker.reset()
+                me.has_relative_pointer = false
+                me.save_config()
+                me.interaction = osk.interaction.step(me.interaction, .Release).next
+            } else {
+                me.click_suggestion(pidx, now)
+            }
+            return
+        }
+        if me.drag_mode == DRAG_MOVE {
+            me.drag_mode = DRAG_NONE
+            me.drag_tracker.reset()
+            me.has_relative_pointer = false
+            me.save_config()
+            me.interaction = osk.interaction.step(me.interaction, .Release).next
+            return
+        }
+        if me.drag_mode == DRAG_RESIZE {
+            me.drag_mode = DRAG_NONE
+            me.save_config()
+            me.interaction = osk.interaction.step(me.interaction, .Release).next
+            return
+        }
+        if me.drag_mode == DRAG_NAV_SLOT {
+            let moved = me.nav_drag_moved
+            let slot_opt = me.nav_drag_slot
+            me.drag_mode = DRAG_NONE
+            me.nav_drag_slot = .None
+            me.nav_drag_moved = false
+            me.nav_drag_backup_slots = .None
+            if moved {
+                me.save_config()
+                me.export_key_rects()
+            } else if slot_opt is .Some(slot) {
+                me.nav_picker_slot = if me.nav_picker_slot == .Some(slot) { .None } else { .Some(slot) }
+                me.nav_picker_scroll = 0.0
+            }
+            me.redraw_needed = true
+            return
+        }
+        if me.interaction is .Press {
+            me.release_key(false, now)
+        }
+        return
+    }
+
+    // Right click on suggestion pill forgets the word
+    if button == BTN_RIGHT {
+        if !me.menu_open && !me.nav_edit_mode && me.ctl.prediction() && !me.voice_pill_visible {
+            let suggs = me.ctl.suggestions()
+            let sn = if suggs.len() < osk.geometry.MAX_SUGG { suggs.len() } else { osk.geometry.MAX_SUGG }
+            for i in 0..sn {
+                if !suggs[i].is_empty() && geom.sugg[i].contains(px, py) {
+                    me.forget_suggestion(i, now)
+                    return
+                }
+            }
+        }
+        return
+    }
+    if button != BTN_LEFT { return }
+    if geom.close_btn.contains(px, py) {
+        me.begin_exit(now)
+        return
+    }
+
+    // 1. Menu overlay (if open)
+    if me.menu_open {
+        let mr = compute_menu_rects(geom, me.size_w, me.size_h)
+        if geom.menu_btn.contains(px, py) {
+            me.menu_open = false; me.preview_theme_idx = .None; me.hover_opening_idx = .None; me.redraw_needed = true; return
+        }
+        if !mr.panel.contains(px, py) {
+            if py >= mr.top_y {
+                me.menu_open = false; me.preview_theme_idx = .None; me.hover_opening_idx = .None; me.redraw_needed = true; return
+            }
+        } else {
+            if mr.sw_prediction.contains(px, py) {
+                me.ctl.set_prediction(!me.ctl.prediction())
+                me.sync_sugg_targets()
+                me.export_key_rects(); me.save_config(); me.redraw_needed = true; return
+            }
+            if mr.sw_tab_accept.contains(px, py) {
+                me.ctl.set_tab_accepts_prediction(!me.ctl.tab_accepts_prediction())
+                me.save_config(); me.redraw_needed = true; return
+            }
+            if mr.sw_numpad.contains(px, py) {
+                me.set_numpad(!me.numpad); return
+            }
+            if mr.sw_always_on_top.contains(px, py) {
+                me.set_always_on_top(!me.always_on_top); return
+            }
+            if mr.sw_stream_dictation.contains(px, py) {
+                me.stream_dictation = !me.stream_dictation
+                me.save_config(); me.redraw_needed = true; return
+            }
+            if mr.sw_remove_fillers.contains(px, py) {
+                me.remove_fillers = !me.remove_fillers
+                me.save_config(); me.redraw_needed = true; return
+            }
+            if mr.nav_left.contains(px, py) {
+                if !(me.nav_side is .Left) { me.toggle_nav_side() }
+                return
+            }
+            if mr.nav_right.contains(px, py) {
+                if !(me.nav_side is .Right) { me.toggle_nav_side() }
+                return
+            }
+            if mr.nav_edit_btn.contains(px, py) {
+                me.set_nav_edit_mode(!me.nav_edit_mode); return
+            }
+            for idx in 0..mr.opening_cards.len() {
+                if mr.opening_cards[idx].contains(px, py) {
+                    me.opening_idx = idx
+                    me.arcane_summon = true
+                    me.menu_open = false
+                    me.menu_anim = 0.0
+                    me.preview_theme_idx = .None
+                    me.hover_opening_idx = .None
+                    me.save_config()
+                    me.replay_opening(now)
+                    let lbl = osk.openings.spec_at(idx).label
+                    me.show_toast("Opening · $lbl", now)
+                    return
+                }
+            }
+            for idx in 0..mr.theme_cards.len() {
+                if mr.theme_cards[idx].contains(px, py) {
+                    me.theme_idx = idx
+                    me.preview_theme_idx = .None
+                    me.save_config()
+                    me.redraw_needed = true
+                    return
+                }
+            }
+            return
+        }
+    }
+
+    // 2. Nav picker overlay (if open)
+    if me.nav_picker_slot is .Some(slot) {
+        if slot < me.nav_slots.len() {
+            let pr = compute_nav_picker_rects(geom, me.size_w, me.size_h, me.nav_side, me.nav_slots.len(), me.nav_picker_scroll)
+            if !pr.panel.contains(px, py) {
+                if py >= pr.top_y {
+                    me.nav_picker_slot = .None; me.redraw_needed = true; return
+                }
+            } else {
+                if pr.close_btn.contains(px, py) {
+                    me.nav_picker_slot = .None; me.redraw_needed = true; return
+                }
+                if me.nav_slots.len() > osk.nav.MIN_NAV_SLOTS && pr.remove_btn.contains(px, py) {
+                    me.remove_nav_slot(slot); return
+                }
+                if pr.scroll_area.contains(px, py) {
+                    for item in pr.items {
+                        if item.rect.contains(px, py) {
+                            me.assign_nav_slot(slot, item.cat_idx)
+                            return
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    // 3. Top bar controls
+    if !me.nav_edit_mode && !me.menu_open && geom.update_btn.contains(px, py) {
+        if me.update_available is .Some(info) && !me.update_downloading {
+            me.update_downloading = true
+            me.update_cmd = 1
+            me.show_toast("Updating to v${info.version}...", now)
+            return
+        }
+        if me.update_downloading {
+            me.show_toast("Update in progress...", now)
+            return
+        }
+    }
+    if geom.menu_btn.contains(px, py) {
+        me.menu_open = !me.menu_open
+        if !me.menu_open { me.preview_theme_idx = .None }
+        me.redraw_needed = true
+        return
+    }
+    if geom.mic_btn.contains(px, py) {
+        me.on_mic(now)
+        return
+    }
+    if me.nav_edit_mode {
+        let eb = compute_nav_edit_bar_rects(geom)
+        if eb.add_btn.contains(px, py) { me.add_nav_slot(); return }
+        if eb.flip_btn.contains(px, py) { me.toggle_nav_side(); return }
+        if eb.revert_btn.contains(px, py) && me.has_nav_edit_changes() { me.revert_nav_edit(); return }
+        if eb.defaults_btn.contains(px, py) { me.press_nav_defaults(); return }
+        if eb.done_btn.contains(px, py) { me.set_nav_edit_mode(false); return }
+    } else if me.ctl.prediction() && !me.voice_pill_visible {
+        let suggs = me.ctl.suggestions()
+        let sn = if suggs.len() < osk.geometry.MAX_SUGG { suggs.len() } else { osk.geometry.MAX_SUGG }
+        for i in 0..sn {
+            if !suggs[i].is_empty() && geom.sugg[i].contains(px, py) {
+                me.drag_mode = DRAG_PILL
+                me.drag_pill_idx = i
+                me.sugg_anims[i].stroke = .Some(osk.motion.down(.None, now))
+                me.redraw_needed = true
+                me.pill_drag_active = false
+                me.drag_start_px = px
+                me.drag_start_py = py
+                return
+            }
+        }
+    }
+    if geom.bar.contains(px, py) {
+        me.begin_move(px, py, now)
+        return
+    }
+
+    // 4. Resize handle
+    if geom.resize_handle.contains(px, py) {
+        me.drag_mode = DRAG_RESIZE
+        me.drag_start_px = px
+        me.drag_start_py = py
+        me.resize_origin_w = me.size_w
+        me.resize_origin_h = me.size_h
+        let step = osk.interaction.step(me.interaction, .StartResize {
+            x: me.pos_x.to_i32(), y: me.pos_y.to_i32(),
+            w: me.size_w.to_i32(), h: me.size_h.to_i32(),
+        })
+        me.apply_step(step, now)
+        return
+    }
+
+    // 5. Keys
+    for c in geom.keys {
+        if c.is_blank && !me.nav_edit_mode { continue }
+        if c.rect.contains(px, py) {
+            if me.nav_edit_mode {
+                if c.nav_slot is .Some(slot) {
+                    me.nav_confirm_reset = false
+                    me.drag_mode = DRAG_NAV_SLOT
+                    me.drag_start_px = px
+                    me.drag_start_py = py
+                    me.nav_drag_slot = .Some(slot)
+                    me.nav_drag_origin_x = c.rect.x + c.rect.w * 0.5
+                    me.nav_drag_origin_y = c.rect.y + c.rect.h * 0.5
+                    me.nav_drag_moved = false
+                    me.nav_drag_backup_slots = .Some(me.nav_slots.clone())
+                    me.nav_drag_backup_side = me.nav_side
+                    me.redraw_needed = true
+                    return
+                }
+            }
+            me.press_key(c.id, now)
+            return
+        }
+    }
+}
+
+
+priv fn OskState.desired_sugg_word(me: OskState, idx: u64) -> str {
+    if me.nav_edit_mode || me.toast_msg.is_some() || me.voice_pill_visible || !me.ctl.prediction() {
+        return ""
+    }
+    if idx < me.sugg_targets.len() { me.sugg_targets[idx].clone() } else { "" }
+}
+
+pub fn OskState.has_active_animations(me: OskState) -> bool {
+    if me.exit_start_ms.is_some() { return !me.quit_requested }
+    if me.summon_start_ms.is_some() { return true }
+    let want_theme = me.preview_theme_idx ?? me.theme_idx
+    if want_theme != me.theme_to_idx || me.theme_blend < 0.996 { return true }
+    let want_menu = if me.menu_open { 1.0 } else { 0.0 }
+    if (me.menu_anim - want_menu).abs() > 0.003 { return true }
+    let want_picker = if me.nav_picker_slot.is_some() { 1.0 } else { 0.0 }
+    if (me.picker_anim - want_picker).abs() > 0.003 { return true }
+    let want_pred = if me.ctl.prediction() { 1.0 } else { 0.0 }
+    if (me.tog_pred - want_pred).abs() > 0.003 { return true }
+    let want_tab = if me.ctl.tab_accepts_prediction() { 1.0 } else { 0.0 }
+    if (me.tog_tab - want_tab).abs() > 0.003 { return true }
+    let want_num = if me.numpad { 1.0 } else { 0.0 }
+    if (me.tog_num - want_num).abs() > 0.003 { return true }
+    let want_top = if me.always_on_top { 1.0 } else { 0.0 }
+    if (me.tog_top - want_top).abs() > 0.003 { return true }
+    let want_stream = if me.stream_dictation { 1.0 } else { 0.0 }
+    if (me.tog_stream - want_stream).abs() > 0.003 { return true }
+    let want_fillers = if me.remove_fillers { 1.0 } else { 0.0 }
+    if (me.tog_fillers - want_fillers).abs() > 0.003 { return true }
+    let want_side = if me.nav_side is .Left { 0.0 } else { 1.0 }
+    if (me.nav_side_anim - want_side).abs() > 0.003 { return true }
+
+    let want_mic = if me.pointer_inside && me.hover_chrome == 1 { 1.0 } else { 0.0 }
+    if (me.mic_hover - want_mic).abs() > 0.003 { return true }
+    let want_armed = if !(me.dict_state is .Idle) { 1.0 } else { 0.0 }
+    if (me.mic_armed_anim - want_armed).abs() > 0.003 { return true }
+    let want_mbtn = if me.pointer_inside && me.hover_chrome == 2 { 1.0 } else { 0.0 }
+    if (me.menu_hover - want_mbtn).abs() > 0.003 { return true }
+    let want_cbtn = if me.pointer_inside && me.hover_chrome == 3 { 1.0 } else { 0.0 }
+    if (me.close_hover - want_cbtn).abs() > 0.003 { return true }
+    let want_rbtn = if me.pointer_inside && me.hover_chrome == 4 { 1.0 } else { 0.0 }
+    if (me.resize_hover - want_rbtn).abs() > 0.003 { return true }
+    let want_ubtn = if me.pointer_inside && me.hover_chrome == 5 { 1.0 } else { 0.0 }
+    if (me.update_hover - want_ubtn).abs() > 0.003 { return true }
+    if me.update_downloading { return true }
+
+    for i in 0..5u64 {
+        let sa = me.sugg_anims[i]
+        let want_w = me.desired_sugg_word(i)
+        let want_op = if want_w.is_empty() { 0.0 } else { 1.0 }
+        let want_hov = if me.hover_sugg == .Some(i) { 1.0 } else { 0.0 }
+        if !want_w.is_empty() && want_w != sa.word { return true }
+        if (sa.opacity - want_op).abs() > 0.003 || sa.op_vel.abs() > 0.02 { return true }
+        if sa.changed_at.is_some() { return true }
+        if sa.stroke is .Some(stroke) && (!me.reduced_motion || stroke.released) { return true }
+        if (sa.hover - want_hov).abs() > 0.003 || sa.hov_vel.abs() > 0.02 { return true }
+    }
+
+    let hov: Option<u64> = if me.menu_open { .None } else { me.hover_key }
+    if hov is .Some(hid) {
+        if me.key_anim(hid).0 < 0.997 { return true }
+    }
+    let mod_ids: [u64; 8] = [200, 300, 311, 400, 401, 402, 404, 405]
+    for mi in 0..8u64 {
+        if me.is_key_mod_active(mod_ids[mi]) && me.key_anim(mod_ids[mi]).2 < 0.997 { return true }
+    }
+    for ka in me.key_anims {
+        let wh = if hov == .Some(ka.id) { 1.0 } else { 0.0 }
+        let wm = if me.is_key_mod_active(ka.id) { 1.0 } else { 0.0 }
+        if (ka.hover - wh).abs() > 0.003 || ka.hov_vel.abs() > 0.02 { return true }
+        if ka.stroke is .Some(stroke) && (!me.reduced_motion || stroke.released) { return true }
+        if (ka.mod_t - wm).abs() > 0.003 || ka.mod_vel.abs() > 0.02 { return true }
+    }
+    if me.voice_pill_visible || !(me.dict_state is .Idle) { return true }
+    false
+}
+
+pub fn OskState.step_animations(mut me: OskState, now: u64) -> bool {
+    me.sync_sugg_targets()
+    if me.nav_picker_slot is .Some(slot) {
+        me.last_picker_slot = slot
+    }
+    let hov: Option<u64> = if me.menu_open { .None } else { me.hover_key }
+    if hov is .Some(hid) { me.ensure_key_anim(hid) }
+    me.ensure_active_mod_anims()
+
+    let want_theme = me.preview_theme_idx ?? me.theme_idx
+    if want_theme != me.theme_to_idx {
+        me.theme_from_idx = me.theme_to_idx
+        me.theme_to_idx = want_theme
+        me.theme_blend = 0.0
+    }
+
+    let dt: f64 = if me.anim_last_ms == 0 {
+        16.0
+    } else {
+        osk.motion.elapsed(now, me.anim_last_ms).to_f64().min(48.0)
+    }
+    let dt_s = dt / 1000.0
+
+    let moved = false
+    if me.voice_pill_visible {
+        if me.dict_state is .Recording {
+            let meter = me.voice_meter
+            me.voice_pill.listen(meter, dt_s)
+        } else {
+            me.voice_pill.coast(dt_s)
+        }
+        me.voice_pill_now = now
+        let enter_ms = if me.reduced_motion { 140.0 } else { 240.0 }
+        let exit_ms = if me.reduced_motion { 150.0 } else { 260.0 }
+        let enter_u = if now > me.voice_pill_start_ms {
+            ((now - me.voice_pill_start_ms).to_f64() / enter_ms).clamp(0.0, 1.0)
+        } else { 0.0 }
+        let inv_e = 1.0 - enter_u
+        let open_e = if me.reduced_motion { enter_u } else { 1.0 - inv_e * inv_e * inv_e }
+        let closing = me.voice_pill_fade_ms > 0 && now >= me.voice_pill_fade_ms
+        let exit_u = if closing {
+            ((now - me.voice_pill_fade_ms).to_f64() / exit_ms).clamp(0.0, 1.0)
+        } else { 0.0 }
+        let close_e = if me.reduced_motion { 1.0 - exit_u } else { 1.0 - exit_u * exit_u }
+        me.voice_pill_closing = closing
+        me.voice_pill_portal = (open_e * close_e).clamp(0.0, 1.0)
+        if (closing && exit_u >= 1.0) || ((me.dict_state is .Idle) && me.voice_pill_fade_ms == 0) {
+            me.voice_pill_visible = false
+            me.voice_pill_fade_ms = 0
+            me.voice_pill_portal = 0.0
+            me.voice_pill_closing = false
+        }
+        moved = true
+    }
+    if me.theme_blend < 1.0 {
+        let r = approach(me.theme_blend, 1.0, dt, 58.0)
+        me.theme_blend = r.0
+        if r.1 { moved = true }
+    }
+
+    let rm = approach(me.menu_anim, if me.menu_open { 1.0 } else { 0.0 }, dt, 42.0)
+    me.menu_anim = rm.0; if rm.1 { moved = true }
+
+    let rp = approach(me.picker_anim, if me.nav_picker_slot.is_some() { 1.0 } else { 0.0 }, dt, 42.0)
+    me.picker_anim = rp.0; if rp.1 { moved = true }
+
+    let r1 = approach(me.tog_pred, if me.ctl.prediction() { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_pred = r1.0; if r1.1 { moved = true }
+    let r2 = approach(me.tog_tab, if me.ctl.tab_accepts_prediction() { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_tab = r2.0; if r2.1 { moved = true }
+    let r3 = approach(me.tog_num, if me.numpad { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_num = r3.0; if r3.1 { moved = true }
+    let r4 = approach(me.tog_top, if me.always_on_top { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_top = r4.0; if r4.1 { moved = true }
+    let r4b = approach(me.tog_stream, if me.stream_dictation { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_stream = r4b.0; if r4b.1 { moved = true }
+    let r4c = approach(me.tog_fillers, if me.remove_fillers { 1.0 } else { 0.0 }, dt, 42.0)
+    me.tog_fillers = r4c.0; if r4c.1 { moved = true }
+    let r5 = approach(me.nav_side_anim, if me.nav_side is .Right { 1.0 } else { 0.0 }, dt, 42.0)
+    me.nav_side_anim = r5.0; if r5.1 { moved = true }
+    let r6 = approach(me.mic_hover, if me.pointer_inside && me.hover_chrome == 1 { 1.0 } else { 0.0 }, dt, 42.0)
+    me.mic_hover = r6.0; if r6.1 { moved = true }
+    let r6b = approach(me.mic_armed_anim, if !(me.dict_state is .Idle) { 1.0 } else { 0.0 }, dt, 48.0)
+    me.mic_armed_anim = r6b.0; if r6b.1 { moved = true }
+    let r7 = approach(me.menu_hover, if me.pointer_inside && me.hover_chrome == 2 { 1.0 } else { 0.0 }, dt, 42.0)
+    me.menu_hover = r7.0; if r7.1 { moved = true }
+    let r8 = approach(me.close_hover, if me.pointer_inside && me.hover_chrome == 3 { 1.0 } else { 0.0 }, dt, 42.0)
+    me.close_hover = r8.0; if r8.1 { moved = true }
+    let r9 = approach(me.resize_hover, if me.pointer_inside && me.hover_chrome == 4 { 1.0 } else { 0.0 }, dt, 42.0)
+    me.resize_hover = r9.0; if r9.1 { moved = true }
+    let r10 = approach(me.update_hover, if me.pointer_inside && me.hover_chrome == 5 { 1.0 } else { 0.0 }, dt, 42.0)
+    me.update_hover = r10.0; if r10.1 { moved = true }
+    if me.update_downloading {
+        me.voice_pill_now = now
+        moved = true
+    }
+
+    // Replacing a word restarts only its slot. The centre leads by one frame.
+    for i in 0..5u64 {
+        let sa = me.sugg_anims[i].clone()
+        let want_w = me.desired_sugg_word(i)
+        let want_op = if want_w.is_empty() { 0.0 } else { 1.0 }
+        let want_hov = if me.hover_sugg == .Some(i) { 1.0 } else { 0.0 }
+        if sa.stroke is .Some(stroke) {
+            if osk.motion.finished(stroke, now) || (!stroke.released && (me.drag_mode != DRAG_PILL || me.drag_pill_idx != i)) {
+                sa.stroke = .None
+            }
+            if !me.reduced_motion || stroke.released || sa.stroke.is_none() { moved = true }
+        }
+        if !want_w.is_empty() && want_w != sa.word {
+            sa.prev_word = if sa.opacity > 0.05 { sa.word.clone() } else { "" }
+            sa.changed_at = .Some(now)
+            sa.word = want_w
+        }
+        let op_dur = if want_op > sa.opacity { 0.105 } else { 0.12 }
+        let rop = spring_step(sa.opacity, sa.op_vel, want_op, dt_s, op_dur)
+        sa.opacity = rop.0; sa.op_vel = rop.1
+        if rop.2 { moved = true }
+        if sa.changed_at is .Some(start) {
+            let age = osk.motion.elapsed(now, start).to_f64()
+            let delay = ((i + 1) / 2).to_f64() * 9.0
+            sa.text_t = osk.motion.sample(osk.curves.ENTER, (age - delay) / 128.0)
+            if sa.text_t >= 0.999 || me.reduced_motion {
+                sa.changed_at = .None
+                sa.prev_word = ""
+                sa.text_t = 1.0
+            }
+            moved = true
+        }
+        if sa.opacity <= 0.002 && want_op <= 0.001 {
+            sa.word = ""
+            sa.prev_word = ""
+            sa.changed_at = .None
+            sa.text_t = 1.0
+        }
+        let hov_dur = if want_hov > sa.hover { 0.18 } else { 0.15 }
+        let rhov = spring_step(sa.hover, sa.hov_vel, want_hov, dt_s, hov_dur)
+        sa.hover = rhov.0; sa.hov_vel = rhov.1
+        if rhov.2 { moved = true }
+        me.sugg_anims[i] = sa
+    }
+
+    // A cancelled gesture must never leave an orphaned hold loop.
+    let pressed: Option<u64> = match me.interaction {
+        .Press { key, .. } => .Some(key)
+        _ => .None
+    }
+    // Compact finished tracks in place without allocating on every frame.
+    let kept: u64 = 0
+    for i in 0..me.key_anims.len() {
+        let ka = me.key_anims[i]
+        let wh = if hov == .Some(ka.id) { 1.0 } else { 0.0 }
+        let wm = if me.is_key_mod_active(ka.id) { 1.0 } else { 0.0 }
+        let hdur = if wh > ka.hover { 0.16 } else { 0.14 }
+        let rh = spring_step(ka.hover, ka.hov_vel, wh, dt_s, hdur)
+        let mdur = if wm > ka.mod_t { 0.22 } else { 0.20 }
+        let rm2 = spring_step(ka.mod_t, ka.mod_vel, wm, dt_s, mdur)
+        let stroke = ka.stroke
+        if stroke is .Some(track) {
+            if !track.released && pressed != .Some(ka.id) {
+                stroke = .Some(osk.motion.up(stroke, now))
+            } else if osk.motion.finished(track, now) {
+                stroke = .None
+            }
+            if !me.reduced_motion || track.released || pressed != .Some(ka.id) { moved = true }
+        }
+        if rh.2 || rm2.2 { moved = true }
+        if rh.0 > 0.001 || stroke.is_some() || rm2.0 > 0.001 || wh > 0.5 || wm > 0.5 {
+            me.key_anims[kept] = KeyAnim {
+                id: ka.id, stroke,
+                hover: rh.0, hov_vel: rh.1,
+                mod_t: rm2.0, mod_vel: rm2.1,
+            }
+            kept += 1
+        }
+    }
+    me.key_anims.truncate(kept)
+
+    if moved || me.has_active_animations() {
+        me.anim_last_ms = now
+    } else {
+        me.anim_last_ms = 0
+    }
+    moved
+}
+
+pub fn OskState.next_deadline_ms(me: OskState, now: u64) -> Option<u64> {
+    me.next_wake(now, false)
+}
+
+pub fn OskState.next_wake(me: OskState, now: u64, frame_pending: bool) -> Option<u64> {
+    // A hidden surface may stop receiving frame callbacks. Keep a bounded
+    // fallback, independent of modifier, repeat, voice and shutdown deadlines.
+    let interval = if frame_pending { 64u64 } else { ANIM_FRAME_MS }
+    if me.exit_start_ms is .Some(start) {
+        if me.quit_requested { return .None }
+        let end = start + osk.motion.EXIT_MS
+        let next = me.anim_last_ms + interval
+        return .Some(if next < end { next } else { end })
+    }
+    let best = me.ctl.tick_due()
+    if me.interaction is .Press { rep_next: .Some(t), .. } {
+        best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+    }
+    if me.toast_msg.is_some() {
+        let t = me.toast_until
+        best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+    }
+    if me.has_active_animations() {
+        // Account for time spent rendering instead of adding it to every frame.
+        let t = if me.anim_last_ms == 0 { now + interval } else { me.anim_last_ms + interval }
+        if me.summon_start_ms is .Some(start) {
+            // Avoid a 64 ms pause if the first presentation callback is late.
+            let fallback = me.anim_last_ms + 24
+            let end = start + me.open_duration()
+            if fallback < t { t = fallback }
+            if end < t { t = end }
+        }
+        best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+    }
+    match me.dict_state {
+        .Recording => {
+            let t = me.dict_frame_due
+            best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+        }
+        .Transcribing => {
+            let t = now + 50
+            best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+        }
+        .Idle => {}
+    }
+    if me.update_check_pending {
+        let t = now + 500
+        best = match best { .Some(b) => .Some(if t < b { t } else { b }), .None => .Some(t) }
+    }
+    best
+}
+
+pub fn OskState.poll_timers(mut me: OskState, now: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    if me.exit_start_ms is .Some(start) {
+        let age = osk.motion.elapsed(now, start)
+        me.exit_t = (age.to_f64() / osk.motion.EXIT_MS.to_f64()).min(1.0)
+        me.anim_last_ms = now
+        if age >= osk.motion.EXIT_MS { me.quit_requested = true }
+        me.redraw_needed = true
+        return true
+    }
+    let changed = false
+    let rec = osk.typekey.KeyRec.new()
+    if me.ctl.tick(now, mut rec) {
+        me.backend.flush_rec(mut rec)
+        me.export_key_rects()
+        changed = true
+    }
+    if me.summon_start_ms is .Some(t0) {
+        me.summon_elapsed_ms = osk.motion.elapsed(now, t0)
+        if me.summon_elapsed_ms >= me.open_duration() { me.finish_opening() }
+        changed = true
+    }
+    if me.interaction is .Press { key, press_time, hold_fired, rep_next: .Some(next) } {
+        if now >= next {
+            me.interaction = .Press { key, press_time, hold_fired, rep_next: .None }
+            me.ctl.on_key_hold_repeat()
+            me.export_key_rects()
+            changed = true
+        }
+    }
+    if me.toast_msg.is_some() && now >= me.toast_until {
+        me.toast_msg = .None
+        changed = true
+    }
+    if me.step_animations(now) {
+        changed = true
+    }
+    if changed { me.redraw_needed = true }
+    changed
+}
+
+pub fn OskState.shutdown(mut me: OskState) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    me.save_history()
+    me.save_config()
+    let rec = osk.typekey.KeyRec.new()
+    let _ = me.ctl.release_held(mut rec)
+    me.backend.flush_rec(mut rec)
+    me.backend.destroy()
+}
+
+test "hover follows navigation changes and resize without rebuilding on every move" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let st = OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.nav_side = .Right
+        let r = st.geometry().keys[0].rect
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        st.on_motion(x, y, 10)
+        assert st.hover_key == .Some(0)
+        assert !st.hit.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        st.nav_side = .Left
+        st.on_motion(x, y, 20)
+        assert st.hover_key == .Some(osk.nav.NAV_ID_BASE)
+        st.nav_slots[0] = 1
+        st.on_motion(x, y, 30)
+        assert st.hit.slots[0] == 1
+        st.size_w += 100.0
+        st.on_motion(x, y, 40)
+        assert st.hit.geom.bar.w == st.size_w
+    }
+}
+
+test "state click key and menu toggle" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .Some("Abyss"), false)
+        st.reduced_motion = false
+        assert st.active_theme().name == "Abyss Coral"
+        let g = st.geometry()
+        // Click settings button opens menu
+        st.on_button(BTN_LEFT, true, g.menu_btn.x + 2.0, g.menu_btn.y + 2.0, 100)
+        assert st.menu_open
+        // Click numpad toggle inside menu (widens surface)
+        let mr = compute_menu_rects(g, st.size_w, st.size_h)
+        st.on_button(BTN_LEFT, true, mr.sw_numpad.x + 5.0, mr.sw_numpad.y + 5.0, 110)
+        assert st.numpad
+        // Click an Opening card inside menu selects it, closes menu, and replays opening
+        let mr2 = compute_menu_rects(st.geometry(), st.size_w, st.size_h)
+        st.on_button(BTN_LEFT, true, mr2.opening_cards[6].x + 5.0, mr2.opening_cards[6].y + 5.0, 115)
+        assert st.opening_idx == 6 && !st.menu_open && st.summon_start_ms == .Some(115)
+        // Click close button at updated geometry requests quit
+        let g2 = st.geometry()
+        st.on_button(BTN_LEFT, true, g2.close_btn.x + 2.0, g2.close_btn.y + 2.0, 120)
+        assert !st.quit_requested && st.exit_start_ms == .Some(120)
+        let _ = st.poll_timers(120 + osk.motion.EXIT_MS)
+        assert st.quit_requested
+    }
+}
+
+test "rapid releases overlap and a held key stops pulsing on leave" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.reduced_motion = false
+        st.press_key(201, 1000)
+        st.release_key(false, 1000)
+        st.press_key(202, 1030)
+        let _ = st.poll_timers(1040)
+        assert st.ctl.predictor().partial() == "as"
+        let releasing = st.key_anim(201).1
+        assert releasing.depth > 0.0 && releasing.depth < 0.78
+        assert releasing.accent > 0.0 && releasing.accent < 1.0
+        assert st.key_anim(202).1.accent == 1.0
+        assert st.key_anim(202).1.pulse == 0.0
+        let _ = st.poll_timers(1090)
+        assert st.key_anim(201).1.depth < 0.0
+        let _ = st.poll_timers(1420)
+        assert st.key_anim(202).1.pulse > 0.9
+        assert st.key_anim(201).1.accent == 0.0
+        st.on_leave(1420)
+        assert st.interaction is .Idle
+        for i in 1..48u64 { let _ = st.poll_timers(1420 + 16 * i) }
+        assert st.next_deadline_ms(2200) is .None
+        assert st.key_anims.is_empty()
+    }
+}
+
+test "pill feedback follows successful taps and Tab but cancels on drag" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        for i in 0..2u64 {
+            let lang = osk.language.load("data")?
+            let st = OskState.new_ephemeral(move lang, .None, .Some("hel"), .None, false)
+            let r = st.geometry().sugg[0]
+            let x = r.x + r.w * 0.5
+            let y = r.y + r.h * 0.5
+            st.on_button(BTN_LEFT, true, x, y, 1000)
+            assert st.sugg_anims[0].stroke.is_some()
+            st.on_motion(x + 18.0, y, 1020)
+            st.on_button(BTN_LEFT, false, x + 18.0, y, 1040)
+            assert st.sugg_anims[0].stroke.is_none()
+            assert st.ctl.predictor().partial() == "hel"
+            let expected = st.sugg_anims[0].word.clone()
+            if i == 0 {
+                st.on_button(BTN_LEFT, true, x, y, 1100)
+                st.on_button(BTN_LEFT, false, x, y, 1120)
+            } else {
+                st.press_key(100, 1100)
+                st.release_key(false, 1120)
+            }
+            let _ = st.poll_timers(1140)
+            assert st.ctl.predictor().context_prompt() == .Some(expected)
+            assert st.sugg_anims[0].stroke is .Some(track) && track.released
+            for j in 1..48u64 { let _ = st.poll_timers(1140 + 16 * j) }
+            assert st.next_deadline_ms(2000) is .None
+        }
+    }
+}
+
+test "close releases held modifier, ignores input and honours reduced motion" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.reduced_motion = false
+        let g = st.geometry()
+        st.press_key(300, 1000)
+        let _ = st.poll_timers(1300)
+        assert st.ctl.mods.shift_active()
+        st.on_button(BTN_LEFT, true, g.close_btn.x + 3.0, g.close_btn.y + 3.0, 1300)
+        assert !st.ctl.mods.shift_active()
+        assert st.interaction is .Idle && st.ctl.tick_due().is_none()
+        let r = g.keys[15].rect
+        st.on_button(BTN_LEFT, true, r.x + 2.0, r.y + 2.0, 1330)
+        assert st.ctl.predictor().partial().is_empty()
+        let _ = st.poll_timers(1300 + osk.motion.EXIT_MS / 2)
+        assert st.exit_t == 0.5 && !st.quit_requested
+        let end = 1300 + osk.motion.EXIT_MS
+        let _ = st.poll_timers(end - 1)
+        assert st.next_wake(end - 1, true) == .Some(end)
+        let _ = st.poll_timers(end)
+        assert st.quit_requested && st.next_deadline_ms(end).is_none()
+
+        let other = osk.language.load("data")?
+        let reduced = OskState.new_ephemeral(move other, .None, .None, .None, false)
+        reduced.reduced_motion = true
+        reduced.press_key(13, 400)
+        let _ = reduced.poll_timers(950)
+        assert reduced.key_anim(13).1.accent == 1.0
+        assert reduced.next_deadline_ms(950).is_none()
+        reduced.begin_exit(1000)
+        assert reduced.quit_requested && reduced.next_deadline_ms(1000).is_none()
+    }
+}
+
+test "first press interrupts opening and reaches the key immediately" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.summon_pending = true
+        st.reduced_motion = true
+        st.on_first_frame(100)
+        assert st.next_wake(100, true).is_none()
+
+        st.reduced_motion = false
+        st.arcane_summon = true
+        st.summon_pending = true
+        st.on_first_frame(1000)
+        let g = st.geometry()
+        let q = g.keys[15]
+        let r = q.rect
+        assert st.summon_start_ms == .Some(1000)
+        st.on_button(BTN_LEFT, true, r.x + r.w * 0.5, r.y + r.h * 0.5, 1001)
+        assert st.summon_start_ms.is_none()
+        assert st.ctl.predictor().partial() == "q"
+        assert st.key_anim(q.id).1.accent == 1.0
+    }
+}
+
+test "animations step smoothly and settle to idle" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .Some("hel"), .Some("Carbon Mint"), false)
+        st.reduced_motion = false
+        assert !st.has_active_animations()
+        assert st.next_deadline_ms(1000) is .None
+
+        // The circle and both pulses last for SUMMON_DURATION_MS.
+        let dur = osk.summon.SUMMON_DURATION_MS
+        st.arcane_summon = true
+        st.summon_pending = true
+        st.on_first_frame(0)
+        let _ = st.poll_timers(dur / 2)
+        assert st.summon_elapsed_ms == dur / 2 && st.has_active_animations()
+        let _ = st.poll_timers(dur - 5)
+        assert st.next_wake(dur - 5, true) == .Some(dur)
+        let _ = st.poll_timers(dur)
+        assert st.summon_start_ms.is_none() && !st.has_active_animations()
+
+        // The optional spring starts with the first drawable frame.
+        st.arcane_summon = false
+        st.summon_pending = true
+        st.on_first_frame(1000)
+        assert !st.summon_pending
+        assert st.summon_start_ms == .Some(1000)
+        assert st.has_active_animations()
+        assert st.next_wake(1004, true) == .Some(1024)
+        let _ = st.poll_timers(1080)
+        assert st.summon_elapsed_ms == 80
+        let _ = st.poll_timers(1155)
+        assert st.next_wake(1155, true) == .Some(1160)
+        let _ = st.poll_timers(1160)
+        assert st.summon_start_ms is .None
+        assert !st.has_active_animations()
+
+        // Menu open + theme hover preview + key hover all animate and settle back to 0% idle
+        let g = st.geometry()
+        let q = g.keys[15]
+        st.on_motion(q.rect.x + 5.0, q.rect.y + 5.0, 2200)
+        assert st.has_active_animations()
+        let t: u64 = 2216
+        for _ in 0..40u64 {
+            let _ = st.poll_timers(t)
+            t += 16
+        }
+        assert !st.has_active_animations()
+        assert st.key_anim(q.id).0 == 1.0
+        assert st.next_deadline_ms(t) is .None
+
+        st.on_leave(t)
+        assert st.has_active_animations()
+        for _ in 0..40u64 {
+            t += 16
+            let _ = st.poll_timers(t)
+        }
+        assert !st.has_active_animations()
+        assert st.key_anims.is_empty()
+        assert st.next_deadline_ms(t) is .None
+
+        // Key press triggers SNAPPY spring fade and suggestion mount/crossfade, then settles to idle
+        st.press_key(q.id, t)
+        assert st.has_active_animations()
+        t += 16
+        let _ = st.poll_timers(t)
+        assert st.key_anim(q.id).1.accent > 0.0
+        st.release_key(false, t)
+        // Step through rebound and suggestion transitions.
+        for _ in 0..45u64 {
+            t += 16
+            let _ = st.poll_timers(t)
+        }
+        assert !st.has_active_animations()
+        assert st.key_anims.is_empty()
+        assert st.next_deadline_ms(t) is .None
+    }
+}
+
+test "escape cancels dictation and the next recording starts clean" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.on_mic(10)
+        assert st.take_dict_cmd() == 1
+        st.on_mic(11)
+        assert st.take_dict_cmd() == 0
+        st.on_dict_started(true, 20)
+        st.dict_partial = "maybe"
+        st.press_key(0, 40)
+        assert st.dict_cancelled && st.take_dict_cmd() == 2
+        st.dict_state = .Idle
+        st.on_mic(60)
+        assert !st.dict_cancelled && st.dict_partial.is_empty()
+    }
+}
+
+test "keyboard voice pill stays visible through finalizing and closes smoothly to idle" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.on_mic(100)
+        assert st.voice_pill_visible && st.voice_pill.is_processing()
+        for k in 1..7u64 {
+            let _ = st.step_animations(100 + k * 20)
+        }
+        assert st.voice_pill_portal > 0.5 && st.mic_armed_anim > 0.5
+
+        st.on_dict_started(true, 260)
+        assert (st.dict_state is .Recording) && !st.voice_pill.is_processing()
+        let _ = st.step_animations(400)
+        assert st.voice_pill_portal == 1.0
+
+        // Stopping dictation transitions into finalizing while keeping the pill alive.
+        st.on_mic(500)
+        assert (st.dict_state is .Transcribing) && st.voice_pill_visible && st.voice_pill.is_processing()
+        let _ = st.step_animations(600)
+        assert st.voice_pill_visible && !st.voice_pill_closing
+
+        // Completing dictation triggers a timed portal pinch-shut and returns to 0% idle.
+        st.on_dict_done(true, 700)
+        assert (st.dict_state is .Idle) && st.voice_pill_visible && st.voice_pill_fade_ms >= 700
+        let t: u64 = 700
+        for _ in 0..40u64 {
+            t += 20
+            let _ = st.step_animations(t)
+        }
+        assert !st.voice_pill_visible && st.voice_pill_portal == 0.0
+        assert st.mic_armed_anim < 0.004 && !st.has_active_animations()
+    }
+}

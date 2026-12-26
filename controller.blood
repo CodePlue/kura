@@ -1,0 +1,717 @@
+// bandage-ignore-file test-only-definition -- Public controller API is exercised by headless behavior tests.
+namespace osk.controller
+
+pub struct ControllerConfig {
+    pub prediction: bool
+    pub tab_accepts_prediction: bool
+}
+pub fn ControllerConfig.new() -> ControllerConfig {
+    ControllerConfig { prediction: true, tab_accepts_prediction: true }
+}
+
+@derive(Copy, Eq)
+pub enum Transition {
+    Backspace
+    Space
+    EndMessage
+    Letter { typed: u32 }
+    Symbol { c: u32 }
+    Break
+    None
+}
+
+pub fn Transition.apply(me: Transition, mut p: osk.predict.Predictor) {
+    match me {
+        .Backspace => p.backspace()
+        .Space => p.space()
+        .EndMessage => p.end_message()
+        .Letter { typed } => p.char(typed)
+        .Symbol { c } => p.char(c)
+        .Break => p.break_word()
+        .None => {}
+    }
+}
+
+pub fn transition(k: osk.key.Key, casing: osk.mods.Casing) -> Transition {
+    let code = k.code_u16()
+    if code == osk.key.KEY_BACKSPACE { return .Backspace }
+    if code == osk.key.KEY_SPACE { return .Space }
+    if code == osk.key.KEY_ENTER || code == osk.key.KEY_KPENTER { return .EndMessage }
+    if code == osk.key.KEY_SYSRQ { return .None }
+    if code == osk.key.KEY_HOME || code == osk.key.KEY_END || code == osk.key.KEY_PAGEUP
+        || code == osk.key.KEY_PAGEDOWN || code == osk.key.KEY_UP || code == osk.key.KEY_DOWN
+        || code == osk.key.KEY_LEFT || code == osk.key.KEY_RIGHT || code == osk.key.KEY_DELETE {
+        return .EndMessage
+    }
+    let single: Option<u32> = .None
+    let label: Option<str> = .None
+    if casing.symbol_shift() {
+        match k.shift_label { .Some(s) => label = .Some(s.clone()), .None => label = k.label.clone() }
+    } else {
+        label = k.label.clone()
+    }
+    if label is .Some(l) {
+        let cv = Vec.new<u32>()
+        for c in l.chars() {
+            let u: u32 = c
+            cv.push(u)
+        }
+        if cv.len() == 1 { single = .Some(cv[0]) }
+    }
+    if k.letter {
+        if single is .Some(c) {
+            let typed: u32 = if casing.letter_upper() {
+                if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            } else {
+                if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            }
+            return .Letter { typed }
+        }
+        return .None
+    }
+    if single is .Some(c) { .Symbol { c } } else { .Break }
+}
+
+@derive(Copy, Eq)
+pub enum Clicked {
+    Inert
+    Momentary
+    LatchPressed
+    Latch { slot: u64, state: osk.mods.ModKeyState }
+    Caps { on: bool }
+    Tapped { accepted: bool }
+}
+
+@derive(Copy, Eq)
+pub enum CommitError {
+    NoWord
+    TooLarge
+    NoKey { c: u32 }
+}
+
+pub struct Accepted {
+    pub before: osk.predict.Predictor
+    pub inserted: u64
+    pub restore: str
+    pub at: u64
+}
+
+pub struct Controller {
+    pub cfg: ControllerConfig
+    pub mods: osk.mods.ModifierEngine
+    pub predictor: osk.predict.Predictor
+    pub accepted: Option<Accepted>
+    pub auto_space: Option<u64>
+    pub sensitive: bool
+    pub charmap: osk.typekey.CharMap
+    pub row: Option<(u64, Vec<str>)>
+    pub active_press: [u16; 5]
+    pub active_press_len: u64
+    pub now_ms: u64
+    pub lang: osk.language.Language
+    pub chime: Option<osk.chime.Model>
+    pub chime_session: osk.chime.Session
+    pub neural_enabled: bool
+}
+
+pub fn Controller.with_chime(
+    move cfg: ControllerConfig,
+    move predictor: osk.predict.Predictor,
+    move lang: osk.language.Language,
+    move chime: Option<osk.chime.Model>,
+) -> Controller {
+    let neural_enabled = chime.is_some()
+    Controller {
+        cfg, mods: osk.mods.ModifierEngine.new(), predictor,
+        accepted: .None, auto_space: .None, sensitive: false,
+        charmap: osk.typekey.CharMap.new(),
+        row: .None, active_press: [0; 5], active_press_len: 0,
+        now_ms: 0, lang, chime,
+        chime_session: osk.chime.Session.new(),
+        neural_enabled,
+    }
+}
+
+pub fn Controller.with_predictor(move cfg: ControllerConfig, move predictor: osk.predict.Predictor, move lang: osk.language.Language) -> Controller {
+    Controller.with_chime(move cfg, move predictor, move lang, .None)
+}
+
+pub fn Controller.mods(me: Controller) -> osk.mods.ModifierEngine { me.mods.clone() }
+pub fn Controller.predictor(me: Controller) -> osk.predict.Predictor { me.predictor.clone() }
+pub fn Controller.prediction(me: Controller) -> bool { me.cfg.prediction }
+pub fn Controller.tab_accepts_prediction(me: Controller) -> bool { me.cfg.tab_accepts_prediction }
+pub fn Controller.charmap(me: Controller) -> osk.typekey.CharMap { me.charmap }
+pub fn Controller.is_neural_enabled(me: Controller) -> bool {
+    me.neural_enabled && me.chime.is_some()
+}
+pub fn Controller.toggle_neural(mut me: Controller) -> bool {
+    if me.chime.is_some() {
+        me.neural_enabled = !me.neural_enabled
+    }
+    me.settle_row()
+    me.is_neural_enabled()
+}
+pub fn Controller.take_errors(me: Controller) -> Vec<str> { Vec.new<str>() }
+
+pub fn Controller.suggestions(mut me: Controller) -> Vec<str> {
+    if !me.cfg.prediction || me.sensitive { return Vec.new<str>() }
+    let rev = me.predictor.revision()
+    if me.row is .Some(r) {
+        if r.0 == rev { return r.1.clone() }
+    }
+    let words = if me.predictor.sentence_is_empty() {
+        Vec.new<str>()
+    } else if me.is_neural_enabled() {
+        me.predictor.suggestions(me.lang, me.chime_session.ranking)
+    } else {
+        me.predictor.suggestions(me.lang, [])
+    }
+    me.row = .Some((rev, words.clone()))
+    words
+}
+
+pub fn Controller.settle_row(mut me: Controller) {
+    me.row = .None
+    if me.sensitive {
+        me.chime_session.clear()
+        return
+    }
+    if !me.cfg.prediction || !me.neural_enabled || me.predictor.sentence_is_empty() {
+        me.chime_session.ranking.clear()
+        return
+    }
+    let ctx = if me.predictor.partial_is_numeric() {
+        me.predictor.neural_prompt()
+    } else {
+        me.predictor.context_prompt()
+    }
+    let prompt = ctx ?? ""
+    if me.chime is .Some(model) {
+        me.chime_session.update_ranking(model, prompt)
+    }
+}
+
+pub fn Controller.set_prediction(mut me: Controller, on: bool) {
+    me.cfg.prediction = on
+    me.sync_field(.None, me.sensitive, true)
+}
+pub fn Controller.sync_field(mut me: Controller, before: Option<str>, private: bool, changed_field: bool) {
+    if !changed_field && !private && !me.sensitive && me.cfg.prediction {
+        if before is .Some(text) {
+            let observed = osk.predict.Predictor.new()
+            observed.sync_text(text)
+            if observed.typed() == me.predictor.typed()
+                && observed.context_prompt() == me.predictor.context_prompt()
+                && observed.sentence_is_empty() == me.predictor.sentence_is_empty()
+                && observed.needs_leading_space() == me.predictor.needs_leading_space() {
+                return
+            }
+        } else {
+            return
+        }
+    }
+    me.sensitive = private
+    me.accepted = .None
+    me.auto_space = .None
+    me.predictor.reset()
+    if me.cfg.prediction && !private {
+        if before is .Some(text) { me.predictor.sync_text(text) }
+    }
+    me.settle_row()
+}
+pub fn Controller.set_tab_accepts_prediction(mut me: Controller, on: bool) {
+    me.cfg.tab_accepts_prediction = on
+}
+pub fn Controller.forget_word(mut me: Controller, word: str) -> bool {
+    me.accepted = .None
+    me.auto_space = .None
+    let removed = me.predictor.forget_word(word)
+    if removed { me.settle_row() }
+    removed
+}
+
+pub fn Controller.tick(mut me: Controller, now: u64, mut sink: osk.typekey.KeyRec) -> bool {
+    me.now_ms = now
+    let did = false
+    let eff = me.mods.take_hold_due(now)
+    if eff.release is .Some(code) { sink.release(code); did = true }
+    if eff.press is .Some(code) { sink.press(code); did = true }
+    if me.mods.take_meta_tap_due(now) is .Some(code) {
+        sink.press(code)
+        sink.release(code)
+        did = true
+    }
+    did
+}
+pub fn Controller.tick_due(me: Controller) -> Option<u64> {
+    let a = me.mods.latch_hold_due()
+    let b = me.mods.meta_tap_due()
+    match a {
+        .Some(ta) => match b {
+            .Some(tb) => .Some(if ta < tb { ta } else { tb })
+            .None => .Some(ta)
+        }
+        .None => b
+    }
+}
+pub fn Controller.release_key(mut me: Controller, mut sink: osk.typekey.KeyRec) -> bool {
+    let released = false
+    let eff = me.mods.end_latch_press()
+    if eff.release is .Some(code) { sink.release(code); released = true }
+    if eff.press is .Some(code) { sink.press(code); released = true }
+    me.mods.end_meta_press(me.now_ms)
+    let chord = me.release_chord(mut sink)
+    chord || released
+}
+priv fn Controller.release_chord(mut me: Controller, mut sink: osk.typekey.KeyRec) -> bool {
+    let n = me.active_press_len
+    if n == 0 { return false }
+    me.active_press_len = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        sink.release(me.active_press[i])
+    }
+    true
+}
+pub fn Controller.release_held(mut me: Controller, mut sink: osk.typekey.KeyRec) -> bool {
+    let released = me.release_chord(mut sink)
+    let held = me.mods.release_held()
+    for code in held {
+        if code is .Some(c) { sink.release(c); released = true }
+    }
+    released
+}
+pub fn Controller.on_key_hold_repeat(mut me: Controller) {
+    if me.cfg.prediction && !me.predictor.sentence_is_empty() {
+        me.predictor.break_word()
+        me.settle_row()
+    }
+}
+
+pub fn Controller.press_key(mut me: Controller, k: osk.key.Key, now: u64, mut sink: osk.typekey.KeyRec) -> Clicked {
+    me.now_ms = now
+    let _ = me.release_key(mut sink)
+    if me.mods.take_meta_tap_due(now) is .Some(meta_code) {
+        sink.press(meta_code)
+        sink.release(meta_code)
+    }
+    let code = match k.kind {
+        .Inject { code, .. } => code
+        .Gap => return .Inert
+    }
+    if osk.mods.mod_index(code) != .Some(osk.mods.MOD_META) {
+        if me.mods.flush_pending_meta_tap() is .Some(meta_code) {
+            sink.press(meta_code)
+            sink.release(meta_code)
+        }
+    }
+    let click = k.click() ?? .Tap
+    if !(click is .Tap) && !(osk.mods.mod_index(code) == .Some(osk.mods.MOD_SHIFT)) {
+        me.cancel_undo()
+    }
+    match click {
+        .Momentary => {
+            match me.mods.momentary_click(code, now) {
+                .Tap => { sink.press(code); sink.release(code); .Momentary }
+                .Pending => .Momentary
+                .Locked { hold } => {
+                    if hold is .Some(c) { sink.press(c) }
+                    let slot = osk.mods.mod_index(code) ?? 0
+                    .Latch { slot, state: me.mods.state(slot) }
+                }
+                .Unlocked { release } => {
+                    if release is .Some(c) { sink.release(c) }
+                    let slot = osk.mods.mod_index(code) ?? 0
+                    .Latch { slot, state: me.mods.state(slot) }
+                }
+            }
+        }
+        .Latch => {
+            me.mods.begin_latch_press(code, now)
+            .LatchPressed
+        }
+        .Caps => {
+            me.mods.toggle_caps()
+            .Caps { on: me.mods.caps_lock() }
+        }
+        .Tap => {
+            let accepted = me.press_tap_key(k, mut sink)
+            .Tapped { accepted }
+        }
+    }
+}
+
+pub fn Controller.click_key(mut me: Controller, k: osk.key.Key, now: u64, mut sink: osk.typekey.KeyRec) -> Clicked {
+    let clicked = me.press_key(k.clone(), now, mut sink)
+    let _ = me.release_key(mut sink)
+    match clicked {
+        .LatchPressed => {
+            let slot = osk.mods.mod_index(k.code_u16()) ?? 0
+            .Latch { slot, state: me.mods.state(slot) }
+        }
+        _ => clicked
+    }
+}
+
+pub fn Controller.cancel_undo(mut me: Controller) {
+    me.accepted = .None
+    me.auto_space = .None
+}
+pub fn Controller.reset_prediction(mut me: Controller) {
+    me.accepted = .None
+    me.auto_space = .None
+    me.predictor.reset()
+    me.settle_row()
+}
+pub fn Controller.press_chord(mut me: Controller, mods: Vec<u16>, key: u16, mut sink: osk.typekey.KeyRec) {
+    let _ = me.release_key(mut sink)
+    if me.mods.flush_pending_meta_tap() is .Some(meta_code) {
+        sink.press(meta_code)
+        sink.release(meta_code)
+    }
+    me.cancel_undo()
+    let released = [Option<u16>.None; 4]
+    for slot in 0..4u64 {
+        if me.mods.take_held(slot) is .Some(code) {
+            sink.release(code)
+            released[slot] = .Some(code)
+        }
+    }
+    for m in mods { sink.press(m) }
+    sink.press(key)
+    sink.release(key)
+    let i = mods.len()
+    while i > 0 {
+        i -= 1
+        sink.release(mods[i])
+    }
+    for slot in 0..4u64 {
+        if released[slot] is .Some(code) {
+            sink.press(code)
+            me.mods.restore_held(slot, code)
+        }
+    }
+    if me.cfg.prediction && !me.sensitive {
+        me.predictor.reset()
+        me.settle_row()
+    }
+}
+
+priv fn Controller.follow_suggestion(mut me: Controller, action: Transition, mut sink: osk.typekey.KeyRec) -> bool {
+    let edit = me.accepted.clone()
+    me.accepted = .None
+    let auto_space = me.auto_space
+    me.auto_space = .None
+    if !me.mods.sticky().is_empty() { return false }
+    let is_punct = false
+    if action is .Symbol { c } {
+        if c == '.' || c == ',' || c == '?' || c == '!' || c == ';' || c == ':' || c == ')' || c == ']' { is_punct = true }
+    }
+    if is_punct {
+        if auto_space is .Some(at) {
+            if me.now_ms.saturating_sub(at) < 30000 {
+                sink.press(osk.key.KEY_BACKSPACE)
+                sink.release(osk.key.KEY_BACKSPACE)
+                me.predictor.trim_trailing_space()
+            }
+        }
+    } else if action is .Backspace && !me.mods.casing().shift {
+        if edit is .Some(e) {
+            if me.now_ms.saturating_sub(e.at) < 4000 {
+                for _ in 0..e.inserted {
+                    sink.press(osk.key.KEY_BACKSPACE)
+                    sink.release(osk.key.KEY_BACKSPACE)
+                }
+                let _ = osk.typekey.type_string(mut sink, me.charmap, e.restore)
+                me.predictor = e.before
+                if me.predictor.learning_enabled() { me.predictor.mark_history_dirty() }
+                me.settle_row()
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Controller.press_tap_key(mut me: Controller, k: osk.key.Key, mut sink: osk.typekey.KeyRec) -> bool {
+    let tap = match k.tap() { .Some(t) => t, .None => return false }
+    let casing = me.mods.casing()
+    let sticky = me.mods.sticky()
+    if me.cfg.prediction && me.cfg.tab_accepts_prediction
+        && tap.code() == osk.key.KEY_TAB && !casing.shift && sticky.is_empty()
+        && !me.suggestions().is_empty() {
+        if me.commit_suggestion(0, mut sink) is .Ok(_) { return true }
+    }
+    let action = transition(k.clone(), casing)
+    if me.follow_suggestion(action, mut sink) { return false }
+    let tap_sticky = me.mods.sticky_for_tap()
+    let ev = [osk.events.OskEvent { code: 0, press: false }; 10]
+    let n = match osk.events.tap_events(tap, me.mods.tap_casing(), tap_sticky, mut ev) {
+        .Ok(x) => x
+        .Err(_) => return false
+    }
+    let half = n / 2
+    me.active_press_len = 0
+    for idx in 0..half {
+        let c = ev[idx].code
+        sink.press(c)
+        me.active_press[me.active_press_len] = c
+        me.active_press_len += 1
+    }
+    if me.cfg.prediction && !me.sensitive {
+        if sticky.is_empty() {
+            if action is .Letter { typed } {
+                let prefix = me.predictor.partial()
+                if prefix.len() >= 2 {
+                    let row = me.suggestions()
+                    if row.len() > 0 {
+                        let word = row[0].clone()
+                        if word.starts_with(prefix) {
+                            let rest = word[prefix.len()..]
+                            let lc: u32 = if typed >= 'A' && typed <= 'Z' { typed + 32 } else { typed }
+                            if rest.len() > 0 {
+                                let first: u32 = std.text.byte(rest, 0).to_u32()
+                                if first != lc { me.predictor.bypass(word) }
+                            }
+                        }
+                    }
+                }
+            }
+            action.apply(mut me.predictor)
+        } else {
+            me.predictor.reset()
+        }
+        me.settle_row()
+    }
+    false
+}
+
+pub fn Controller.tap_key(mut me: Controller, k: osk.key.Key, mut sink: osk.typekey.KeyRec) -> bool {
+    if k.tap() is .None { return false }
+    let _ = me.release_chord(mut sink)
+    let accepted = me.press_tap_key(k.clone(), mut sink)
+    let _ = me.release_chord(mut sink)
+    accepted
+}
+
+pub fn Controller.commit_suggestion(mut me: Controller, idx: u64, mut sink: osk.typekey.KeyRec) -> Result<(), CommitError> {
+    let _ = me.release_key(mut sink)
+    if me.mods.flush_pending_meta_tap() is .Some(meta_code) {
+        sink.press(meta_code)
+        sink.release(meta_code)
+    }
+    let row = me.suggestions()
+    if idx >= row.len() { return .Err(.NoWord) }
+    let word = row[idx].clone()
+    let leading = me.predictor.needs_leading_space()
+    let partial = if leading { "" } else { me.predictor.partial() }
+    let typed = if leading { "" } else { me.predictor.typed() }
+    let casing = me.mods.casing()
+    let out = [0u32; 64]
+    let pair = match osk.events.replace_word(word, partial, typed, casing, mut out) {
+        .Some(p) => p
+        .None => return .Err(.TooLarge)
+    }
+    let erase = pair.0
+    let n = pair.1
+    let text = ""
+    if leading { text.push_scalar(32) }
+    for i in 0..n { text.push_scalar(out[i]) }
+    let inserted = if leading { n + 1 } else { n }
+    let cut = partial.len() - erase
+    let restore = typed[cut..].clone()
+    let display = typed[..cut].clone()
+    if n > 0 {
+        for i in 0..(n - 1) { display.push_scalar(out[i]) }
+    }
+    // validate chars
+    let cv = Vec.new<u32>()
+    for c in text.chars() {
+        let u: u32 = c
+        cv.push(u)
+    }
+    for c in restore.chars() {
+        let u: u32 = c
+        cv.push(u)
+    }
+    for c in cv {
+        if c == 32 { continue }
+        if me.charmap.char_to_key(c) is .None { return .Err(.NoKey { c }) }
+    }
+    let before = me.predictor.clone()
+    let held = [Option<u16>.None; 4]
+    for slot in 0..4u64 {
+        if me.mods.take_held(slot) is .Some(code) {
+            sink.release(code)
+            held[slot] = .Some(code)
+        }
+    }
+    for _ in 0..erase {
+        sink.press(osk.key.KEY_BACKSPACE)
+        sink.release(osk.key.KEY_BACKSPACE)
+    }
+    let typed_res = osk.typekey.type_string(mut sink, me.charmap, text)
+    for slot in 0..4u64 {
+        if held[slot] is .Some(code) {
+            sink.press(code)
+            me.mods.restore_held(slot, code)
+        }
+    }
+    match typed_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err(.NoKey { c: e.c })
+    }
+    let at = me.now_ms
+    me.accepted = .Some(Accepted { before, inserted, restore, at })
+    me.auto_space = .Some(at)
+    me.predictor.commit_cased(word, display)
+    me.settle_row()
+    .Ok(())
+}
+
+test "controller tap shift and tab" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let cfg = ControllerConfig.new()
+        let k_a = osk.key.Key.letter("a", osk.key.KEY_A)
+        let c = Controller.with_predictor(move cfg, osk.predict.Predictor.new(), move lang)
+        let sink = osk.typekey.KeyRec.new()
+        let accepted = c.tap_key(k_a.clone(), mut sink)
+        assert !accepted
+        assert sink.events.len() == 2
+        assert sink.events[0].code == osk.key.KEY_A && sink.events[0].press
+        assert c.predictor().partial() == "a"
+        assert c.predictor().typed() == "a"
+        c.predictor.reset()
+
+        let shift = osk.key.Key.latch("⇧", osk.key.KEY_LEFTSHIFT, 45)
+        let s2 = osk.typekey.KeyRec.new()
+        assert c.click_key(shift, 100, mut s2) is .Latch { slot: 0, state: .Locked }
+        assert s2.events.len() == 1
+        assert s2.events[0].code == osk.key.KEY_LEFTSHIFT && s2.events[0].press
+        let s3 = osk.typekey.KeyRec.new()
+        let acc = c.tap_key(k_a.clone(), mut s3)
+        assert !acc
+        assert s3.events.len() == 2
+        assert s3.events[0].code == osk.key.KEY_A && s3.events[0].press
+        assert s3.events[1].code == osk.key.KEY_A && !s3.events[1].press
+        assert c.mods().state(osk.mods.MOD_SHIFT) is .Locked
+        assert c.predictor().typed() == "A"
+    }
+}
+
+test "controller enter resets message" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let cfg = ControllerConfig.new()
+        let c = Controller.with_predictor(move cfg, osk.predict.Predictor.new(), move lang)
+        c.predictor.char('t')
+        let enter = osk.key.Key.wide("enter", osk.key.KEY_ENTER, 40)
+        let sink = osk.typekey.KeyRec.new()
+        assert c.click_key(enter, 0, mut sink) is .Tapped { accepted: false }
+        assert c.predictor().partial() == ""
+        assert c.predictor().typed() == ""
+    }
+}
+
+test "controller with chime produces neural suggestions" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let chime = osk.chime.load("data")?
+        let cfg = ControllerConfig.new()
+        let c = Controller.with_chime(move cfg, osk.predict.Predictor.new(), move lang, .Some(move chime))
+        assert c.is_neural_enabled()
+        c.sync_field(.Some("check the "), false, true)
+        let row = c.suggestions()
+        assert !row.is_empty()
+        assert !c.toggle_neural()
+        assert !c.is_neural_enabled()
+        assert c.suggestions() == c.predictor.suggestions(c.lang, [])
+        assert c.toggle_neural()
+        assert c.suggestions() == row
+        c.sync_field(.Some("check the ca"), false, true)
+        assert c.suggestions() == c.predictor.suggestions(c.lang, c.chime_session.ranking)
+        c.sync_field(.None, true, true)
+        assert c.suggestions().is_empty()
+        assert c.chime_session.ranking.is_empty()
+        assert c.chime_session.tokens.is_empty()
+        c.sync_field(.Some("check the "), false, true)
+        assert !c.chime_session.ranking.is_empty()
+        c.reset_prediction()
+        assert c.chime_session.ranking.is_empty()
+    }
+}
+
+test "super single click taps and double click holds until pressed again" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let cfg = ControllerConfig.new()
+        let c = Controller.with_predictor(move cfg, osk.predict.Predictor.new(), move lang)
+        let win = osk.key.Key.momentary("win", osk.key.KEY_LEFTMETA, 25)
+        let k_e = osk.key.Key.letter("e", osk.key.KEY_E)
+
+        // Single click: press + release emits on double-click deadline
+        let s1 = osk.typekey.KeyRec.new()
+        assert c.press_key(win.clone(), 100, mut s1) is .Momentary
+        c.now_ms = 140
+        let _ = c.release_key(mut s1)
+        assert s1.events.is_empty()
+        assert c.tick_due() == .Some(140 + osk.mods.SUPER_DOUBLE_CLICK_MS)
+        assert !c.tick(140 + osk.mods.SUPER_DOUBLE_CLICK_MS - 1, mut s1)
+        assert c.tick(140 + osk.mods.SUPER_DOUBLE_CLICK_MS, mut s1)
+        assert s1.events.len() == 2
+        assert s1.events[0].code == osk.key.KEY_LEFTMETA && s1.events[0].press
+        assert s1.events[1].code == osk.key.KEY_LEFTMETA && !s1.events[1].press
+        assert c.mods().state(osk.mods.MOD_META) is .Off
+
+        // Double click: locks Super for subsequent key taps without holding KEY_LEFTMETA
+        // down between clicks (so compositor Super+click bindings do not intercept OSK clicks)
+        let s2 = osk.typekey.KeyRec.new()
+        assert c.press_key(win.clone(), 1000, mut s2) is .Momentary
+        c.now_ms = 1040
+        let _ = c.release_key(mut s2)
+        assert s2.events.is_empty()
+        assert c.press_key(win.clone(), 1180, mut s2) is .Latch { slot: 3, state: .Locked }
+        c.now_ms = 1220
+        let _ = c.release_key(mut s2)
+        assert s2.events.is_empty()
+        assert c.mods().state(osk.mods.MOD_META) is .Locked
+        assert c.tick_due() is .None
+
+        // Tap E while Super is locked: wraps E in KEY_LEFTMETA press/release, Super stays locked
+        let s3 = osk.typekey.KeyRec.new()
+        let _ = c.press_key(k_e.clone(), 1400, mut s3)
+        c.now_ms = 1440
+        let _ = c.release_key(mut s3)
+        assert s3.events.len() == 4
+        assert s3.events[0].code == osk.key.KEY_LEFTMETA && s3.events[0].press
+        assert s3.events[1].code == osk.key.KEY_E && s3.events[1].press
+        assert s3.events[2].code == osk.key.KEY_E && !s3.events[2].press
+        assert s3.events[3].code == osk.key.KEY_LEFTMETA && !s3.events[3].press
+        assert c.mods().state(osk.mods.MOD_META) is .Locked
+
+        // Press Super again: unlocks cleanly without dangling release events
+        let s4 = osk.typekey.KeyRec.new()
+        assert c.press_key(win.clone(), 1600, mut s4) is .Latch { slot: 3, state: .Off }
+        c.now_ms = 1640
+        let _ = c.release_key(mut s4)
+        assert s4.events.is_empty()
+        assert c.mods().state(osk.mods.MOD_META) is .Off
+        assert c.tick_due() is .None
+
+        // Single click Super then quickly click another key: flushes Super tap before that key
+        let s5 = osk.typekey.KeyRec.new()
+        assert c.press_key(win.clone(), 2000, mut s5) is .Momentary
+        c.now_ms = 2040
+        let _ = c.release_key(mut s5)
+        let _ = c.press_key(k_e.clone(), 2100, mut s5)
+        c.now_ms = 2140
+        let _ = c.release_key(mut s5)
+        assert s5.events.len() == 4
+        assert s5.events[0].code == osk.key.KEY_LEFTMETA && s5.events[0].press
+        assert s5.events[1].code == osk.key.KEY_LEFTMETA && !s5.events[1].press
+        assert s5.events[2].code == osk.key.KEY_E && s5.events[2].press
+        assert s5.events[3].code == osk.key.KEY_E && !s5.events[3].press
+    }
+}

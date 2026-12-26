@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Kura
+GenericName=On-Screen Keyboard & Voice Dictation
+Comment=Native Wayland on-screen keyboard with local AI voice dictation and neural prediction
+Exec=kura
+TryExec=kura
+Icon=io.github.codeplue.Kura
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=keyboard;osk;on-screen;touch;voice;dictation;speech;accessibility;wayland;saddle;
+StartupNotify=false
+StartupWMClass=kura
+Actions=VoiceDaemon;CheckUpdate;
+
+[Desktop Action VoiceDaemon]
+Name=Start Voice Dictation Daemon
+Exec=kura-voice
+
+[Desktop Action CheckUpdate]
+Name=Update Kura to Latest Release
+Exec=kura --update

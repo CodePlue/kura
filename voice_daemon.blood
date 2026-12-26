@@ -1,0 +1,2399 @@
+namespace osk.voice
+
+// Standalone always-ready voice dictation daemon (`osk-voice`) with a floating
+// click-through sound-reactive pill overlay.
+//
+// Shares the pure-FP32 Cohere Transcribe 2 Nano engine, filler removal, PulseAudio
+// capture, Wayland layer-shell / virtual-keyboard client, Cairo renderer, themes,
+// and ~/.config/osk/config.json with `osk`.
+
+priv const POLLIN: i16 = 1
+
+pub const PILL_BODY_W: i32 = 244
+pub const PILL_BODY_H: i32 = 44
+priv const PILL_PAD_X: i32 = 18
+priv const PILL_PAD_Y: i32 = 16
+pub const PILL_SURF_W: i32 = 280
+pub const PILL_SURF_H: i32 = 76
+pub const PILL_MARGIN_BOTTOM: i32 = 16
+priv const REF_BODY_W: f64 = 166.0
+priv const REF_BODY_H: f64 = 30.0
+
+priv const STATUS_LOADING: i32 = 0
+priv const STATUS_IDLE: i32 = 1
+priv const STATUS_RECORDING: i32 = 2
+priv const STATUS_FINALIZING: i32 = 3
+
+@derive(Copy)
+pub struct OscState {
+    pub levels: [f32; 32]
+    pub prev_voiced: bool
+    pub speech_hold: u32
+}
+
+pub fn OscState.empty() -> OscState {
+    OscState { levels: [0.0f32; 32], prev_voiced: false, speech_hold: 0 }
+}
+
+priv enum CtrlCmd {
+    Toggle { app: str }
+    Start { app: str }
+    Stop
+    Cancel
+    Undo
+    Retry
+    Quit
+}
+
+// =========================================================================
+// Socket path & wakeup pipe helpers
+// =========================================================================
+
+pub fn socket_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        return osk.win32.pipe_path()
+    }
+    if osk.platform.env_var_compat("KURA_VOICE_SOCK", "OSK_VOICE_SOCK") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return std.path.join(t, "kura-voice.sock") }
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return std.path.join(t, "kura-voice.sock") }
+    }
+    "/tmp/kura-voice.sock"
+}
+
+priv fn status_to_str(code: i32) -> str {
+    if code == STATUS_RECORDING { "recording" }
+    else if code == STATUS_FINALIZING { "finalizing" }
+    else if code == STATUS_IDLE { "idle" }
+    else { "loading" }
+}
+
+pub fn wake_signal(wake_w: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    if wake_w < 0 { return }
+    let b: [u8; 1] = [1u8]
+    let _ = osk.platform.Native.write_fd(wake_w, b)
+}
+
+priv fn wake_drain(wake_r: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    if wake_r < 0 { return }
+    let buf = [0u8; 64]
+    loop {
+        let n = osk.platform.Native.read_fd(wake_r, mut buf)
+        if n <= 0 { break }
+    }
+}
+
+priv fn close_wake_handles(wake_r: i32, wake_w: i32, win_wake: u64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if win_wake != 0 { osk.win32.wake_close(win_wake) }
+        return
+    }
+    if std.os.target() is .Linux {
+        if wake_r >= 0 { let _ = osk.platform.Native.close_fd(wake_r) }
+        if wake_w >= 0 { let _ = osk.platform.Native.close_fd(wake_w) }
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(s).view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+// =========================================================================
+// Shared level history for the keyboard and the standalone pill
+// =========================================================================
+
+priv fn OscState.push_level(mut me: OscState, level: f32) {
+    for i in 0..31u64 { me.levels[i] = me.levels[i + 1] }
+    me.levels[31] = level
+}
+
+// Visual voice activity estimate for the 30 ms, 16 kHz mic frames. Average
+// down to 4 kHz, attenuate low rumble and look for a repeating pitch period
+// (roughly 75–400 Hz). Normalization keeps a loud hiss from winning by volume.
+priv fn voiced_frame(chunk: [f32]) -> bool {
+    if chunk.len() != 480 { return false }
+    let signal = [0.0f32; 119]
+    let prev: f32 = 0.0f32
+    for i in 0..120u64 {
+        let j = i * 4
+        let v = chunk[j] + chunk[j + 1] + chunk[j + 2] + chunk[j + 3]
+        if i > 0 { signal[i - 1] = v - prev }
+        prev = v
+    }
+    // Require a trough before the match. Low-frequency hum otherwise
+    // looks correlated at the shortest lag without completing a cycle.
+    let trough = false
+    for lag in 4..55u64 {
+        let corr: f32 = 0.0f32
+        let power: f32 = 0.0f32
+        for i in lag..119u64 {
+            let a = signal[i]
+            let b = signal[i - lag]
+            corr += a * b
+            power += a * a + b * b
+        }
+        if corr < 0.0f32 { trough = true }
+        if trough && lag >= 10 && 2.0f32 * corr > 0.52f32 * power { return true }
+    }
+    false
+}
+
+pub fn update_osc_from_chunk(mut st: OscState, chunk: [f32]) {
+    if chunk.len() == 0 { return }
+    let rms = osk.dictate.rms_energy(chunk)
+    let level = osk.dictate.normalize_level(rms)
+    st.push_level(level)
+
+    // A stable fan tone can also be periodic. Require contrast against
+    // the recent quietest frame and two voiced frames before changing hue.
+    let floor = level
+    for v in st.levels { if v < floor { floor = v } }
+    let voiced = rms >= 0.002f32 && level > floor + 0.04f32 && voiced_frame(chunk)
+    if voiced && st.prev_voiced {
+        st.speech_hold = 4
+    } else if st.speech_hold > 0 {
+        st.speech_hold -= 1
+    }
+    st.prev_voiced = voiced
+}
+
+// =========================================================================
+// Sanitized text injection (handles smart punctuation gracefully)
+// =========================================================================
+
+pub fn sanitize_for_typing(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp == 0x2018 || cp == 0x2019 || cp == 0x02BC {
+            out.push_byte('\'')
+        } else if cp == 0x201C || cp == 0x201D {
+            out.push_byte('"')
+        } else if cp == 0x2013 || cp == 0x2014 || cp == 0x2212 {
+            out.push_byte('-')
+        } else if cp == 0x2026 {
+            out.push_str("...")
+        } else if cp == 0x00A0 {
+            out.push_byte(' ')
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ensure_backend_live(
+    mut backend: osk.backend.Backend,
+    mut backend_ready: bool,
+    backend_mode: osk.backend.BackendMode,
+) needs { std.sys.Env, std.sys.Stdio, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let dead_vk = backend.kind == 1 && backend.vk.conn.dead
+    if !backend_ready || dead_vk {
+        if osk.backend.Backend.init(backend_mode) is .Ok(b) {
+            backend.destroy()
+            backend = move b
+            backend_ready = true
+            std.sys.Stdio.eprintln("osk-voice: backend connected (${backend.name()})")
+        }
+    }
+}
+
+// Bind a recording to the IME activation (Linux) or focused window/control (Windows)
+// observed at start. Never deliver to a changed window/field or password box.
+pub struct Delivery {
+    pub epoch: u64
+    pub bound: bool
+    pub monitored: bool
+    pub win_fg: u64
+    pub win_focus: u64
+    pub pending: str
+    pub expected: Option<str>
+    pub inserted: u64
+    pub delivered: bool
+}
+
+pub fn Delivery.empty() -> Delivery {
+    Delivery { epoch: 0, bound: false, monitored: false, win_fg: 0, win_focus: 0, pending: "", expected: .None, inserted: 0, delivered: false }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn Delivery.begin(mut me: Delivery, mut ime: osk.wayland.WlIme) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        let fs = osk.win32.focus_state()
+        if fs.2 { return false } // ES_PASSWORD control
+        me = Delivery.empty()
+        me.win_fg = fs.0
+        me.win_focus = fs.1
+        me.monitored = fs.0 != 0
+        return true
+    }
+    let _ = ime.pump()
+    if ime.blocked() || ime.active != ime.pending_active { return false }
+    me = Delivery.empty()
+    me.epoch = ime.focus_epoch
+    me.bound = ime.active
+    me.monitored = !ime.unavailable
+    if ime.prefix is .Some(prefix) { me.expected = .Some(prefix.clone()) }
+    true
+}
+
+pub fn Delivery.undo_win(mut me: Delivery, mut backend: osk.backend.Backend) -> bool needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.inserted == 0 || me.inserted > 512 || backend.kind != 4 {
+        return false
+    }
+    let fs = osk.win32.focus_state()
+    if fs.2 || (me.monitored && (fs.0 != me.win_fg || fs.1 != me.win_focus)) {
+        return false
+    }
+    for _ in 0..me.inserted {
+        backend.press(osk.key.KEY_BACKSPACE)
+        backend.release(osk.key.KEY_BACKSPACE)
+    }
+    me.inserted = 0
+    true
+}
+
+priv fn Delivery.send(mut me: Delivery, mut ime: osk.wayland.WlIme, mut backend: osk.backend.Backend,
+    text: str, hotkey_ms: u64) -> bool needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        if !backend.is_live() || text.contains("\n") || text.contains("\r") || text.contains("\t") { return false }
+        let fs = osk.win32.focus_state()
+        if fs.2 || (me.monitored && (fs.0 != me.win_fg || fs.1 != me.win_focus)) { return false }
+        let now = osk.platform.now_ms()
+        if hotkey_ms > 0 && now < hotkey_ms + 250 { osk.platform.sleep_ms((hotkey_ms + 250 - now).to_u32()) }
+        let fs2 = osk.win32.focus_state()
+        if fs2.2 || (me.monitored && (fs2.0 != me.win_fg || fs2.1 != me.win_focus)) { return false }
+        if !backend.commit_unicode(text) { return false }
+        me.delivered = true
+        me.inserted += count_chars(text)
+        return true
+    }
+    let _ = ime.pump()
+    if ime.blocked() || (me.monitored && ime.unavailable) { return false }
+    // Adopt a late activation only while nothing has been delivered yet; never
+    // move the remainder of a recording to another field after typing began.
+    if !me.bound && !me.delivered && me.inserted == 0 && ime.active && ime.pending_active {
+        me.bound = true
+        me.epoch = ime.focus_epoch
+        if ime.prefix is .Some(prefix) { me.expected = .Some(prefix.clone()) }
+    }
+    if ime.focus_epoch != me.epoch { return false }
+    if me.bound {
+        if !ime.commit_text(text) { return false }
+        me.delivered = true
+        if me.expected is .Some(prefix) {
+            if prefix.len() + text.len() <= osk.ime.MAX_SURROUNDING_BYTES {
+                me.expected = .Some("$prefix$text")
+                me.inserted += text.len()
+            } else { me.expected = .None }
+        }
+        return true
+    }
+    // Never convert dictated line breaks into Enter or Tab key events.
+    if !backend.is_live() || text.contains("\n") || text.contains("\r") || text.contains("\t") { return false }
+    let map = osk.typekey.CharMap.new()
+    let rec = osk.typekey.KeyRec.new()
+    let clean = sanitize_for_typing(text)
+    if osk.typekey.type_text(mut rec, map, clean) is .Err(_) {
+        // Fallback: map common symbols (e.g. bullet) and skip unmappable non-ASCII chars
+        // rather than failing the entire transcript in non-IME apps.
+        rec.events.clear()
+        for c in clean.chars() {
+            let cp: u32 = c
+            if cp == ' ' {
+                rec.press(osk.key.KEY_SPACE); rec.release(osk.key.KEY_SPACE)
+            } else if cp == 0x2022 { // '•'
+                rec.press(osk.key.KEY_MINUS); rec.release(osk.key.KEY_MINUS)
+            } else if map.char_to_key(cp) is .Some(pair) {
+                if pair.1 { rec.press(osk.key.KEY_LEFTSHIFT) }
+                rec.press(pair.0); rec.release(pair.0)
+                if pair.1 { rec.release(osk.key.KEY_LEFTSHIFT) }
+            }
+        }
+        if rec.events.is_empty() { return false }
+    }
+    let now = osk.platform.now_ms()
+    if hotkey_ms > 0 && now < hotkey_ms + 250 { osk.platform.sleep_ms((hotkey_ms + 250 - now).to_u32()) }
+    let _ = ime.pump()
+    if ime.active || ime.pending_active || ime.focus_epoch != me.epoch || (me.monitored && ime.unavailable) { return false }
+    for ev in rec.events {
+        if ev.press {
+            backend.press(ev.code)
+            if ev.code == osk.key.KEY_LEFTSHIFT { osk.platform.sleep_ms(4) }
+        } else {
+            backend.release(ev.code)
+            osk.platform.sleep_ms(10)
+        }
+    }
+    me.delivered = true
+    backend.pump()
+    backend.kind != 1 || !backend.vk.conn.dead
+}
+
+pub fn Delivery.insert(mut me: Delivery, mut ime: osk.wayland.WlIme, mut backend: osk.backend.Backend,
+    text: str, hotkey_ms: u64) -> bool needs { std.sys.Clock, osk.platform.Native, std.Unsafe } {
+    if text.is_empty() { return true }
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.len()
+        if me.bound && end - start > 4000 {
+            end = start + 4000
+            while !text.is_char_boundary(end) { end -= 1 }
+        }
+        if !me.pending.is_empty() || !me.send(mut ime, mut backend, text[start..end], hotkey_ms) {
+            me.pending.push(text[start..])
+            return false
+        }
+        start = end
+    }
+    true
+}
+
+// =========================================================================
+// Sound-reactive voice pill renderer (Cairo 2D)
+// =========================================================================
+
+priv fn ease_out_cubic(t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0)
+    let inv = 1.0 - u
+    1.0 - inv * inv * inv
+}
+
+// One step of the relay every 50 ms. Each handoff advances three steps.
+priv const COLUMN_MS: u64 = 50
+priv const RELAY_MS: u64 = 3 * COLUMN_MS
+priv const MIC: i32 = 0
+priv const PROCESSING: i32 = 1
+priv const OUTPUT: i32 = 2
+priv const GRAIN_COUNT: u64 = 16
+priv const VORTEX_COUNT: u64 = 18
+priv const EMIT_COUNT: u64 = 20
+priv const TAU: f64 = 6.283185307179586
+priv const REST_SPIN: f64 = 0.28
+
+// Store only the recent handoffs, never the transcript. Overlapping
+// recognition ticks can advance independently through the vortex.
+@derive(Copy)
+priv struct Link {
+    times: [u64; 4]
+}
+
+priv fn Link.empty() -> Link {
+    Link { times: [0u64; 4] }
+}
+
+priv fn Link.last(me: Link) -> u64 { me.times[3] }
+
+priv fn Link.send(mut me: Link, now: u64, previous: u64) {
+    let start = if previous != 0 && now < previous + RELAY_MS { previous + RELAY_MS } else { now }
+    // Coalesce bursts, including Delta and Preview from the same tick.
+    if me.last() != 0 && start < me.last() + RELAY_MS { return }
+    for i in 0..3u64 { me.times[i] = me.times[i + 1] }
+    me.times[3] = start
+}
+
+@derive(Copy)
+pub struct PillMotion {
+    listening: bool
+    energy: f64
+    speech: f64
+    flow_vel: f64
+    feed: f64
+    grain_u: [f64; 16]
+    grain_vel: [f64; 16]
+    grain_heat: [f64; 16]
+    grain_energy: [f64; 16]
+    spin_vel: f64
+    vortex_angle: f64
+    swirl_phase: f64
+    vortex_heat: f64
+    vortex_mass: f64
+    vortex_charge: f64
+    emit_active: [bool; 20]
+    emit_delay: [f64; 20]
+    emit_u: [f64; 20]
+    emit_vel: [f64; 20]
+    emit_row: [f64; 20]
+    emit_size: [f64; 20]
+    emit_kind: [i32; 20]
+    emit_cursor: u64
+    wisp_cd: f64
+    lengths: [u64; 4]
+    processing: bool
+    audio: Link
+    words: Link
+    output: Link
+    failure: i32
+}
+
+pub fn PillMotion.empty() -> PillMotion {
+    let gu = [0.0f64; 16]
+    for i in 0..GRAIN_COUNT {
+        gu[i] = (i.to_f64() + 0.5) / GRAIN_COUNT.to_f64()
+    }
+    PillMotion {
+        listening: false, energy: 0.0, speech: 0.0, flow_vel: 0.0, feed: 0.0,
+        grain_u: gu, grain_vel: [0.0f64; 16], grain_heat: [0.0f64; 16], grain_energy: [0.0f64; 16],
+        spin_vel: REST_SPIN, vortex_angle: 0.0, swirl_phase: 0.0, vortex_heat: 0.0, vortex_mass: 0.0, vortex_charge: 0.0,
+        emit_active: [false; 20], emit_delay: [0.0f64; 20], emit_u: [0.0f64; 20],
+        emit_vel: [0.0f64; 20], emit_row: [0.0f64; 20], emit_size: [2.0f64; 20], emit_kind: [0i32; 20], emit_cursor: 0,
+        wisp_cd: 0.0,
+        lengths: [0u64; 4], processing: false,
+        audio: Link.empty(), words: Link.empty(), output: Link.empty(), failure: -1,
+    }
+}
+
+pub fn PillMotion.energy_level(me: PillMotion) -> f64 { me.energy }
+pub fn PillMotion.speech_level(me: PillMotion) -> f64 { me.speech }
+pub fn PillMotion.vortex_level(me: PillMotion) -> f64 { me.vortex_charge }
+pub fn PillMotion.is_processing(me: PillMotion) -> bool { me.processing }
+pub fn PillMotion.set_listening(mut me: PillMotion, v: bool) { me.listening = v }
+pub fn PillMotion.set_processing(mut me: PillMotion, v: bool) { me.processing = v }
+pub fn PillMotion.set_failed(mut me: PillMotion, stage: i32) { me.failure = stage }
+
+pub fn PillMotion.mark_finalizing(mut me: PillMotion, now: u64) {
+    me.listening = false
+    if me.audio.last() == 0 {
+        me.begin_decode(now)
+    }
+    me.processing = true
+}
+
+// Advance stream inertia, per-grain infall momentum, and the center whirlpool's
+// angular momentum. Falling speech pixels transfer kinetic energy into the swirl.
+priv fn PillMotion.step_physics(mut me: PillMotion, dt_in: f64, driving: bool) {
+    let dt = dt_in.clamp(0.0, 0.15)
+    if dt <= 0.0 { return }
+
+    let drive = if driving {
+        14.0 * me.energy + me.speech * (82.0 + 62.0 * me.energy)
+    } else {
+        0.0
+    }
+    if drive > me.flow_vel {
+        me.flow_vel += (drive - me.flow_vel) * (1.0 - (-dt / 0.052).exp())
+    } else {
+        me.flow_vel = drive + (me.flow_vel - drive) * (-dt / 0.27).exp()
+        if drive <= 0.001 {
+            me.flow_vel = (me.flow_vel - 9.0 * dt).max(0.0)
+        }
+    }
+    let travel = me.feed + me.flow_vel * dt
+    me.feed = travel - 48.0 * (travel / 48.0).floor()
+
+    let mass_inv: [f64; 16] = [
+        1.04, 0.95, 1.00, 1.06, 0.93, 0.97, 1.05, 0.94,
+        1.02, 0.98, 0.94, 1.06, 0.96, 1.01, 1.07, 0.98,
+    ]
+    let infall_impulse: f64 = 0.0
+    let infall_heat: f64 = 0.0
+    let infall_mass: f64 = 0.0
+
+    for i in 0..GRAIN_COUNT {
+        let mi = mass_inv[i]
+        let u = me.grain_u[i]
+        let base_v = me.flow_vel * mi
+        let pull_zone = ((u - 0.52) / 0.48).clamp(0.0, 1.0)
+        let pull_active = me.grain_vel[i] > 2.0 || me.flow_vel > 2.0 || u > 0.64
+        let grav = if pull_active {
+            pull_zone * pull_zone * (28.0 + 44.0 * me.grain_heat[i] + 24.0 * me.vortex_charge)
+        } else {
+            0.0
+        }
+        let v_target = base_v + grav
+        let gv = me.grain_vel[i]
+        if v_target > gv {
+            let tau_a = 0.082 / mi
+            gv += (v_target - gv) * (1.0 - (-dt / tau_a).exp())
+        } else {
+            let tau_c = 0.34 / mi
+            gv = v_target + (gv - v_target) * (-dt / tau_c).exp()
+            if v_target <= 0.5 {
+                gv = (gv - 8.0 * dt).max(0.0)
+            }
+        }
+        me.grain_vel[i] = gv
+
+        // Grains absorb voice warmth near the intake and carry that heat across the stream.
+        if driving {
+            if u < 0.24 {
+                let absorb = 1.0 - (-dt / 0.06).exp()
+                me.grain_heat[i] += (me.speech - me.grain_heat[i]) * absorb
+                me.grain_energy[i] += (me.energy - me.grain_energy[i]) * absorb
+            } else {
+                if me.speech > me.grain_heat[i] {
+                    me.grain_heat[i] += (me.speech - me.grain_heat[i]) * (1.0 - (-dt / 0.22).exp())
+                }
+                if me.energy > me.grain_energy[i] {
+                    me.grain_energy[i] += (me.energy - me.grain_energy[i]) * (1.0 - (-dt / 0.20).exp())
+                }
+            }
+        }
+
+        let next_u = u + (gv * dt) / 56.0
+        if next_u >= 1.0 {
+            let impact = (gv / 96.0).clamp(0.0, 1.5)
+            infall_impulse += impact * (0.24 + 0.76 * me.grain_heat[i])
+            infall_heat += me.grain_heat[i] * (0.35 + 0.65 * impact)
+            infall_mass += impact * (0.32 + 0.68 * me.grain_heat[i])
+            me.grain_u[i] = next_u - next_u.floor()
+            me.grain_heat[i] = if driving { me.speech } else { 0.0 }
+            me.grain_energy[i] = if driving { me.energy } else { 0.0 }
+            me.grain_vel[i] = me.flow_vel * mi
+        } else {
+            me.grain_u[i] = next_u
+        }
+    }
+
+    // The whirlpool stays calm until incoming pixels actually fall into it
+    // (or the recognizer is actively churning during a pass).
+    let target_spin = if me.processing { 1.55 } else { REST_SPIN }
+    me.spin_vel = (me.spin_vel + infall_impulse * 0.052).min(3.4)
+    let spin_tau = if target_spin > me.spin_vel { 0.30 } else { 0.88 }
+    me.spin_vel += (target_spin - me.spin_vel) * (1.0 - (-dt / spin_tau).exp())
+
+    let next_ang = me.vortex_angle + me.spin_vel * dt
+    let wrap_ang = TAU * 64.0
+    me.vortex_angle = next_ang - wrap_ang * (next_ang / wrap_ang).floor()
+    let next_swirl = me.swirl_phase + (0.032 + 0.048 * me.spin_vel) * dt
+    me.swirl_phase = next_swirl - next_swirl.floor()
+
+    let target_mass = if me.processing { 0.45 } else { 0.0 }
+    me.vortex_mass = (target_mass + (me.vortex_mass - target_mass) * (-dt / 0.90).exp() + infall_mass * 0.038).clamp(0.0, 1.0)
+    me.vortex_heat = (me.vortex_heat * (-dt / 0.55).exp() + infall_heat * 0.042).clamp(0.0, 1.0)
+    let target_charge = (((me.spin_vel - REST_SPIN) / 2.2) * 0.65 + me.vortex_mass * 0.35 + (if me.processing { 0.22 } else { 0.0 })).clamp(0.0, 1.0)
+    let charge_tau = if target_charge > me.vortex_charge { 0.18 } else { 0.50 }
+    me.vortex_charge += (target_charge - me.vortex_charge) * (1.0 - (-dt / charge_tau).exp())
+
+    // Subtle ambient thinking wisps while actively speaking so the right channel
+    // stays alive before word commits without interfering with coast-down drain.
+    if me.wisp_cd > 0.0 {
+        me.wisp_cd = (me.wisp_cd - dt).max(0.0)
+    }
+    if driving && me.speech > 0.34 && me.vortex_charge > 0.24 && me.wisp_cd <= 0.0 {
+        let lane_tbl: [f64; 4] = [-0.85, 0.70, -0.35, 0.90]
+        let r_lane = lane_tbl[me.emit_cursor % 4]
+        me.spawn_emit(0, r_lane, 0.0, 142.0 + 36.0 * me.vortex_charge, 1.55)
+        me.wisp_cd = 0.21 - 0.06 * me.speech
+    }
+
+    // Advance ejected right-side pixel packets and preview wisps with slingshot deceleration.
+    for i in 0..EMIT_COUNT {
+        if !me.emit_active[i] { continue }
+        if me.emit_delay[i] > 0.0 {
+            me.emit_delay[i] = (me.emit_delay[i] - dt).max(0.0)
+            continue
+        }
+        let is_wisp = me.emit_kind[i] == 0
+        let floor_v = if is_wisp { 88.0 } else { 138.0 }
+        let drag_tau = if is_wisp { 0.22 } else { 0.24 }
+        me.emit_vel[i] = floor_v + (me.emit_vel[i] - floor_v) * (-dt / drag_tau).exp()
+        let span = if is_wisp { 44.0 } else { 62.0 }
+        let next_u = me.emit_u[i] + (me.emit_vel[i] * dt) / span
+        if next_u >= 1.0 {
+            me.emit_active[i] = false
+        } else {
+            me.emit_u[i] = next_u
+        }
+    }
+}
+
+// Smooth loudness and speech independently. Only speech gives the incoming
+// pixels their weight and momentum. Noise gets a slow, cool drift.
+pub fn PillMotion.listen(mut me: PillMotion, meter: OscState, dt: f64) {
+    let floor: f64 = 0.30
+    let peak: f64 = 0.0
+    for level in meter.levels {
+        floor = floor.min(level.to_f64() + 0.07)
+        peak = peak.max(level.to_f64())
+    }
+    let ceiling = 0.5 + 0.5 * peak
+    let target = ((meter.levels[31].to_f64() - floor) / (ceiling - floor)).clamp(0.0, 1.0)
+    let tau = if target > me.energy { 0.045 } else { 0.135 }
+    me.energy += (target - me.energy) * (1.0 - (-dt / tau).exp())
+    let voice = if meter.speech_hold > 0 { 1.0 } else { 0.0 }
+    let blend = if voice > me.speech { 0.045 } else { 0.110 }
+    me.speech += (voice - me.speech) * (1.0 - (-dt / blend).exp())
+    if me.energy < 0.001 { me.energy = 0.0 }
+    if me.speech < 0.001 { me.speech = 0.0 }
+    me.step_physics(dt, true)
+}
+
+// Continue gliding in-flight pixels and spinning the whirlpool after capture stops.
+pub fn PillMotion.coast(mut me: PillMotion, dt: f64) {
+    me.energy = me.energy * (-dt / 0.135).exp()
+    me.speech = me.speech * (-dt / 0.110).exp()
+    if me.energy < 0.001 { me.energy = 0.0 }
+    if me.speech < 0.001 { me.speech = 0.0 }
+    me.step_physics(dt, false)
+}
+
+priv fn PillMotion.spawn_emit(mut me: PillMotion, kind: i32, row: f64, delay: f64, vel: f64, size: f64) {
+    let idx = me.emit_cursor % EMIT_COUNT
+    me.emit_cursor += 1
+    me.emit_active[idx] = true
+    me.emit_delay[idx] = delay
+    me.emit_u[idx] = 0.0
+    me.emit_vel[idx] = vel
+    me.emit_row[idx] = row
+    me.emit_size[idx] = size
+    me.emit_kind[idx] = kind
+}
+
+pub fn PillMotion.start(mut me: PillMotion) {
+    me.listening = true
+    me.failure = -1
+}
+
+pub fn PillMotion.begin_decode(mut me: PillMotion, now: u64) {
+    me.processing = true
+    me.audio.send(now, 0)
+    me.spin_vel = (me.spin_vel + 0.30).min(3.4)
+}
+
+priv fn PillMotion.mark_preview(mut me: PillMotion, now: u64, recognized: bool, spawn_wisps: bool) {
+    me.processing = false
+    if recognized {
+        let prev = me.words.last()
+        me.words.send(now, me.audio.last())
+        me.spin_vel = (me.spin_vel + 0.20).min(3.4)
+        if spawn_wisps && me.words.last() != prev {
+            let r0 = if (me.emit_cursor % 2) == 0 { -0.75 } else { 0.75 }
+            me.spawn_emit(0, r0, 0.0, 175.0 + 35.0 * me.vortex_charge, 1.85)
+            me.spawn_emit(0, -r0 * 0.5, 0.036, 158.0 + 30.0 * me.vortex_charge, 1.6)
+        }
+    }
+}
+
+pub fn PillMotion.preview(mut me: PillMotion, now: u64, recognized: bool) {
+    me.mark_preview(now, recognized, true)
+}
+
+pub fn PillMotion.delivered(mut me: PillMotion, now: u64, ok: bool, text: str) {
+    // A live Delta precedes its Preview. Batch mode only has a final result.
+    me.mark_preview(now, true, false)
+    if ok {
+        let last = me.output.last()
+        me.output.send(now, me.words.last())
+        let chars: u64 = 0
+        for _ in text.chars() {
+            if chars >= 9 { break }
+            chars += 1
+        }
+        if me.output.last() != last {
+            for i in 0..3u64 { me.lengths[i] = me.lengths[i + 1] }
+            me.lengths[3] = 0
+            me.spin_vel = (me.spin_vel + 0.38).min(3.4)
+            me.vortex_mass = (me.vortex_mass - 0.10).max(0.0)
+        }
+        for _ in 0..chars {
+            if me.lengths[3] >= 9 { break }
+            me.lengths[3] += 1
+        }
+        // Sling a crisp cascade of warm speech pixel packets tangentially out matching left-stream weight & velocity.
+        let count: u64 = (if chars < 2 { 3u64 } else if chars + 2 > 8 { 8u64 } else { chars + 2 })
+        let track_rows: [f64; 3] = [0.0, -1.0, 1.0]
+        let widths: [f64; 6] = [3.6, 2.4, 4.0, 2.8, 3.3, 2.2]
+        let vel_var: [f64; 5] = [20.0, -12.0, 8.0, -16.0, 12.0]
+        let boost = 50.0 * me.vortex_charge + 16.0 * me.spin_vel
+        for j in 0..count {
+            let row = track_rows[(me.emit_cursor + j) % 3]
+            let w = widths[(me.emit_cursor + j) % 6]
+            let delay = j.to_f64() * 0.020
+            let vel = 240.0 + boost + (if row == 0.0 { 18.0 } else { 0.0 }) + vel_var[j % 5]
+            me.spawn_emit(1, row, delay, vel, w)
+        }
+    } else {
+        me.failure = OUTPUT
+        me.output = Link.empty()
+    }
+}
+
+pub fn PillMotion.visible_until(me: PillMotion) -> u64 {
+    let sent = if me.output.last() == 0 { 0u64 } else { me.output.last() + 540 }
+    let words = if me.words.last() == 0 { 0u64 } else { me.words.last() + RELAY_MS }
+    if sent > words { sent } else { words }
+}
+
+// Continuous trajectory from the left intake stream into the center whirlpool's
+// clockwise gravitational infall spiral.
+priv fn grain_point(cx: f64, cy: f64, lane: f64, u: f64, swirl_boost: f64, half_span: f64) -> (f64, f64) {
+    let u_cap: f64 = 0.64
+    let entry_r: f64 = 12.5
+    let runway = (half_span - entry_r).max(36.0)
+    if u <= u_cap {
+        let a = (u / u_cap).clamp(0.0, 1.0)
+        let gx = (cx - half_span) + runway * (0.62 * a + 0.38 * a * a)
+        let gy = cy + lane * (4.1 - 1.5 * a) - 2.3 * a * a
+        return (gx, gy)
+    }
+    let s = ((u - u_cap) / (1.0 - u_cap)).clamp(0.0, 1.0)
+    let dx0 = -entry_r / 1.08
+    let dy0 = (lane * 2.6 - 2.3) / 0.94
+    let r0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+    let r_end: f64 = 3.1
+    let inv = 1.0 - s
+    let r = r_end + (r0 - r_end) * inv * (0.70 + 0.30 * inv)
+    let d_ang = (0.55 * s + 2.95 * s * s) * (0.85 + 0.35 * swirl_boost)
+    let scale = if r0 > 0.001 { r / r0 } else { 0.0 }
+    let c = d_ang.cos()
+    let sn = d_ang.sin()
+    let rx = (dx0 * c - dy0 * sn) * scale
+    let ry = (dx0 * sn + dy0 * c) * scale
+    (cx + rx * 1.08, cy + ry * 0.94)
+}
+
+// Incoming grains carry their own velocity and speech warmth, leaving sleek
+// tapered wakes as they accelerate into the whirlpool's gravitational pull.
+priv fn draw_grains(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: PillMotion,
+    cool_col: u32, voice_col: u32, hot_core: u32, alpha: f64) needs { osk.platform.Native } {
+    let rows: [f64; 16] = [
+        0.0, -1.1, 1.0, -0.3, 1.8, -1.75, 0.85, -0.95,
+        0.2, 1.25, -1.6, -0.1, -0.8, 1.65, 0.4, -1.25,
+    ]
+    let swirl_boost = motion.vortex_charge
+    for i in 0..GRAIN_COUNT {
+        let u = motion.grain_u[i]
+        let heat = motion.grain_heat[i]
+        let en = motion.grain_energy[i]
+        let speed_norm = (motion.grain_vel[i] / 115.0).clamp(0.0, 1.35)
+        // Drain leftover idle pixels cleanly after listening ends.
+        let active_vis = if motion.listening {
+            1.0
+        } else {
+            ((motion.grain_vel[i] / 14.0).max(heat * 1.4)).clamp(0.0, 1.0)
+        }
+        if active_vis <= 0.01 { continue }
+
+        let s_cap = ((u - 0.64) / 0.36).clamp(0.0, 1.0)
+        let edge_in = (u / 0.12).clamp(0.0, 1.0)
+        let edge_out = ((1.0 - s_cap) / 0.18).clamp(0.0, 1.0)
+        let edge = edge_in * edge_out
+        if edge <= 0.01 { continue }
+
+        let base_tint = osk.theme.mix_rgb(cool_col, voice_col, (heat * 0.92).clamp(0.0, 1.0))
+        let tint = osk.theme.mix_rgb(base_tint, hot_core, (s_cap * 0.58 + heat * 0.18).clamp(0.0, 1.0))
+        // Stay sparse and restrained on quiet room noise; open all lanes on speech.
+        let quiet_gate = if (i % 2) == 0 { 1.0 } else { ((en * 1.4 + heat * 2.2) - 0.12).clamp(0.0, 1.0) }
+        if quiet_gate <= 0.01 { continue }
+        let opacity = edge * active_vis * quiet_gate * (0.14 + 0.12 * u + 0.18 * en + 0.56 * heat)
+        let lane = rows[i]
+        let head = grain_point(cx, cy, lane, u, swirl_boost, half_span)
+
+        // Tighter, tapered comet wake following the exact infall curve.
+        if speed_norm > 0.18 {
+            let trail_step = 0.022 * (0.55 + 0.72 * speed_norm)
+            if u > trail_step {
+                let t1 = grain_point(cx, cy, lane, u - trail_step, swirl_boost, half_span)
+                let t1_w = 1.65 + 0.55 * speed_norm * (1.0 - s_cap) + 0.35 * heat
+                let t1_h = 1.35 + 0.25 * heat
+                let t1_op = opacity * (0.38 + 0.20 * speed_norm).min(0.60)
+                g.round_rect(t1.0 - t1_w * 0.5, t1.1 - t1_h * 0.5, t1_w, t1_h, t1_h * 0.5,
+                    osk.platform.rgba(tint, t1_op * alpha), 0, 0.0)
+            }
+            if speed_norm > 0.48 && u > trail_step * 2.0 {
+                let t2 = grain_point(cx, cy, lane, u - trail_step * 2.0, swirl_boost, half_span)
+                let t2_w = 1.25 + 0.30 * speed_norm * (1.0 - s_cap)
+                let t2_h = 1.05 + 0.18 * heat
+                let t2_op = opacity * 0.25
+                g.round_rect(t2.0 - t2_w * 0.5, t2.1 - t2_h * 0.5, t2_w, t2_h, t2_h * 0.5,
+                    osk.platform.rgba(tint, t2_op * alpha), 0, 0.0)
+            }
+            if speed_norm > 0.82 && u > trail_step * 3.0 {
+                let t3 = grain_point(cx, cy, lane, u - trail_step * 3.0, swirl_boost, half_span)
+                let t3_sz = 0.85 + 0.15 * heat
+                g.round_rect(t3.0 - t3_sz * 0.5, t3.1 - t3_sz * 0.5, t3_sz, t3_sz, t3_sz * 0.5,
+                    osk.platform.rgba(tint, opacity * 0.13 * alpha), 0, 0.0)
+            }
+        }
+
+        let stretch = if u < 0.64 { speed_norm * (1.0 + 1.55 * u) * (0.38 + 0.62 * heat) } else { 0.0 }
+        let width = 1.85 + heat * 0.55 + stretch
+        let height = 1.75 + heat * 0.45 - s_cap * 0.22
+        let rad = height * 0.5
+        // Soft 2-step optical luminescence behind bright voiced capsules (no hard outline).
+        if heat > 0.22 {
+            let p1 = 0.55 + 0.25 * heat
+            let w1 = width + p1 * 2.0
+            let h1 = height + p1 * 2.0
+            g.round_rect(head.0 - w1 * 0.5, head.1 - h1 * 0.5, w1, h1, h1 * 0.5,
+                osk.platform.rgba(voice_col, opacity * 0.13 * heat * alpha), 0, 0.0)
+            let p2 = 1.25 + 0.45 * heat
+            let w2 = width + p2 * 2.0
+            let h2 = height + p2 * 2.0
+            g.round_rect(head.0 - w2 * 0.5, head.1 - h2 * 0.5, w2, h2, h2 * 0.5,
+                osk.platform.rgba(voice_col, opacity * 0.055 * heat * alpha), 0, 0.0)
+        }
+        g.round_rect(head.0 - width * 0.5, head.1 - height * 0.5, width, height, rad,
+            osk.platform.rgba(tint, opacity.clamp(0.0, 1.0) * alpha), 0, 0.0)
+    }
+}
+
+// Smooth pulse envelope for recognition & delivery waves across the vortex.
+priv fn band(link: Link, now: u64, col: f64) -> f64 {
+    let light: f64 = 0.0
+    for at in link.times {
+        if at == 0 || at > now || now - at >= 600 { continue }
+        let head = (now - at).to_f64() / COLUMN_MS.to_f64() - 1.0
+        let d = (head - col).abs() / 2.5
+        let rise = ((now - at).to_f64() / 90.0).min(1.0)
+        light = light.max((1.0 - d * d).max(0.0) * rise)
+    }
+    light
+}
+
+// Center whirlpool / black hole of circling motes with a Doppler-beamed photon rim.
+// Scales from/into a pinpoint singularity as `portal` transitions 0 <-> 1.
+priv fn draw_vortex(g: osk.gfx.Canvas, cx: f64, cy: f64, motion: PillMotion,
+    now: u64, body: u32, cool_col: u32, accent: u32, hot_core: u32, emit_col: u32,
+    alpha: f64, portal: f64, closing: bool) needs { osk.platform.Native } {
+    let charge = motion.vortex_charge
+    let heat = motion.vortex_heat
+    let mass = motion.vortex_mass
+    let orb_e = ease_out_cubic((portal / 0.42).clamp(0.0, 1.0))
+    let v_scale = 0.14 + 0.86 * orb_e
+    let portal_flash = (4.0 * portal * (1.0 - portal)).clamp(0.0, 1.0)
+    let collapse_twist = (1.0 - portal) * (if closing { 3.6 } else { -2.4 })
+
+    let proc_pulse = if motion.processing {
+        0.5 + 0.5 * ((now % 900).to_f64() / 900.0 * TAU).sin()
+    } else {
+        0.0
+    }
+    let r_hole = (3.15 + 0.30 * (1.0 - charge) - (if motion.processing { 0.25 } else { 0.0 })) * v_scale
+    let r_outer = (11.4 - (if motion.processing { 0.9 } else { 0.0 })) * v_scale
+
+    let decode_peak = band(motion.audio, now, 1.5)
+    let words_peak = band(motion.words, now, 1.5)
+    let out_peak = band(motion.output, now, 1.0)
+    let flare = decode_peak.max(words_peak).max(out_peak).max(portal_flash * 0.78)
+    let effective_mass = mass.max(flare * 0.55).max(if motion.processing { 0.42 } else { 0.0 })
+
+    // Gravitational accretion glow behind the orbiting motes.
+    let halo_col = osk.theme.mix_rgb(accent, hot_core, (heat * 0.42 + decode_peak * 0.35 + proc_pulse * 0.18).clamp(0.0, 1.0))
+    let halo_str = (0.06 + 0.18 * effective_mass + 0.14 * flare + 0.18 * portal_flash + 0.08 * proc_pulse).clamp(0.0, 0.48)
+    let h_stops: [f64; 3] = [0.0, 0.46, 1.0]
+    let h_cols: [u32; 3] = [
+        osk.platform.rgba(halo_col, halo_str * alpha),
+        osk.platform.rgba(accent, halo_str * 0.36 * alpha),
+        osk.platform.rgba(accent, 0.0),
+    ]
+    g.elliptical_radial_stops(cx, cy, 14.5 * v_scale, 12.6 * v_scale, h_stops, h_cols)
+
+    let proc_sweep = if motion.processing {
+        (now % 1150).to_f64() / 1150.0 * TAU
+    } else {
+        0.0
+    }
+    let spin_norm = ((motion.spin_vel - REST_SPIN) / 2.6).clamp(0.0, 1.0)
+
+    // 3 logarithmic spiral arms (6 slots per arm). Sparse and calm at rest,
+    // filling seamlessly as incoming speech motes feed the swirl.
+    for k in 0..VORTEX_COUNT {
+        let arm = (k % 3).to_f64()
+        let idx = k / 3
+        let tier = idx % 3
+        let thresh = if tier == 0 { -0.25 } else if tier == 1 { 0.15 } else { 0.44 }
+        let slot_vis = ((effective_mass - thresh) / 0.36).clamp(0.0, 1.0)
+        if slot_vis <= 0.01 { continue }
+
+        let raw_s = motion.swirl_phase + (idx.to_f64() + arm * 0.333) / 6.0
+        let s = raw_s - raw_s.floor()
+        let inv = 1.0 - s
+        let r = (r_hole + 0.70 * v_scale) + (r_outer - (r_hole + 0.70 * v_scale)) * inv * (0.72 + 0.28 * inv)
+        let jitter = (((k * 5) % 7).to_f64() - 3.0) * 0.015
+        let twist = 2.6 * s + 2.8 * s * s
+        let ang = arm * (TAU / 3.0) + jitter + twist + motion.vortex_angle * (0.55 + 0.65 * s) + collapse_twist * (0.6 + 0.8 * s)
+        let ca = ang.cos()
+        let sa = ang.sin()
+        let px = cx + r * 1.08 * ca
+        let py = cy + r * 0.94 * sa
+
+        let edge_in = (s / 0.16).clamp(0.0, 1.0)
+        let edge_out = ((1.0 - s) / 0.14).clamp(0.0, 1.0)
+        let edge = edge_in * edge_out
+        if edge <= 0.01 { continue }
+
+        let decode_wave = band(motion.audio, now, s * 5.0) * (1.0 - 0.4 * s)
+        let emit_side = ca.max(0.0)
+        let emit_wave = words_peak.max(out_peak) * emit_side
+        let proc_wave = if motion.processing {
+            0.22 + 0.26 * (proc_sweep - ang).cos()
+        } else {
+            0.0
+        }
+
+        let warm_mix = (heat * (1.0 - 0.45 * s) + decode_wave * 0.72 + (if motion.processing { 0.35 } else { 0.0 })).clamp(0.0, 1.0)
+        let base_col = osk.theme.mix_rgb(cool_col, accent, warm_mix)
+        let inner_hot = ((s - 0.48) / 0.52).clamp(0.0, 1.0) * (0.28 + 0.72 * charge)
+        let col = osk.theme.mix_rgb(base_col, hot_core, (inner_hot * 0.74 + portal_flash * 0.36).clamp(0.0, 1.0))
+        col = osk.theme.mix_rgb(col, emit_col, emit_wave * 0.78)
+
+        let lum = (0.24 + 0.28 * s + 0.28 * charge + 0.24 * decode_wave + 0.28 * emit_wave + proc_wave + 0.25 * portal_flash).clamp(0.0, 1.0)
+        let opacity = edge * slot_vis * lum
+
+        // Smooth orbital wake trailing behind spinning motes.
+        let eff_spin = spin_norm.max(portal_flash * 0.75).max(if motion.processing { 0.55 } else { 0.0 })
+        if s > 0.14 && eff_spin > 0.20 {
+            let tail_fade = ((eff_spin - 0.20) / 0.80).clamp(0.0, 1.0)
+            let d_tail = (0.12 + 0.18 * eff_spin) * (0.65 + 0.65 * s)
+            let r_tail = r + 0.32 * v_scale * (1.0 - s * 0.35)
+            let tx = cx + r_tail * 1.08 * (ang - d_tail).cos()
+            let ty = cy + r_tail * 0.94 * (ang - d_tail).sin()
+            let t_sz = (1.05 + 0.26 * s) * (0.55 + 0.45 * v_scale)
+            g.round_rect(tx - t_sz * 0.5, ty - t_sz * 0.5, t_sz, t_sz, t_sz * 0.5,
+                osk.platform.rgba(col, opacity * tail_fade * 0.40 * alpha), 0, 0.0)
+        }
+
+        let sz = (1.35 + 0.48 * s + 0.20 * charge * s) * (0.50 + 0.50 * v_scale)
+        g.round_rect(px - sz * 0.5, py - sz * 0.5, sz, sz, sz * 0.5,
+            osk.platform.rgba(col, opacity * alpha), 0, 0.0)
+    }
+
+    // Deep black-hole event horizon framed by a Doppler-beamed photon rim.
+    let void_col = osk.theme.mix_rgb(body, 0x010205, 0.95)
+    let v_stops: [f64; 3] = [0.0, 0.68, 1.0]
+    let v_cols: [u32; 3] = [
+        osk.platform.rgba(void_col, 0.99 * alpha),
+        osk.platform.rgba(void_col, 0.95 * alpha),
+        osk.platform.rgba(void_col, 0.0),
+    ]
+    g.radial_gradient_stops(cx, cy, r_hole + 1.45 * v_scale, v_stops, v_cols)
+
+    let rim_r = r_hole + 0.40 * v_scale
+    let rim_col = osk.theme.mix_rgb(accent, hot_core, 0.45 + 0.40 * words_peak)
+    let rim_op = (0.14 + 0.24 * charge + 0.20 * flare + 0.34 * portal_flash).clamp(0.0, 0.78)
+    g.arc(cx, cy, rim_r, 0.0, TAU, 0.55 + 0.30 * portal_flash, osk.platform.rgba(rim_col, rim_op * alpha))
+
+    // Rotating Doppler crescent (subtle directional highlight during listening;
+    // crisp dual-arc orbital sweep during finalizing/transcribing).
+    let lead_ang = if motion.processing { proc_sweep } else { motion.vortex_angle * 0.95 + collapse_twist }
+    let doppler_op = (0.20 + 0.42 * charge + 0.32 * flare + (if motion.processing { 0.38 } else { 0.0 })).clamp(0.0, 0.92)
+    let arc_span = if motion.processing { 1.35 } else { 1.05 + 0.35 * charge }
+    // Soft outer crescent aura
+    g.arc(cx, cy, rim_r + 0.15 * v_scale, lead_ang - arc_span * 0.55, lead_ang + arc_span * 0.45,
+        (1.65 + 0.55 * charge) * v_scale, osk.platform.rgba(accent, doppler_op * 0.26 * alpha))
+    // Crisp bright leading edge
+    g.arc(cx, cy, rim_r, lead_ang - arc_span * 0.32, lead_ang + arc_span * 0.48,
+        (0.75 + 0.28 * charge) * v_scale, osk.platform.rgba(hot_core, doppler_op * 0.85 * alpha))
+
+    if motion.processing {
+        // Opposing secondary processing arc makes finalizing immediately recognizable.
+        let opp_ang = lead_ang + TAU * 0.5
+        g.arc(cx, cy, rim_r + 1.35 * v_scale, opp_ang - 0.55, opp_ang + 0.55,
+            0.70 * v_scale, osk.platform.rgba(hot_core, (0.55 + 0.30 * proc_pulse) * alpha))
+        g.arc(cx, cy, rim_r + 1.35 * v_scale, lead_ang - 0.45, lead_ang + 0.45,
+            0.70 * v_scale, osk.platform.rgba(accent, (0.48 + 0.28 * proc_pulse) * alpha))
+    }
+
+    // Pinpoint gravitational-lensing starlight glint when opening or pinching shut.
+    if portal < 0.48 {
+        let glint = ((0.48 - portal) / 0.48).clamp(0.0, 1.0) * (portal / 0.08).clamp(0.0, 1.0)
+        if glint > 0.01 {
+            let gleam = osk.theme.mix_rgb(accent, 0xFFFFFF, 0.72)
+            let arm_len = 2.4 + 8.5 * glint
+            g.radial_glow(cx, cy, 0.0, 5.5 * glint, osk.platform.rgba(0xFFFFFF, 0.65 * glint),
+                osk.platform.rgba(accent, 0.28 * glint), 0.35, 0)
+            g.line(cx - arm_len, cy, cx + arm_len, cy, 0.95, osk.platform.rgba(gleam, 0.80 * glint))
+            g.line(cx, cy - arm_len * 0.55, cx, cy + arm_len * 0.55, 0.75, osk.platform.rgba(gleam, 0.58 * glint))
+            g.circle(cx, cy, 1.2 + 0.95 * glint, osk.platform.rgba(0xFFFFFF, 0.92 * glint))
+        }
+    }
+}
+
+// Mirror of grain_point: packets peel tangentially off the clockwise whirlpool
+// over its upper-right arc, then straighten onto aligned horizontal tracks.
+priv fn emit_point(cx: f64, cy: f64, row: f64, u: f64, is_wisp: bool, half_span: f64) -> (f64, f64) {
+    let u_esc: f64 = 0.28
+    let entry_r: f64 = 12.5
+    let track_y = row * 3.4
+    if u <= u_esc {
+        let s = (u / u_esc).clamp(0.0, 1.0)
+        let b = 1.0 - s
+        let dx1 = entry_r / 1.08
+        let dy1 = track_y / 0.94
+        let r1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+        let r_start: f64 = 4.4
+        let r = r_start + (r1 - r_start) * s * (0.70 + 0.30 * s)
+        let d_ang = -(0.52 * b + 1.85 * b * b)
+        let scale = if r1 > 0.001 { r / r1 } else { 0.0 }
+        let c = d_ang.cos()
+        let sn = d_ang.sin()
+        let rx = (dx1 * c - dy1 * sn) * scale
+        let ry = (dx1 * sn + dy1 * c) * scale
+        return (cx + rx * 1.08, cy + ry * 0.94)
+    }
+    let a = ((u - u_esc) / (1.0 - u_esc)).clamp(0.0, 1.0)
+    let full_run = (half_span - entry_r).max(36.0)
+    let span = if is_wisp { full_run * 0.68 } else { full_run }
+    let gx = (cx + entry_r) + span * a
+    let drift = if is_wisp { row * 2.2 * a } else { 0.0 }
+    (gx, cy + track_y + drift)
+}
+
+// Processed speech packets sling tangentially out of the whirlpool's right rim
+// in a luminous theme-native palette with high launch velocity and tapered wakes.
+priv fn draw_runs(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: PillMotion,
+    cool_col: u32, accent: u32, hot_core: u32, emit_col: u32, alpha: f64) needs { osk.platform.Native } {
+    let wisp_col = osk.theme.mix_rgb(cool_col, accent, 0.58)
+
+    for i in 0..EMIT_COUNT {
+        if !motion.emit_active[i] || motion.emit_delay[i] > 0.0 { continue }
+        let u = motion.emit_u[i]
+        let is_wisp = motion.emit_kind[i] == 0
+        let row = motion.emit_row[i]
+
+        let edge_in = (u / 0.12).clamp(0.0, 1.0)
+        let edge_out = ((1.0 - u) / (if is_wisp { 0.48 } else { 0.25 })).clamp(0.0, 1.0)
+        let edge = edge_in * edge_out
+        if edge <= 0.01 { continue }
+
+        let s_esc = (u / 0.28).clamp(0.0, 1.0)
+        let speed_norm = (motion.emit_vel[i] / 135.0).clamp(0.0, 2.2)
+        let head = emit_point(cx, cy, row, u, is_wisp, half_span)
+        let tint = if is_wisp {
+            wisp_col
+        } else {
+            osk.theme.mix_rgb(hot_core, emit_col, (s_esc * 0.72 + 0.14).clamp(0.0, 1.0))
+        }
+        let base_op = if is_wisp { 0.34 } else if row == 0.0 { 0.96 } else { 0.84 }
+        let opacity = edge * base_op
+
+        // Tight tapered comet wake curving back along the tangential slingshot arc.
+        if speed_norm > 0.24 {
+            let trail_step = 0.020 * (0.48 + 0.56 * speed_norm)
+            if u > trail_step {
+                let t1 = emit_point(cx, cy, row, u - trail_step, is_wisp, half_span)
+                let t1_w = if is_wisp { 1.35 } else { 2.20 + 0.75 * speed_norm * s_esc }
+                let t1_h = if is_wisp { 1.05 } else { 1.55 }
+                let t1_op = opacity * (0.36 + 0.18 * speed_norm).min(0.62)
+                g.round_rect(t1.0 - t1_w * 0.5, t1.1 - t1_h * 0.5, t1_w, t1_h, t1_h * 0.5,
+                    osk.platform.rgba(tint, t1_op * alpha), 0, 0.0)
+            }
+            if !is_wisp && speed_norm > 0.55 && u > trail_step * 2.0 {
+                let t2 = emit_point(cx, cy, row, u - trail_step * 2.0, is_wisp, half_span)
+                let t2_w = 1.65 + 0.40 * speed_norm * s_esc
+                let t2_h = 1.15
+                g.round_rect(t2.0 - t2_w * 0.5, t2.1 - t2_h * 0.5, t2_w, t2_h, t2_h * 0.5,
+                    osk.platform.rgba(accent, opacity * 0.32 * alpha), 0, 0.0)
+            }
+            if !is_wisp && speed_norm > 0.95 && u > trail_step * 3.0 {
+                let t3 = emit_point(cx, cy, row, u - trail_step * 3.0, is_wisp, half_span)
+                g.round_rect(t3.0 - 0.70, t3.1 - 0.45, 1.40, 0.90, 0.45,
+                    osk.platform.rgba(accent, opacity * 0.16 * alpha), 0, 0.0)
+            }
+        }
+
+        // Sleek glowing pill-streak head.
+        let w = if is_wisp {
+            motion.emit_size[i] + speed_norm * 0.55 * s_esc
+        } else {
+            2.15 + (motion.emit_size[i] - 2.0) * s_esc + speed_norm * 1.60 * s_esc
+        }
+        let h = if is_wisp { 1.35 } else { 2.05 }
+        let rad = h * 0.5
+        if !is_wisp {
+            let w1 = w + 1.4
+            let h1 = h + 1.2
+            g.round_rect(head.0 - w1 * 0.5, head.1 - h1 * 0.5, w1, h1, h1 * 0.5,
+                osk.platform.rgba(accent, opacity * 0.14 * alpha), 0, 0.0)
+            let w2 = w + 3.0
+            let h2 = h + 2.6
+            g.round_rect(head.0 - w2 * 0.5, head.1 - h2 * 0.5, w2, h2, h2 * 0.5,
+                osk.platform.rgba(accent, opacity * 0.055 * alpha), 0, 0.0)
+        }
+        g.round_rect(head.0 - w * 0.5, head.1 - h * 0.5, w, h, rad,
+            osk.platform.rgba(tint, opacity.clamp(0.0, 1.0) * alpha), 0, 0.0)
+    }
+}
+
+priv fn draw_transcript(g: osk.gfx.Canvas, theme: osk.theme.Theme, confirmed: str, partial: str, alpha: f64, offset: f64) needs { osk.platform.Native } {
+    let bg = osk.theme.mix_rgb(theme.case_bg, 0x090D16, 0.60)
+    g.round_rect(4.0, 3.0 + offset, 392.0, 58.0, 18.0, osk.platform.rgba(bg, 0.96 * alpha), osk.platform.rgba(theme.accent, 0.32 * alpha), 1.0)
+    let y = if partial.is_empty() { 21.0 } else { 10.0 }
+    g.text(18.0, y + offset, 364.0, 22.0, confirmed, 14.0, 600, osk.platform.rgba(0xFAFAFF, alpha), 0)
+    g.text(18.0, 32.0 + offset, 364.0, 21.0, partial, 14.0, 500, osk.platform.rgba(theme.accent, 0.9 * alpha), 0)
+}
+
+// Smooth Gaussian-like outer shadow / bloom for the standalone overlay capsule
+// (14 fine sub-pixel steps avoid the banding rings of coarse 4-step glows).
+priv fn draw_soft_pill_halo(
+    g: osk.gfx.Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    col_rgb: u32,
+    peak_alpha: f64,
+    spread: f64,
+) needs { osk.platform.Native } {
+    if peak_alpha <= 0.002 || spread <= 0.2 || w <= 0.0 || h <= 0.0 { return }
+    let steps: u64 = 14
+    let r0 = h * 0.5
+    for i in 0..steps {
+        let f = (steps - i).to_f64() / steps.to_f64() // 1.0 (outermost) -> 1/14 (innermost)
+        let pad = spread * f
+        let inv = 1.0 - f
+        // Smooth cubic falloff so accumulated alpha tapers cleanly to zero at the outer edge.
+        let a = peak_alpha * (0.04 + 0.96 * inv * inv) * (1.0 / steps.to_f64()) * 2.1
+        if a <= 0.0015 { continue }
+        g.round_rect(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r0 + pad,
+            osk.platform.rgba(col_rgb, a.clamp(0.0, 1.0)), 0, 0.0)
+    }
+}
+
+// Draw the voice capsule centered at (0, 0) in virtual coordinates (body height = REF_BODY_H = 30).
+priv fn draw_pill_scene(
+    g: osk.gfx.Canvas,
+    full_w: f64,
+    full_h: f64,
+    motion: PillMotion,
+    now: u64,
+    portal_in: f64,
+    closing: bool,
+    standalone: bool,
+    reduced: bool,
+    theme: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    let portal = portal_in.clamp(0.0, 1.0)
+    if portal <= 0.004 { return }
+
+    let orb_e = if reduced { 1.0 } else { ease_out_cubic((portal / 0.34).clamp(0.0, 1.0)) }
+    let span_e = if reduced { 1.0 } else { ease_out_cubic(((portal - 0.16) / 0.84).clamp(0.0, 1.0)) }
+    let ph = full_h * (0.28 + 0.72 * orb_e)
+    let pw = ph + (full_w - ph) * span_e
+    let px = -pw * 0.5
+    let py = -ph * 0.5
+    let cx = 0.0
+    let cy = 0.0
+    let alpha = if reduced { portal } else { (portal / 0.24).clamp(0.0, 1.0) }
+    let portal_flash = if reduced { 0.0 } else { (4.0 * portal * (1.0 - portal)).clamp(0.0, 1.0) }
+
+    let out_peak = band(motion.output, now, 1.0)
+    let words_peak = band(motion.words, now, 1.5)
+    let failed = motion.failure >= 0
+    let accent = if failed { theme.close } else { theme.accent }
+    let cool_col = osk.theme.mix_rgb(theme.mod_txt, theme.key_txt, 0.38)
+    let hot_core = osk.theme.mix_rgb(accent, 0xFFFFFF, 0.62)
+    let emit_col = osk.theme.mix_rgb(accent, 0xFFF4DC, 0.34)
+    let energy_glow = (motion.speech * 0.55 + motion.vortex_charge * 0.45 + out_peak * 0.55 + (if motion.processing { 0.28 } else { 0.0 })).clamp(0.0, 1.0)
+
+    // Standalone overlay elevation: smooth feathered drop shadow + subtle reactive accent aura.
+    if standalone {
+        draw_soft_pill_halo(g, px, py + 1.5, pw, ph, 0x000000, 0.36 * alpha, 7.0)
+        let bloom_a = (0.05 + 0.13 * energy_glow + 0.16 * portal_flash).clamp(0.0, 0.28)
+        draw_soft_pill_halo(g, px, py, pw, ph, accent, bloom_a * alpha, 4.8)
+    }
+
+    let body = osk.theme.mix_rgb(theme.case_bg, 0x05080F, 0.60)
+    let edge_mix = (0.18 + 0.34 * portal_flash + 0.24 * motion.speech + 0.30 * out_peak + (if motion.processing { 0.22 } else { 0.0 }) + (if failed { 0.45 } else { 0.0 })).clamp(0.0, 1.0)
+    let edge = osk.theme.mix_rgb(theme.edge, accent, edge_mix)
+    let edge_a = (0.80 + 0.18 * portal_flash + 0.12 * energy_glow).min(1.0) * alpha
+    g.round_rect(px, py, pw, ph, ph * 0.5, osk.platform.rgba(body, 0.94 * alpha),
+        osk.platform.rgba(edge, edge_a), 0.95)
+
+    let cw = (pw - 2.0).max(1.0)
+    let ch = (ph - 2.0).max(1.0)
+    g.clip_round_rect(px + 1.0, py + 1.0, cw, ch, (ch * 0.5).max(0.5))
+
+    // Subtle internal radial depth wash & top glass catchlight hairline.
+    let bg_stops: [f64; 3] = [0.0, 0.55, 1.0]
+    let bg_cols: [u32; 3] = [
+        osk.platform.rgba(accent, (0.045 + 0.075 * energy_glow) * alpha),
+        osk.platform.rgba(accent, (0.015 + 0.030 * energy_glow) * alpha),
+        osk.platform.rgba(accent, 0.0),
+    ]
+    g.elliptical_radial_stops(cx, cy, (pw * 0.46).max(8.0), (ph * 0.72).max(6.0), bg_stops, bg_cols)
+
+    // Subtle right-cap delivery shimmer when text commits.
+    if out_peak > 0.01 || words_peak > 0.01 {
+        let cap_str = (out_peak * 0.22 + words_peak * 0.08).clamp(0.0, 0.26)
+        let cap_stops: [f64; 2] = [0.0, 1.0]
+        let cap_cols: [u32; 2] = [
+            osk.platform.rgba(emit_col, cap_str * alpha),
+            osk.platform.rgba(emit_col, 0.0),
+        ]
+        g.elliptical_radial_stops(px + pw - ph * 0.45, cy, ph * 0.95, ph * 0.65, cap_stops, cap_cols)
+    }
+
+    // Crisp top specular hairline inside the capsule.
+    if pw > ph + 4.0 {
+        let hl_pad = ph * 0.42
+        g.line(px + hl_pad, py + 1.15, px + pw - hl_pad, py + 1.15, 0.55, osk.platform.rgba(0xFFFFFF, 0.085 * alpha))
+    }
+
+    if reduced {
+        // Calm breathing core + gentle symmetric level bars for reduced-motion mode.
+        let pulse = 0.5 + 0.5 * ((now % 1400).to_f64() / 1400.0 * TAU).sin()
+        let lv = (motion.energy * 0.5 + motion.speech * 0.5 + (if motion.processing { 0.35 + 0.25 * pulse } else { 0.0 })).clamp(0.0, 1.0)
+        let orb_r = 4.2 + 2.4 * lv
+        g.radial_glow(cx, cy, 0.0, orb_r * 2.2, osk.platform.rgba(accent, (0.28 + 0.30 * lv) * alpha),
+            osk.platform.rgba(accent, 0.0), 0.4, 0)
+        g.circle(cx, cy, orb_r, osk.platform.rgba(osk.theme.mix_rgb(accent, hot_core, 0.45 * lv), (0.72 + 0.24 * lv) * alpha))
+        let bar_w = (12.0 + 30.0 * lv).min(pw * 0.32)
+        let bar_h = 2.2
+        g.round_rect(cx - orb_r - 5.0 - bar_w, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5,
+            osk.platform.rgba(accent, (0.26 + 0.48 * lv) * alpha), 0, 0.0)
+        g.round_rect(cx + orb_r + 5.0, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5,
+            osk.platform.rgba(emit_col, (0.20 + 0.42 * lv + 0.35 * out_peak).min(0.92) * alpha), 0, 0.0)
+    } else {
+        let half_span = (full_w * 0.5 - 11.0).max(40.0)
+        let stream_alpha = alpha * span_e
+        if stream_alpha > 0.01 {
+            draw_grains(g, cx, cy, half_span, motion, cool_col, accent, hot_core, stream_alpha)
+        }
+        draw_vortex(g, cx, cy, motion, now, body, cool_col, accent, hot_core, emit_col, alpha, portal, closing)
+        if stream_alpha > 0.01 {
+            draw_runs(g, cx, cy, half_span, motion, cool_col, accent, hot_core, emit_col, stream_alpha)
+        }
+    }
+    g.reset_clip()
+
+    if failed && span_e > 0.5 {
+        let f_alpha = alpha * ((span_e - 0.5) / 0.5).clamp(0.0, 1.0)
+        let x = if motion.failure == MIC { px + 14.5 } else if motion.failure == PROCESSING { cx } else { px + pw - 16.5 }
+        let badge_bg = osk.theme.mix_rgb(body, theme.close, 0.24)
+        let red = osk.platform.rgba(theme.close, f_alpha)
+        g.circle(x, cy, 6.2, osk.platform.rgba(badge_bg, 0.94 * f_alpha))
+        g.arc(x, cy, 6.2, 0.0, TAU, 0.85, osk.platform.rgba(theme.close, 0.72 * f_alpha))
+        g.line(x - 2.6, cy - 2.6, x + 2.6, cy + 2.6, 1.45, red)
+        g.line(x + 2.6, cy - 2.6, x - 2.6, cy + 2.6, 1.45, red)
+    }
+}
+
+priv fn draw_pill(
+    g: osk.gfx.Canvas,
+    surf_w: i32,
+    surf_h: i32,
+    motion: PillMotion,
+    now: u64,
+    portal_in: f64,
+    closing: bool,
+    theme: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    g.clear()
+    let scale = PILL_BODY_H.to_f64() / REF_BODY_H
+    let scx = surf_w.to_f64() * 0.5
+    let scy = surf_h.to_f64() - PILL_PAD_Y.to_f64() - PILL_BODY_H.to_f64() * 0.5
+    let v_w = PILL_BODY_W.to_f64() / scale
+    g.save()
+    g.translate(scx, scy)
+    g.scale_xy(scale, scale)
+    draw_pill_scene(g, v_w, REF_BODY_H, motion, now, portal_in, closing, true, false, theme)
+    g.restore()
+}
+
+// Draw the voice pill into an arbitrary canvas region without clearing the frame.
+// `full_h` is the visible pill body height; `target_w` is the desired pill width
+// (minimum ~5.5x height) so the keyboard bar can give the stream extra runway.
+pub fn draw_voice_pill(
+    g: osk.gfx.Canvas,
+    center_x: f64,
+    center_y: f64,
+    full_h: f64,
+    target_w: f64,
+    motion: PillMotion,
+    now: u64,
+    portal_in: f64,
+    closing: bool,
+    reduced: bool,
+    theme: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    let scale = full_h / REF_BODY_H
+    if scale <= 0.01 { return }
+    let v_w = (target_w / scale).max(REF_BODY_W)
+    g.save()
+    g.translate(center_x, center_y)
+    g.scale_xy(scale, scale)
+    draw_pill_scene(g, v_w, REF_BODY_H, motion, now, portal_in, closing, false, reduced, theme)
+    g.restore()
+}
+
+// =========================================================================
+// Unix socket listener task & client helper
+// =========================================================================
+
+priv fn read_line_trimmed(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let buf = [0u8; 64]
+    let n = try { std.os.read(fd, mut buf)? } catch { std.os.Errno { .. } => 0u64 }
+    if n == 0 { return "" }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf[0..n])
+    let s = try { b.into_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+priv fn write_reply(fd: std.os.Fd, s: str) needs { std.os.Libc } {
+    let _ = try { std.os.write_all(fd, std.bytes.of_str(s).view_of())? } catch { std.os.Errno { .. } => {} }
+}
+
+priv fn dispatch_ipc_cmd(
+    cmd: str,
+    ctrl_ch: view std.sync.Channel<CtrlCmd>,
+    status_atom: view std.sync.Shared<std.sync.Atomic<i32>>,
+    wake: osk.dictate.WakeHandle,
+) -> (str, bool) needs { osk.platform.Native } {
+    if cmd == "toggle" || cmd.starts_with("toggle ") {
+        let _ = ctrl_ch.send(.Toggle { app: cmd[6..].trim().clone() })
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
+    } else if cmd == "start" || cmd.starts_with("start ") {
+        let _ = ctrl_ch.send(.Start { app: cmd[5..].trim().clone() })
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
+    } else if cmd == "stop" || cmd == "cancel" {
+        let _ = ctrl_ch.send(if cmd == "cancel" { .Cancel } else { .Stop })
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
+    } else if cmd == "undo" || cmd == "retry" {
+        let _ = ctrl_ch.send(if cmd == "undo" { .Undo } else { .Retry })
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
+    } else if cmd == "status" {
+        let st = status_atom.with { a => a.load(.Acquire) }
+        return ("${status_to_str(st)}\n", false)
+    } else if cmd == "quit" {
+        let _ = ctrl_ch.send(.Quit)
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", true)
+    }
+    ("unknown\n", false)
+}
+
+priv fn socket_listener_loop(
+    sock_path: str,
+    ready_ch: view std.sync.Channel<bool>,
+    ctrl_ch: view std.sync.Channel<CtrlCmd>,
+    status_atom: view std.sync.Shared<std.sync.Atomic<i32>>,
+    wake: osk.dictate.WakeHandle,
+) needs { std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let pipe = osk.win32.create_pipe_server(sock_path)
+        if pipe == 0 {
+            let _ = ready_ch.send(false)
+            return
+        }
+        let _ = ready_ch.send(true)
+        defer { osk.win32.wake_close(pipe) }
+        loop {
+            let rx = osk.win32.pipe_accept_and_read(pipe)
+            if rx.0 < 0 { break }
+            if rx.0 == 0 { continue }
+            let res = dispatch_ipc_cmd(rx.1, ctrl_ch, status_atom, wake)
+            osk.win32.pipe_reply_and_disconnect(pipe, res.0.trim())
+            if res.1 { break }
+        }
+        return
+    }
+    let listener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 8, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = ready_ch.send(false)
+            return
+        }
+    }
+    let _ = ready_ch.send(true)
+    defer { std.os.close_quiet(move listener) }
+    loop {
+        let client = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let cmd = read_line_trimmed(client)
+        let res = dispatch_ipc_cmd(cmd, ctrl_ch, status_atom, wake)
+        write_reply(client, res.0)
+        std.os.close_quiet(move client)
+        if res.1 { break }
+    }
+}
+
+priv fn send_socket_cmd(sock: str, cmd: str) -> Option<str> needs { std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    if std.os.target() is .Windows {
+        return osk.win32.send_pipe_cmd(sock, cmd)
+    }
+    let fd = try { std.sys.Unix.connect(sock)? } catch { std.sys.IoError { .. } => return .None }
+    let msg = "$cmd\n"
+    let ok = try {
+        std.os.write_all(fd, std.bytes.of_str(msg).view_of())?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !ok {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let reply = read_line_trimmed(fd)
+    std.os.close_quiet(move fd)
+    .Some(reply)
+}
+
+// =========================================================================
+// Daemon main loop (0% idle CPU, 60 FPS voice overlay while active)
+// =========================================================================
+
+priv fn env_flag_enabled(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            t != "0" && t != "false" && t != "off"
+        }
+        .None => true
+    }
+}
+
+priv fn destroy_host_slot(mut hosts: Vec<osk.wayland.WlHost>, mut win_hosts: Vec<osk.win32.WinHost>) needs { osk.platform.Native, std.Unsafe } {
+    while hosts.len() > 0 {
+        let _ = try {
+            let h = hosts.pop()?
+            h.destroy()
+        } catch { std.NotFound { .. } => break }
+    }
+    while win_hosts.len() > 0 {
+        let _ = try {
+            let h = win_hosts.pop()?
+            h.destroy()
+        } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.os.Libc, std.tasks.Tasks, osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        osk.win32.hide_owned_console()
+    }
+    let sock = socket_path()
+    // If another instance is already listening on the socket/pipe, exit cleanly
+    if send_socket_cmd(sock, "status") is .Some(st) {
+        std.sys.Stdio.eprintln("osk-voice: already running ($st) at $sock")
+        return 0
+    }
+    // Remove stale Unix socket file if present
+    if !(std.os.target() is .Windows) {
+        let _ = try { std.sys.Fs.remove(sock)? } catch { std.sys.IoError { .. } => {} }
+    }
+    defer {
+        if !(std.os.target() is .Windows) {
+            let _ = try { std.sys.Fs.remove(sock)? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+
+    let wake_r: i32 = -1
+    let wake_w: i32 = -1
+    let win_wake: u64 = 0
+    if std.os.target() is .Windows {
+        win_wake = osk.win32.wake_create()
+        if win_wake == 0 {
+            std.sys.Stdio.eprintln("osk-voice: failed to create wakeup event")
+            return 1
+        }
+    } else {
+        let (wake_r_fd, wake_w_fd) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("osk-voice: failed to create wakeup pipe")
+                return 1
+            }
+        }
+        wake_r = std.os.into_raw(move wake_r_fd)
+        wake_w = std.os.into_raw(move wake_w_fd)
+    }
+    defer {
+        close_wake_handles(wake_r, wake_w, win_wake)
+    }
+    let wake = osk.dictate.WakeHandle { fd: wake_w, win: win_wake }
+
+    // Initialize key injection backend (lazy-retried on first dictation if Wayland is still starting)
+    let backend = osk.backend.Backend.noop()
+    let backend_ready = false
+    if osk.backend.Backend.init(backend_mode) is .Ok(b) {
+        backend = move b
+        backend_ready = true
+    }
+    defer { backend.destroy() }
+
+    let model_path = osk.dictate.model_path()
+    let auto_dl = osk.dictate.auto_download_enabled()
+    let ready_ch = std.sync.Channel.unbounded<bool>()
+    let ctrl_ch = std.sync.Channel.unbounded<CtrlCmd>()
+    let work_ch = std.sync.Channel.unbounded<osk.dictate.DictCmd>()
+    let evt_ch = std.sync.Channel.unbounded<osk.dictate.DictEvent>()
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    let status_atom = std.sync.Shared.new_atomic<i32>(STATUS_LOADING)
+    let osc_mu = std.sync.Shared.new_mutex<OscState>(OscState.empty())
+
+    defer {
+        std.sync.Channel.release(move ready_ch)
+        std.sync.Channel.release(move ctrl_ch)
+        std.sync.Channel.release(move work_ch)
+        std.sync.Channel.release(move evt_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+        std.sync.Shared.release_atomic(move cancel_flag)
+        std.sync.Shared.release_atomic(move abort_flag)
+        std.sync.Shared.release_atomic(move status_atom)
+        std.sync.Shared.release_mutex(move osc_mu)
+    }
+
+    let hosts = Vec.with_capacity<osk.wayland.WlHost>(1)
+    let win_hosts = Vec.with_capacity<osk.win32.WinHost>(1)
+    defer { destroy_host_slot(mut hosts, mut win_hosts) }
+    let ime = osk.wayland.WlIme.none()
+    defer { ime.destroy() }
+
+    let cfg = osk.config.load()
+    let active_theme = osk.theme.theme_at(cfg.theme_idx)
+    // Compact sound-reactive pill by default; opt into the taller transcript card with OSK_VOICE_TRANSCRIPT=1
+    let compact = std.sys.Env.var("OSK_VOICE_TRANSCRIPT") != .Some("1")
+    let width = if compact { PILL_SURF_W } else { 400i32 }
+    let height = if compact { PILL_SURF_H } else { PILL_SURF_H + 64 }
+    let delivery = Delivery.empty()
+    let expire_ms: u64 = 0
+    let feedback = ""
+    let confirmed = ""
+    let provisional = ""
+    let cancelled = false
+    let recording = false
+    let finalizing = false
+    let show_start_ms: u64 = 0
+    let fade_out_start_ms: u64 = 0
+    let last_hotkey_ms: u64 = 0
+    let last_frame_ms: u64 = osk.platform.now_ms()
+    let motion = PillMotion.empty()
+    let quit_requested = false
+
+    std.sys.Stdio.eprintln("osk-voice: listening on $sock (backend=${backend.name()}, model=$model_path)")
+
+    let bind_ok = false
+    scope {
+        let listener_task = fork {
+            socket_listener_loop(sock.clone(), ready_ch, ctrl_ch, status_atom, wake)
+        }
+        bind_ok = try { ready_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+        if !bind_ok {
+            std.sys.Stdio.eprintln("osk-voice: failed to bind $sock")
+            let _ = std.tasks.Task.join_ok(move listener_task)
+            return 1
+        }
+        let _ = work_ch.send(.Preload { path: model_path.clone(), auto_download: auto_dl })
+        let worker_task = fork {
+            osk.dictate.worker_loop(work_ch, evt_ch, stop_flag, cancel_flag, abort_flag, osc_mu, wake)
+        }
+
+        loop {
+            if std.os.target() is .Windows {
+                osk.win32.wake_reset(win_wake)
+            } else {
+                wake_drain(wake_r)
+            }
+            if expire_ms != 0 && osk.platform.now_ms() >= expire_ms {
+                ime.destroy()
+                ime = osk.wayland.WlIme.none()
+                delivery = Delivery.empty()
+                expire_ms = 0
+            }
+
+            // Give cancellation priority over queued recognition results.
+            loop {
+                let cmd = match ctrl_ch.try_recv() {
+                    .Ok(c) => c
+                    .Err(_) => break
+                }
+                let profile = ""
+                let want_start = false
+                let want_stop = false
+                let now_cmd = osk.platform.now_ms()
+                match cmd {
+                    .Toggle { app } => {
+                        profile = app
+                        // Debounce rapid Copilot macro bounce/repeat (< 350 ms)
+                        if last_hotkey_ms > 0 && now_cmd > last_hotkey_ms && (now_cmd - last_hotkey_ms) < 350 {
+                            continue
+                        }
+                        if recording {
+                            want_stop = true
+                        } else if !finalizing {
+                            want_start = true
+                        }
+                    }
+                    .Start { app } => {
+                        profile = app
+                        if !recording && !finalizing { want_start = true }
+                    }
+                    .Stop => {
+                        if recording { want_stop = true }
+                    }
+                    .Undo => {
+                        if !recording && !finalizing && expire_ms != 0 {
+                            if std.os.target() is .Windows {
+                                if !delivery.undo_win(mut backend) {
+                                    std.sys.Stdio.eprintln("osk-voice: cannot verify last insertion")
+                                }
+                            } else if delivery.expected is .Some(prefix) {
+                                if ime.undo_voice(delivery.epoch, prefix, delivery.inserted) {
+                                    delivery.expected = .None
+                                    delivery.inserted = 0
+                                } else { std.sys.Stdio.eprintln("osk-voice: cannot verify last insertion") }
+                            }
+                        }
+                    }
+                    .Retry => {
+                        if !recording && !finalizing && !delivery.pending.is_empty() && expire_ms != 0 {
+                            if std.os.target() is .Linux && ime.unavailable {
+                                ime.destroy()
+                                ime = match osk.wayland.WlIme.start() {
+                                    .Ok(im) => im
+                                    .Err(_) => osk.wayland.WlIme.none()
+                                }
+                            }
+                            let text = delivery.pending.clone()
+                            if delivery.begin(mut ime) {
+                                ensure_backend_live(mut backend, mut backend_ready, backend_mode)
+                                if delivery.insert(mut ime, mut backend, text, now_cmd) {
+                                    let can_undo = delivery.inserted > 0 && (delivery.expected.is_some() || (std.os.target() is .Windows))
+                                    if can_undo {
+                                        expire_ms = now_cmd + 30000
+                                    } else {
+                                        delivery = Delivery.empty()
+                                        ime.destroy()
+                                        ime = osk.wayland.WlIme.none()
+                                        expire_ms = 0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Cancel => {
+                        if recording || finalizing {
+                            cancelled = true
+                            cancel_flag.with { a => a.store(true, .Release) }
+                            confirmed = ""
+                            provisional = ""
+                            want_stop = true
+                        } else if expire_ms != 0 || !delivery.pending.is_empty() {
+                            delivery = Delivery.empty()
+                            expire_ms = 0
+                            cancelled = true
+                            confirmed = ""
+                            provisional = ""
+                            feedback = "Cancelled"
+                            motion = PillMotion.empty()
+                            ime.destroy()
+                            ime = osk.wayland.WlIme.none()
+                        }
+                    }
+                    .Quit => {
+                        quit_requested = true
+                        break
+                    }
+                }
+
+                if want_start {
+                    cancelled = false
+                    feedback = ""
+                    confirmed = ""
+                    provisional = ""
+                    ensure_backend_live(mut backend, mut backend_ready, backend_mode)
+                    if std.os.target() is .Linux && ime.unavailable {
+                        ime.destroy()
+                        ime = match osk.wayland.WlIme.start() {
+                            .Ok(im) => im
+                            .Err(_) => osk.wayland.WlIme.none()
+                        }
+                    }
+                    if !delivery.begin(mut ime) {
+                        std.sys.Stdio.eprintln("osk-voice: dictation blocked for private or changing field")
+                        if expire_ms == 0 { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                        continue
+                    }
+                    expire_ms = 0
+                    cfg = osk.config.load()
+                    active_theme = osk.theme.theme_at(cfg.theme_idx)
+                    let stream_ok = cfg.stream_dictation && env_flag_enabled("OSK_DICTATE_STREAM")
+                    let fillers_ok = cfg.remove_fillers && env_flag_enabled("OSK_REMOVE_FILLERS")
+
+                    stop_flag.with { a => a.store(false, .Release) }
+                    cancel_flag.with { a => a.store(false, .Release) }
+                    recording = true
+                    finalizing = false
+                    status_atom.with { a => a.store(STATUS_RECORDING, .Release) }
+                    let now = osk.platform.now_ms()
+                    last_hotkey_ms = now
+                    fade_out_start_ms = 0
+                    let ime_str = if !ime.unavailable { "ime+" } else { "" }
+                    std.sys.Stdio.eprintln("osk-voice: recording started (stream=$stream_ok, fillers=$fillers_ok, inject=${ime_str}${backend.name()})")
+                    show_start_ms = now
+                    if profile.is_empty() {
+                        if std.sys.Env.var("OSK_VOICE_APP") is .Some(v) {
+                            profile = v.trim().clone()
+                        }
+                    }
+                    if std.os.target() is .Windows {
+                        if profile.is_empty() { profile = osk.win32.focused_app_name() }
+                        if win_hosts.len() == 0 {
+                            if osk.win32.WinHost.init_anchored(width, height, PILL_MARGIN_BOTTOM, true) is .Some(new_wh) {
+                                win_hosts.push(move new_wh)
+                            }
+                        }
+                    } else if hosts.len() == 0 {
+                        if osk.wayland.WlHost.init_anchored(
+                            width,
+                            height,
+                            osk.wayland.ANCHOR_BOTTOM,
+                            0,
+                            0,
+                            PILL_MARGIN_BOTTOM,
+                            0,
+                            true,
+                            "kura-voice",
+                            true,
+                        ) is .Some(new_h) {
+                            hosts.push(move new_h)
+                        }
+                    }
+                    last_frame_ms = now
+                    motion = PillMotion.empty()
+                    std.sync.Shared.with_mutex(osc_mu) { mut st => st = OscState.empty() }
+                    let _ = work_ch.send(.StartRecord {
+                        model_path: model_path.clone(),
+                        auto_download: auto_dl,
+                        draft: osk.voice_text.load(profile),
+                        streaming: stream_ok,
+                        remove_fillers: fillers_ok,
+                    })
+                } else if want_stop {
+                    last_hotkey_ms = osk.platform.now_ms()
+                    stop_flag.with { a => a.store(true, .Release) }
+                    std.sys.Stdio.eprintln("osk-voice: stop requested")
+                }
+            }
+            if quit_requested { break }
+
+            // Drain worker events after control messages.
+            loop {
+                let ev = match evt_ch.try_recv() {
+                    .Ok(e) => e
+                    .Err(_) => break
+                }
+                match ev {
+                    .ModelReady { ok, load_ms } => {
+                        if !recording && !finalizing {
+                            status_atom.with { a => a.store(STATUS_IDLE, .Release) }
+                        }
+                        if ok {
+                            std.sys.Stdio.eprintln("osk-voice: model ready in ${load_ms} ms")
+                        } else {
+                            std.sys.Stdio.eprintln("osk-voice: warning: model not found at $model_path")
+                        }
+                    }
+                    .Started { ok } => {
+                        motion.listening = ok && !cancelled
+                        if !ok {
+                            ime.destroy()
+                            ime = osk.wayland.WlIme.none()
+                            delivery = Delivery.empty()
+                            std.sys.Stdio.eprintln("osk-voice: failed to open microphone")
+                            recording = false
+                            finalizing = false
+                            status_atom.with { a => a.store(STATUS_IDLE, .Release) }
+                            motion.failure = MIC
+                            feedback = "Microphone unavailable"
+                            fade_out_start_ms = osk.platform.now_ms() + 1300
+                        }
+                    }
+                    .Processing => {
+                        if !cancelled { motion.begin_decode(osk.platform.now_ms()) }
+                    }
+                    .Preview { committed, partial, recognized } => {
+                        if !cancelled { motion.preview(osk.platform.now_ms(), recognized) }
+                        if !cancelled && !compact {
+                            confirmed = osk.dictate.preview_line(committed, 46)
+                            provisional = osk.dictate.preview_line(partial, 46)
+                        }
+                    }
+                    .Delta { text } => {
+                        if !cancelled && !text.is_empty() {
+                            let sent = delivery.insert(mut ime, mut backend, text, last_hotkey_ms)
+                            motion.delivered(osk.platform.now_ms(), sent, text)
+                            if !sent {
+                                std.sys.Stdio.eprintln("osk-voice: insertion blocked (bound=${delivery.bound}, me_epoch=${delivery.epoch}, ime_epoch=${ime.focus_epoch}, active=${ime.active}, pending=${ime.pending_active}, unavail=${ime.unavailable}, blocked=${ime.blocked()}, ct=${ime.has_ct}/${ime.hint}/${ime.purpose}, bk=${backend.name()})")
+                            }
+                        }
+                    }
+                    .Finalizing => {
+                        motion.listening = false
+                        if !cancelled {
+                            // Batch mode hands the whole recording over at stop.
+                            if motion.audio.last() == 0 { motion.begin_decode(osk.platform.now_ms()) }
+                            motion.processing = true
+                        }
+                        recording = false
+                        finalizing = true
+                        status_atom.with { a => a.store(STATUS_FINALIZING, .Release) }
+                    }
+                    .Done { ok, text } => {
+                        motion.listening = false
+                        motion.processing = false
+                        if !ok {
+                            // A failed preload never opened capture. After
+                            // Finalizing, the worker reports the reader result.
+                            motion.failure = if finalizing { MIC } else { PROCESSING }
+                            std.sys.Stdio.eprintln("osk-voice: model or audio capture failed")
+                        } else if !cancelled && !text.is_empty() {
+                            let sent = delivery.insert(mut ime, mut backend, text, last_hotkey_ms)
+                            motion.delivered(osk.platform.now_ms(), sent, text)
+                            if !sent {
+                                std.sys.Stdio.eprintln("osk-voice: insertion blocked on finish (bound=${delivery.bound}, me_epoch=${delivery.epoch}, ime_epoch=${ime.focus_epoch}, active=${ime.active}, pending=${ime.pending_active}, unavail=${ime.unavailable}, blocked=${ime.blocked()}, ct=${ime.has_ct}/${ime.hint}/${ime.purpose}, bk=${backend.name()})")
+                            }
+                        } else if ok {
+                            std.sys.Stdio.eprintln("osk-voice: finished (no remaining text)")
+                        }
+                        confirmed = ""
+                        provisional = ""
+                        if cancelled { delivery = Delivery.empty() }
+                        else if !ok { feedback = "Dictation failed" }
+                        else if !delivery.pending.is_empty() { feedback = "Insertion blocked · Retry within 30s" }
+                        else { feedback = "Finished" }
+                        let can_undo = delivery.inserted > 0 && (delivery.expected.is_some() || (std.os.target() is .Windows))
+                        if !delivery.pending.is_empty() || can_undo {
+                            expire_ms = osk.platform.now_ms() + 30000
+                        } else {
+                            delivery = Delivery.empty()
+                            ime.destroy()
+                            ime = osk.wayland.WlIme.none()
+                        }
+                        recording = false
+                        finalizing = false
+                        status_atom.with { a => a.store(STATUS_IDLE, .Release) }
+                        if (hosts.len() > 0 || win_hosts.len() > 0) && fade_out_start_ms == 0 {
+                            let now = osk.platform.now_ms()
+                            fade_out_start_ms = if cancelled {
+                                now
+                            } else if !ok || !delivery.pending.is_empty() {
+                                now + 1500
+                            } else if motion.visible_until() > now {
+                                motion.visible_until()
+                            } else { now }
+                        }
+                    }
+                }
+            }
+
+            // 3. Render 60 FPS voice overlay when active/fading, or sleep at 0% CPU when idle
+            if hosts.len() > 0 || win_hosts.len() > 0 {
+                // Drain host events (frame callbacks / configure / close)
+                let surface_closed = false
+                if win_hosts.len() > 0 {
+                    if win_hosts[0].take_dpi_dirty() {
+                        win_hosts[0].set_geometry(0, 0, width, height)
+                    }
+                    loop {
+                        match win_hosts[0].next_event() {
+                            .None => break
+                            .Some(wev) => { if wev.kind == 7 { surface_closed = true } }
+                        }
+                    }
+                } else {
+                    loop {
+                        match hosts[0].next_event() {
+                            .None => break
+                            .Some(wev) => {
+                                if wev.kind == 7 {
+                                    // Compositor closed the overlay surface
+                                    hosts[0].closed = true
+                                }
+                            }
+                        }
+                    }
+                    surface_closed = hosts[0].closed
+                }
+                let now = osk.platform.now_ms()
+                let dt = osk.motion.elapsed(now, last_frame_ms).to_f64() / 1000.0
+                last_frame_ms = now
+
+                let enter_u = if show_start_ms > 0 {
+                    (osk.motion.elapsed(now, show_start_ms).to_f64() / 240.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+                let closing = fade_out_start_ms > 0 && now >= fade_out_start_ms
+                let exit_u = if closing {
+                    (osk.motion.elapsed(now, fade_out_start_ms).to_f64() / 260.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                let open_e = ease_out_cubic(enter_u)
+                let close_e = 1.0 - exit_u * exit_u
+                let portal = (open_e * close_e).clamp(0.0, 1.0)
+                let slide_y = (1.0 - open_e) * 3.0 + (1.0 - close_e) * 2.0
+
+                if surface_closed || (closing && exit_u >= 1.0) {
+                    destroy_host_slot(mut hosts, mut win_hosts)
+                    fade_out_start_ms = 0
+                    continue
+                }
+
+                if motion.listening {
+                    let meter = std.sync.Shared.with_mutex(osc_mu) { mut st => st }
+                    motion.listen(meter, dt)
+                } else {
+                    motion.coast(dt)
+                }
+                let frame_opt = if win_hosts.len() > 0 { win_hosts[0].begin_frame() } else { hosts[0].begin_frame() }
+                if move frame_opt is .Some(g) {
+                    draw_pill(g, width, height, motion, now, portal, closing, active_theme)
+                    if !compact {
+                        let elapsed = osk.motion.elapsed(now, show_start_ms) / 1000
+                        let seconds = elapsed % 60
+                        let pad = if seconds < 10 { "0" } else { "" }
+                        let timer = "${elapsed / 60}:${pad}$seconds"
+                        let label = if cancelled { "Cancelled" } else if !feedback.is_empty() { feedback }
+                            else if finalizing { "Finishing…" }
+                            else if confirmed.is_empty() { "Listening · $timer" } else { confirmed }
+                        draw_transcript(g, active_theme, label, provisional, portal, slide_y)
+                    }
+                    osk.gfx.Canvas.close(move g)
+                    if win_hosts.len() > 0 { win_hosts[0].end_frame(true) } else { hosts[0].end_frame(true) }
+                }
+
+                if win_hosts.len() > 0 {
+                    if !win_hosts[0].poll(16, win_wake) {
+                        destroy_host_slot(mut hosts, mut win_hosts)
+                        continue
+                    }
+                } else {
+                    if !ime.unavailable {
+                        let _ = ime.pump()
+                    }
+                    let vk_fd = backend.fd()
+                    let pr = hosts[0].poll(16, vk_fd, wake_r)
+                    if !pr.0 {
+                        destroy_host_slot(mut hosts, mut win_hosts)
+                        continue
+                    }
+                    if pr.1 { backend.pump() }
+                }
+            } else if std.os.target() is .Windows {
+                let now_idle = osk.platform.now_ms()
+                let timeout = if expire_ms == 0 { -1i32 } else if expire_ms <= now_idle { 1i32 } else { (expire_ms - now_idle).to_i32() }
+                osk.win32.wake_wait(win_wake, timeout)
+            } else if std.os.target() is .Linux {
+                // Completely idle: block in kernel poll() on wakeup pipe + VK fd + optional IME fd -> 0% CPU
+                let vk_fd = backend.fd()
+                let ime_fd = if !ime.unavailable { ime.conn.fd } else { -1 }
+                let pf = osk.platform.PollFds3 {
+                    p0: osk.platform.PollFd { fd: wake_r, events: POLLIN, revents: 0 },
+                    p1: osk.platform.PollFd { fd: vk_fd, events: if vk_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+                    p2: osk.platform.PollFd { fd: ime_fd, events: if ime_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+                }
+                let nfds: u64 = if ime_fd >= 0 { 3 } else if vk_fd >= 0 { 2 } else { 1 }
+                let now_idle = osk.platform.now_ms()
+                let timeout = if expire_ms == 0 { -1i32 } else if expire_ms <= now_idle { 1i32 } else { (expire_ms - now_idle).to_i32() }
+                let _ = osk.platform.Native.poll3(mut pf, nfds, timeout)
+                if (pf.p1.revents & POLLIN) != 0 {
+                    backend.pump()
+                }
+                if (pf.p2.revents & POLLIN) != 0 && !ime.unavailable {
+                    let _ = ime.pump()
+                    if ime.unavailable {
+                        ime.destroy()
+                        ime = osk.wayland.WlIme.none()
+                    }
+                }
+            }
+        }
+
+        // Graceful shutdown
+        abort_flag.with { a => a.store(true, .Release) }
+        stop_flag.with { a => a.store(true, .Release) }
+        let _ = work_ch.send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move worker_task)
+        let _ = std.tasks.Task.join_ok(move listener_task)
+    }
+
+    0
+}
+
+// =========================================================================
+// Headless preview renderer (for visual QA of the voice pill)
+// =========================================================================
+
+priv fn preview_motion(finalizing: bool) -> PillMotion {
+    let motion = PillMotion.empty()
+    motion.listening = true
+    motion.energy = 0.78
+    motion.speech = 0.92
+    for _ in 0..32u64 {
+        motion.step_physics(0.025, true)
+    }
+    motion.begin_decode(485)
+    motion.delivered(545, true, "sample")
+    if finalizing {
+        motion.listening = false
+        motion.processing = true
+        for _ in 0..6u64 {
+            motion.coast(0.025)
+        }
+    } else {
+        for _ in 0..3u64 {
+            motion.step_physics(0.025, true)
+        }
+        motion.begin_decode(770)
+        motion.preview(820, true)
+        for _ in 0..2u64 {
+            motion.step_physics(0.025, true)
+        }
+    }
+    motion
+}
+
+priv fn render_preview_png(out_path: str, theme_name: str, scale: i32, finalizing: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, osk.platform.Native } {
+    let compact = std.sys.Env.var("OSK_VOICE_TRANSCRIPT") != .Some("1")
+    let w = if compact { PILL_SURF_W } else { 400i32 }
+    let h = if compact { PILL_SURF_H } else { PILL_SURF_H + 64 }
+    let idx = match osk.theme.index_by_name(theme_name) {
+        .Some(i) => i
+        .None => osk.theme.DEFAULT_THEME_IDX
+    }
+    let theme = osk.theme.theme_at(idx)
+    let sc120 = (if scale < 1 { 1i32 } else if scale > 4 { 4i32 } else { scale }) * 120
+    let g = match osk.gfx.Canvas.begin_headless(w, h, sc120) {
+        .Some(c) => c
+        .None => {
+            std.sys.Stdio.eprintln("osk-voice: failed to create headless canvas")
+            return 1
+        }
+    }
+    defer { osk.gfx.Canvas.close(move g) }
+    draw_pill(g, w, h, preview_motion(finalizing), 1000, 1.0, false, theme)
+    if !compact {
+        draw_transcript(g, theme, "Can you send me the updated version", "of the configuration file?", 1.0, 0.0)
+    }
+    if !g.save_png(out_path) {
+        std.sys.Stdio.eprintln("osk-voice: failed to write $out_path")
+        return 1
+    }
+    std.sys.Stdio.eprintln("osk-voice: wrote preview PNG to $out_path (${theme.name})")
+    0
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_stdout("Usage: kura-voice [COMMAND] [OPTIONS]\n")
+    write_stdout("\nCommands:\n")
+    write_stdout("  --daemon                 Run background voice daemon (default)\n")
+    write_stdout("  --toggle                 Toggle live voice dictation (bind to Copilot key)\n")
+    write_stdout("  --start                  Start voice dictation\n")
+    write_stdout("  --stop                   Stop voice dictation and flush final text\n")
+    write_stdout("  --undo                   Undo last verified IME insertion within 30 seconds\n")
+    write_stdout("  --retry                  Retry pending text in the current field within 30 seconds\n")
+    write_stdout("  --cancel                 Discard pending dictation\n")
+    write_stdout("  --status                 Print daemon state (idle/recording/finalizing/stopped)\n")
+    write_stdout("  --quit                   Stop the running voice daemon\n")
+    write_stdout("  --preview-png PATH       Render headless voice pill preview PNG\n")
+    write_stdout("\nOptions:\n")
+    write_stdout("  --app NAME               Select a voice.tsv profile for --start or --toggle\n")
+    write_stdout("  --backend auto|vk|uinput|win32|noop\n")
+    write_stdout("  --theme NAME             Theme for --preview-png\n")
+    write_stdout("  --scale N                Scale (1..4) for --preview-png\n")
+    write_stdout("  --finalizing             Render finalizing state for --preview-png\n")
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.os.Libc, std.tasks.Tasks, osk.platform.Native, std.Unsafe } {
+    let cmd = "daemon"
+    let backend_mode = osk.backend.BackendMode.Auto
+    let app = ""
+    let preview_path = ""
+    let preview_theme = "Carbon Mint"
+    let preview_scale: i32 = 2
+    let preview_finalizing = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--daemon" {
+            cmd = "daemon"
+        } else if a == "--toggle" {
+            cmd = "toggle"
+        } else if a == "--start" {
+            cmd = "start"
+        } else if a == "--stop" {
+            cmd = "stop"
+        } else if a == "--undo" {
+            cmd = "undo"
+        } else if a == "--retry" {
+            cmd = "retry"
+        } else if a == "--cancel" {
+            cmd = "cancel"
+        } else if a == "--status" {
+            cmd = "status"
+        } else if a == "--quit" {
+            cmd = "quit"
+        } else if a == "--finalizing" {
+            preview_finalizing = true
+        } else if a == "--app" && i + 1 < args.len() {
+            i += 1
+            app = args[i].clone()
+        } else if a == "--backend" && i + 1 < args.len() {
+            i += 1
+            if osk.backend.BackendMode.from_str(args[i]) is .Some(m) {
+                backend_mode = m
+            }
+        } else if a == "--preview-png" && i + 1 < args.len() {
+            i += 1
+            cmd = "preview"
+            preview_path = args[i].clone()
+        } else if a == "--theme" && i + 1 < args.len() {
+            i += 1
+            preview_theme = args[i].clone()
+        } else if a == "--scale" && i + 1 < args.len() {
+            i += 1
+            preview_scale = (std.num.parse_i64(args[i]) ?? 2i64).to_i32()
+        } else if a == "-h" || a == "--help" {
+            print_usage()
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("osk-voice: unknown argument '$a'")
+            print_usage()
+            return 2
+        }
+        i += 1
+    }
+
+    if cmd == "preview" {
+        return render_preview_png(preview_path, preview_theme, preview_scale, preview_finalizing)
+    }
+    if cmd == "daemon" {
+        return run_daemon(backend_mode)
+    }
+
+    let sock = socket_path()
+    if cmd == "status" {
+        match send_socket_cmd(sock, "status") {
+            .Some(st) => {
+                write_stdout("$st\n")
+                return 0
+            }
+            .None => {
+                write_stdout("stopped\n")
+                return 1
+            }
+        }
+    }
+    if !app.is_empty() {
+        if (cmd != "start" && cmd != "toggle") || app.len() > 48 || app.contains("\n") || app.contains("\r") { return 2 }
+        cmd = "$cmd $app"
+    }
+    match send_socket_cmd(sock, cmd) {
+        .Some(_) => 0
+        .None => {
+            std.sys.Stdio.eprintln("osk-voice: daemon is not running ($sock)")
+            1
+        }
+    }
+}
+
+test "pixel factory separates recognition from delivery" {
+    let m = PillMotion.empty()
+    m.begin_decode(1000)
+    m.preview(1040, false)
+    assert m.words.last() == 0 && m.output.last() == 0
+    m.begin_decode(1270)
+    m.preview(1300, true)
+    assert m.words.last() == 1270 + RELAY_MS && m.output.last() == 0
+    m.delivered(1700, false, "blocked")
+    assert m.failure == OUTPUT && m.output.last() == 0
+}
+
+test "pixel factory merges duplicate events and bounds text run lengths" {
+    let m = PillMotion.empty()
+    m.begin_decode(1000)
+    m.delivered(1030, true, "Café")
+    m.preview(1031, true)
+    assert m.output.last() == 1000 + 2 * RELAY_MS
+    assert m.lengths[3] == 4 && m.words.times[2] == 0
+    m.delivered(1040, true, "!")
+    assert m.lengths[3] == 5 && m.output.times[2] == 0
+    m.begin_decode(1270)
+    m.delivered(1310, true, " a long sentence")
+    assert m.lengths[2] == 5 && m.lengths[3] == 9
+    assert m.output.times[2] == 1000 + 2 * RELAY_MS
+    assert m.visible_until() > m.output.last()
+    assert band(m.words, 3000, 2.0) == 0.0
+}
+
+test "pixel intake rejects hiss, low hum, DC and isolated clicks" {
+    let noise = [0.0f32; 480]
+    let hum = [0.0f32; 480]
+    let click = [0.0f32; 480]
+    click[80] = 0.95f32
+    let seed = 17u64
+    for i in 0..480u64 {
+        seed = (seed * 16807) % 2147483647
+        noise[i] = 0.15f32 * (seed.to_f32() / 1073741824.0f32 - 1.0f32)
+        hum[i] = (0.1 * (i.to_f64() * 6.28318530718 * 60.0 / 16000.0).sin()).to_f32()
+    }
+    assert !voiced_frame(noise) && !voiced_frame(hum)
+    assert !voiced_frame(click) && !voiced_frame([0.08f32; 480])
+    let meter = OscState.empty()
+    let m = PillMotion.empty()
+    for _ in 0..4u64 {
+        update_osc_from_chunk(mut meter, noise)
+        m.listen(meter, 0.03)
+    }
+    assert m.energy > 0.5 && m.speech == 0.0 && m.feed < 2.0
+}
+
+test "pixel intake accelerates on sustained voicing and stops in silence" {
+    let st = OscState.empty()
+    let motion = PillMotion.empty()
+    let quiet = [0.001f32; 480]
+    let speech = [0.0f32; 480]
+    for i in 0..480u64 {
+        let phase = i.to_f64() * 6.28318530718 / 80.0
+        speech[i] = (0.03 * phase.sin() + 0.015 * (phase * 3.0).sin()).to_f32()
+    }
+    update_osc_from_chunk(mut st, quiet)
+    motion.listen(st, 0.03)
+    assert motion.energy == 0.0
+    update_osc_from_chunk(mut st, speech)
+    motion.listen(st, 0.03)
+    assert motion.speech == 0.0
+    for _ in 0..3u64 {
+        update_osc_from_chunk(mut st, speech)
+        motion.listen(st, 0.03)
+    }
+    assert motion.speech > 0.8 && motion.feed > 5.0
+    update_osc_from_chunk(mut st, quiet)
+    assert st.speech_hold > 0
+    for i in 0..40u64 {
+        update_osc_from_chunk(mut st, quiet)
+        motion.listen(st, 0.03)
+    }
+    let resting = motion.feed
+    motion.listen(st, 0.1)
+    assert motion.energy == 0.0 && motion.speech == 0.0 && motion.feed == resting
+}
+
+test "pixel intake preserves loudness and follows elapsed time" {
+    let st = OscState.empty()
+    st.push_level(0.4f32)
+    let soft = PillMotion.empty()
+    soft.listen(st, 0.03)
+    let split = PillMotion.empty()
+    split.listen(st, 0.015)
+    split.listen(st, 0.015)
+    assert (soft.energy - split.energy).abs() < 0.00001
+    st.push_level(0.9f32)
+    let loud = PillMotion.empty()
+    loud.listen(st, 0.03)
+    assert soft.energy > 0.0 && soft.energy < loud.energy && loud.energy <= 1.0
+}
+
+test "stream inertia coasts into whirlpool and transfers angular momentum" {
+    let m = PillMotion.empty()
+    let rest_spin = m.spin_vel
+    // Quiet listening keeps the whirlpool calm and sparse.
+    m.listening = true
+    m.step_physics(0.05, true)
+    assert m.vortex_mass < 0.05 && m.spin_vel < rest_spin + 0.1
+
+    m.energy = 0.85
+    m.speech = 1.0
+    for _ in 0..32u64 {
+        m.step_physics(0.025, true)
+    }
+    assert m.flow_vel > 80.0
+    assert m.spin_vel > rest_spin + 1.0 && m.spin_vel <= 3.4
+    assert m.vortex_mass > 0.55
+    assert m.vortex_heat > 0.15
+
+    // Stopping capture lets in-flight pixels coast by inertia instead of freezing.
+    m.listening = false
+    let v_stop = m.flow_vel
+    let s_stop = m.spin_vel
+    let ang_before = m.vortex_angle
+    m.coast(0.05)
+    assert m.flow_vel > 20.0 && m.flow_vel < v_stop
+    assert m.spin_vel > rest_spin + 0.5 && m.spin_vel <= s_stop + 0.25
+    assert m.vortex_angle != ang_before
+
+    // Processing keeps the whirlpool energized while finalizing.
+    m.processing = true
+    for _ in 0..40u64 {
+        m.coast(0.05)
+    }
+    assert m.flow_vel == 0.0
+    assert m.spin_vel > 1.3 && m.vortex_mass > 0.35
+
+    // Once processing finishes, the whirlpool coasts smoothly down toward rest.
+    m.processing = false
+    let s_done = m.spin_vel
+    m.coast(0.15)
+    assert m.spin_vel > rest_spin + 0.3 && m.spin_vel < s_done
+}
+
+test "right side slingshot packets and preview wisps glide with inertia" {
+    let m = PillMotion.empty()
+    m.begin_decode(1000)
+    m.preview(1040, true)
+    let wisps: u64 = 0
+    for i in 0..EMIT_COUNT {
+        if m.emit_active[i] && m.emit_kind[i] == 0 { wisps += 1 }
+    }
+    assert wisps >= 2
+
+    m.delivered(1200, true, "hello")
+    let packets: u64 = 0
+    for i in 0..EMIT_COUNT {
+        if m.emit_active[i] && m.emit_kind[i] == 1 { packets += 1 }
+    }
+    assert packets >= 5
+
+    // Stepping physics advances emitted packets and smoothly decelerates them.
+    m.coast(0.08)
+    let moved = false
+    for i in 0..EMIT_COUNT {
+        if m.emit_active[i] && m.emit_kind[i] == 1 && m.emit_u[i] > 0.05 { moved = true }
+    }
+    assert moved
+
+    // All packets eventually clear the right edge.
+    for _ in 0..60u64 {
+        m.coast(0.05)
+    }
+    for i in 0..EMIT_COUNT {
+        assert !m.emit_active[i]
+    }
+}
+
+test "voice daemon text sanitization and headless pill render" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        // Smart punctuation sanitization
+        assert sanitize_for_typing("Café") == "Café"
+        assert sanitize_for_typing("Hello, world!") == "Hello, world!"
+        assert sanitize_for_typing("It\u{2019}s \u{201C}great\u{201D}\u{2014}fast\u{2026}") == "It's \"great\"-fast..."
+
+        // Headless pill renders quiet, active, finalizing, opening and closing singularity frames
+        let g = match osk.gfx.Canvas.begin_headless(PILL_SURF_W, PILL_SURF_H, 120) {
+            .Some(c) => c
+            .None => { assert false; return }
+        }
+        defer { osk.gfx.Canvas.close(move g) }
+        let theme = osk.theme.theme_at(osk.theme.DEFAULT_THEME_IDX)
+        draw_pill(g, PILL_SURF_W, PILL_SURF_H, PillMotion.empty(), 1000, 1.0, false, theme)
+        draw_pill(g, PILL_SURF_W, PILL_SURF_H, preview_motion(false), 1000, 1.0, false, theme)
+        draw_pill(g, PILL_SURF_W, PILL_SURF_H, preview_motion(true), 1000, 1.0, false, theme)
+        draw_pill(g, PILL_SURF_W, PILL_SURF_H, preview_motion(false), 1000, 0.32, false, theme)
+        draw_pill(g, PILL_SURF_W, PILL_SURF_H, preview_motion(true), 1000, 0.25, true, theme)
+    }
+}

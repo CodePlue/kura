@@ -1,0 +1,75 @@
+namespace osk.motion
+
+// Absolute timestamps keep a press, its release and neighbouring keys
+// independent of frame rate, input batching and predictor work.
+pub const OPEN_MS: u64 = 160
+pub const EXIT_MS: u64 = 620
+pub const RELEASE_MS: u64 = 240
+
+pub fn sample(table: [f64; 33], progress: f64) -> f64 {
+    let p = progress.clamp(0.0, 1.0) * 32.0
+    let i = p.floor().to_u64()
+    if i >= 32 { return table[32] }
+    table[i] + (table[i + 1] - table[i]) * (p - i.to_f64())
+}
+
+pub fn elapsed(now: u64, start: u64) -> u64 {
+    if now > start { now - start } else { 0 }
+}
+
+@derive(Copy)
+pub struct Stroke {
+    pub start: u64
+    pub released: bool
+    pub initial: f64
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub depth: f64
+    pub accent: f64
+    pub pulse: f64
+    pub held_ms: u64
+}
+
+pub fn down(previous: Option<Stroke>, now: u64) -> Stroke {
+    let depth = pose(previous, now).depth.max(0.32)
+    Stroke { start: now, released: false, initial: depth }
+}
+
+pub fn up(previous: Option<Stroke>, now: u64) -> Stroke {
+    // Even a complete down/up pair delivered in one dispatch gets an impact.
+    let depth = pose(previous, now).depth.max(0.78)
+    Stroke { start: now, released: true, initial: depth }
+}
+
+pub fn finished(stroke: Stroke, now: u64) -> bool {
+    stroke.released && elapsed(now, stroke.start) >= RELEASE_MS
+}
+
+pub fn pose(track: Option<Stroke>, now: u64) -> Pose {
+    let rest = Pose { depth: 0.0, accent: 0.0, pulse: 0.0, held_ms: 0 }
+    let st = match track { .Some(s) => s, .None => return rest }
+    let age = elapsed(now, st.start)
+    if st.released {
+        if age >= RELEASE_MS { return rest }
+        let depth = st.initial * sample(osk.curves.REBOUND, age.to_f64() / RELEASE_MS.to_f64())
+        let accent = 1.0 - sample(osk.curves.ENTER, (age.to_f64() - 34.0) / 142.0)
+        return Pose { depth, accent, pulse: 0.0, held_ms: 0 }
+    }
+    let sink = sample(osk.curves.SINK, age.to_f64() / 80.0)
+    let depth = st.initial + (1.0 - st.initial) * sink
+    let held = elapsed(age, osk.interaction.HOLD_MS)
+    let pulse = sample(osk.curves.PULSE, (held % 600).to_f64() / 600.0)
+    Pose { depth, accent: 1.0, pulse, held_ms: held }
+}
+
+// Only the key faces move. Legends and hit targets stay at their final
+// coordinates, even while the outer keys wait for the centre to spring out.
+pub fn opening_inset(w: f64, h: f64, r: osk.geometry.Rect, age: u64) -> f64 {
+    let stagger = 24.0
+    let delay = stagger * osk.summon.radial_distance(w, h, r)
+    let progress = (age.to_f64() - delay) / (OPEN_MS.to_f64() - stagger)
+    if progress >= 1.0 { return 0.0 }
+    r.w.min(r.h) * 0.05 * sample(osk.curves.REBOUND, progress)
+}

@@ -1,0 +1,87 @@
+namespace osk.tear
+
+// Numeric bridge used by the Tear model. The state and event layouts are
+// documented in interaction.tear.ts; all transitions are performed by Blood.
+priv fn u64_arg(args: Vec<str>, idx: u64) -> u64 {
+    std.num.parse_u64(args[idx]) ?? 0
+}
+
+priv fn i32_arg(args: Vec<str>, idx: u64) -> i32 {
+    std.num.parse_i32(args[idx]) ?? 0
+}
+
+priv fn bool_arg(args: Vec<str>, idx: u64) -> bool {
+    u64_arg(args, idx) != 0
+}
+
+priv fn opt_u64_arg(args: Vec<str>, idx: u64) -> Option<u64> {
+    if args[idx] == "-" { .None } else { .Some(u64_arg(args, idx)) }
+}
+
+priv fn bool_text(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn opt_text(v: Option<u64>) -> str {
+    match v {
+        .Some(x) => std.text.show(x)
+        .None => "-"
+    }
+}
+
+priv fn encode_interaction(s: osk.interaction.Interaction) -> str {
+    match s {
+        .Idle => "0|0|0|0|0|0|0"
+        .Press { key, press_time, hold_fired, rep_next } =>
+            "1|${key}|${press_time}|${bool_text(hold_fired)}|${opt_text(rep_next)}|0|0"
+        .Move { grab_x, grab_y, .. } =>
+            "2|${grab_x}|${grab_y}|0|0|0|0"
+        .Resize { grab_x, grab_y, w, h } =>
+            "3|${grab_x}|${grab_y}|${w}|${h}|0|0"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 10 {
+        std.sys.Stdio.eprintln("usage: interaction_host STATE_KIND A B C D EVENT_KIND A B C D")
+        return 2
+    }
+
+    let state_kind = u64_arg(args, 0)
+    let cur: osk.interaction.Interaction = match state_kind {
+        0 => .Idle
+        1 => .Press {
+            key: u64_arg(args, 1), press_time: u64_arg(args, 2),
+            hold_fired: bool_arg(args, 3), rep_next: opt_u64_arg(args, 4),
+        }
+        2 => .Move { grab_x: i32_arg(args, 1), grab_y: i32_arg(args, 2), fx: 0.0, fy: 0.0 }
+        3 => .Resize {
+            grab_x: i32_arg(args, 1), grab_y: i32_arg(args, 2),
+            w: i32_arg(args, 3), h: i32_arg(args, 4),
+        }
+        _ => .Idle
+    }
+
+    let event_kind = u64_arg(args, 5)
+    let ev: osk.interaction.Event = match event_kind {
+        0 => .Press { key: u64_arg(args, 6), repeat: bool_arg(args, 7), now: u64_arg(args, 8) }
+        1 => .StartMove { x: i32_arg(args, 6), y: i32_arg(args, 7) }
+        2 => .StartResize {
+            x: i32_arg(args, 6), y: i32_arg(args, 7),
+            w: i32_arg(args, 8), h: i32_arg(args, 9),
+        }
+        3 => .Motion
+        4 => .Leave
+        5 => .Release
+        _ => .Motion
+    }
+
+    let result = osk.interaction.step(cur, ev)
+    let flash = opt_text(result.flash)
+    let out = "${encode_interaction(result.next)}|${bool_text(result.release_key)}|${flash}|${bool_text(result.apply_geometry)}|${bool_text(result.save_config)}
+"
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+    0
+}

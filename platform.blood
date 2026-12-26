@@ -1,0 +1,1146 @@
+namespace osk.platform
+
+pub const APP_NAME: str = "Kura"
+pub const APP_SLUG: str = "kura"
+pub const APP_ID: str = "io.github.codeplue.Kura"
+pub const APP_VERSION: str = "0.1.0"
+pub const GITHUB_REPO: str = "CodePlue/kura"
+
+// Direct FFI surface to system libraries:
+// - Linux: SQLite3, Cairo/Pango, PulseAudio, xkbcommon, POSIX syscalls
+// - Windows: Win32 (user32/gdi32/kernel32), GDI+ (gdiplus), WinMM (winmm), HID (hid/setupapi)
+// Zero local C source files or shims.
+
+@repr(C) @derive(Copy)
+pub struct PtrSlot {
+    pub ptr: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct IntSlot {
+    pub val: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct U32Slot {
+    pub val: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct UinputSetup {
+    pub bytes: [u8; 92]
+}
+
+@repr(C) @derive(Copy)
+pub struct PaSampleSpec {
+    pub format: i32
+    pub rate: u32
+    pub channels: u8
+}
+
+@repr(C) @derive(Copy)
+pub struct PaBufferAttr {
+    pub maxlength: u32
+    pub tlength: u32
+    pub prebuf: u32
+    pub minreq: u32
+    pub fragsize: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct MsgHdr {
+    pub name: u64
+    pub namelen: u32
+    pub pad0: u32
+    pub iov: u64
+    pub iovlen: u64
+    pub control: u64
+    pub controllen: u64
+    pub flags: i32
+    pub pad1: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+@repr(C) @derive(Copy)
+pub struct PollFds3 {
+    pub p0: PollFd
+    pub p1: PollFd
+    pub p2: PollFd
+}
+
+// =========================================================================
+// Windows x64 ABI structs (Win32 / GDI+ / WinMM / HID)
+// =========================================================================
+
+@repr(C) @derive(Copy)
+pub struct WinPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinSize {
+    pub cx: i32
+    pub cy: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinBlendFunction {
+    pub blend_op: u8
+    pub blend_flags: u8
+    pub source_constant_alpha: u8
+    pub alpha_format: u8
+}
+
+@repr(C) @derive(Copy)
+pub struct WinWndClassExW {
+    pub cb_size: u32
+    pub style: u32
+    pub lpfn_wnd_proc: u64
+    pub cb_cls_extra: i32
+    pub cb_wnd_extra: i32
+    pub h_instance: u64
+    pub h_icon: u64
+    pub h_cursor: u64
+    pub hbr_background: u64
+    pub lpsz_menu_name: u64
+    pub lpsz_class_name: u64
+    pub h_icon_sm: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct WinMsg {
+    pub hwnd: u64
+    pub message: u32
+    pub pad0: u32
+    pub w_param: u64
+    pub l_param: i64
+    pub time: u32
+    pub pt_x: i32
+    pub pt_y: i32
+    pub pad1: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinTrackMouseEvent {
+    pub cb_size: u32
+    pub dw_flags: u32
+    pub hwnd_track: u64
+    pub dw_hover_time: u32
+    pub pad: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinBitmapInfoHeader {
+    pub bi_size: u32
+    pub bi_width: i32
+    pub bi_height: i32
+    pub bi_planes: u16
+    pub bi_bit_count: u16
+    pub bi_compression: u32
+    pub bi_size_image: u32
+    pub bi_x_pels_per_meter: i32
+    pub bi_y_pels_per_meter: i32
+    pub bi_clr_used: u32
+    pub bi_clr_important: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinKeyInput {
+    pub input_type: u32
+    pub pad0: u32
+    pub w_vk: u16
+    pub w_scan: u16
+    pub dw_flags: u32
+    pub time: u32
+    pub pad1: u32
+    pub dw_extra_info: u64
+    pub union_pad: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct GdiplusStartupInput {
+    pub version: u32
+    pub pad0: u32
+    pub debug_callback: u64
+    pub suppress_bg_thread: i32
+    pub suppress_ext_codecs: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct GpRectF {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct GpRectI {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct GpBitmapData {
+    pub width: u32
+    pub height: u32
+    pub stride: i32
+    pub pixel_format: i32
+    pub scan0: u64
+    pub reserved: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct GpColorMatrix {
+    pub m: [f32; 25]
+}
+
+@repr(C) @derive(Copy)
+pub struct WinGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct WinWaveFormatEx {
+    pub w_format_tag: u16
+    pub n_channels: u16
+    pub n_samples_per_sec: u32
+    pub n_avg_bytes_per_sec: u32
+    pub n_block_align: u16
+    pub w_bits_per_sample: u16
+    pub cb_size: u16
+    pub pad: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct WinWaveHdr {
+    pub lp_data: u64
+    pub dw_buffer_length: u32
+    pub dw_bytes_recorded: u32
+    pub dw_user: u64
+    pub dw_flags: u32
+    pub dw_loops: u32
+    pub lp_next: u64
+    pub reserved: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct WinWaveInCapsW {
+    pub w_mid: u16
+    pub w_pid: u16
+    pub v_driver_version: u32
+    pub sz_pname: [u16; 32]
+    pub dw_formats: u32
+    pub w_channels: u16
+    pub w_reserved1: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct WinSpDevInterfaceData {
+    pub cb_size: u32
+    pub interface_class_guid: WinGuid
+    pub flags: u32
+    pub reserved: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct WinHidpCaps {
+    pub words: [u16; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct WinGuiThreadInfo {
+    pub cb_size: u32
+    pub flags: u32
+    pub hwnd_active: u64
+    pub hwnd_focus: u64
+    pub hwnd_capture: u64
+    pub hwnd_menu_owner: u64
+    pub hwnd_move_size: u64
+    pub hwnd_caret: u64
+    pub rc_caret: WinRect
+}
+
+@repr(C) @derive(Copy)
+pub struct WinPhysicalMonitor {
+    pub handle: u64
+    pub desc: [u16; 128]
+}
+
+@repr(C) @derive(Copy)
+pub struct WinOverlapped {
+    pub internal: u64
+    pub internal_high: u64
+    pub offset: u32
+    pub offset_high: u32
+    pub h_event: u64
+}
+
+pub shareable extern service Native {
+    // Cross-platform C runtime allocator/string helpers
+    fn c_malloc(size: u64) -> std.ffi.MutPtr<u8> = "malloc";
+    fn c_free(ptr: u64) = "free";
+    fn c_strlen(ptr: std.ffi.Ptr<u8>) -> u64 = "strlen";
+
+    // =====================================================================
+    // Linux-only POSIX, SQLite3, Cairo/Pango, PulseAudio, xkbcommon
+    // =====================================================================
+
+    @target(os: "linux")
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod";
+    @target(os: "linux")
+    fn c_system(cmd: std.ffi.CStr) -> i32 = "system";
+    @target(os: "linux")
+    fn close_fd(fd: i32) -> i32 = "close";
+    @target(os: "linux")
+    fn open_fd(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open";
+    @target(os: "linux")
+    fn write_fd(fd: i32, buf: [u8]) -> i64 = "write";
+    @target(os: "linux")
+    fn read_fd(fd: i32, mut buf: [u8]) -> i64 = "read";
+    @target(os: "linux")
+    fn ioctl_int(fd: i32, req: u64, ...arg: i32) -> i32 = "ioctl";
+    @target(os: "linux")
+    fn ioctl_uinput_setup(fd: i32, req: u64, ...setup: UinputSetup) -> i32 = "ioctl";
+    @target(os: "linux")
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    @target(os: "linux")
+    fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate";
+    @target(os: "linux")
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
+    @target(os: "linux")
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    @target(os: "linux")
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap";
+    @target(os: "linux")
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 = "sendmsg";
+    @target(os: "linux")
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "recvmsg";
+    @target(os: "linux")
+    fn poll3(mut fds: PollFds3, nfds: u64, timeout_ms: i32) -> i32 = "poll";
+
+    @target(os: "linux")
+    fn xkb_context_new(flags: i32) -> u64 = "xkb_context_new";
+    @target(os: "linux")
+    fn xkb_context_unref(ctx: u64) = "xkb_context_unref";
+    @target(os: "linux")
+    fn xkb_keymap_new_from_names(ctx: u64, names: u64, flags: i32) -> u64 = "xkb_keymap_new_from_names";
+    @target(os: "linux")
+    fn xkb_keymap_new_from_buffer(ctx: u64, @ptr buf: [u8], len: u64, fmt: i32, flags: i32) -> u64 = "xkb_keymap_new_from_buffer";
+    @target(os: "linux")
+    fn xkb_keymap_get_as_string(km: u64, fmt: i32) -> std.ffi.Ptr<u8> = "xkb_keymap_get_as_string";
+    @target(os: "linux")
+    fn xkb_keymap_unref(km: u64) = "xkb_keymap_unref";
+    @target(os: "linux")
+    fn xkb_state_new(km: u64) -> u64 = "xkb_state_new";
+    @target(os: "linux")
+    fn xkb_state_unref(st: u64) = "xkb_state_unref";
+    @target(os: "linux")
+    fn xkb_state_update_key(st: u64, key: u32, dir: i32) -> i32 = "xkb_state_update_key";
+    @target(os: "linux")
+    fn xkb_state_update_mask(st: u64, dep: u32, lat: u32, loc: u32, dgrp: u32, lgrp: u32, kgrp: u32) -> i32 = "xkb_state_update_mask";
+    @target(os: "linux")
+    fn xkb_state_key_get_syms(st: u64, key: u32, mut syms_out: PtrSlot) -> i32 = "xkb_state_key_get_syms";
+    @target(os: "linux")
+    fn xkb_keysym_get_name(sym: u32, @ptr mut buf: [u8], size: u64) -> i32 = "xkb_keysym_get_name";
+
+    @target(os: "linux")
+    fn sqlite3_open_v2(path: std.ffi.CStr, mut pp_db: PtrSlot, flags: i32, z_vfs: u64) -> i32 = "sqlite3_open_v2";
+    @target(os: "linux")
+    fn sqlite3_close(db: u64) -> i32 = "sqlite3_close";
+    @target(os: "linux")
+    fn sqlite3_busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    @target(os: "linux")
+    fn sqlite3_exec(db: u64, sql: std.ffi.CStr, cb: u64, arg: u64, err: u64) -> i32 = "sqlite3_exec";
+    @target(os: "linux")
+    fn sqlite3_prepare_v2(db: u64, sql: std.ffi.CStr, nbyte: i32, mut pp_stmt: PtrSlot, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    @target(os: "linux")
+    fn sqlite3_step(stmt: u64) -> i32 = "sqlite3_step";
+    @target(os: "linux")
+    fn sqlite3_column_text(stmt: u64, col: i32) -> std.ffi.Ptr<u8> = "sqlite3_column_text";
+    @target(os: "linux")
+    fn sqlite3_column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes";
+    @target(os: "linux")
+    fn sqlite3_column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64";
+    @target(os: "linux")
+    fn sqlite3_reset(stmt: u64) -> i32 = "sqlite3_reset";
+    @target(os: "linux")
+    fn sqlite3_clear_bindings(stmt: u64) -> i32 = "sqlite3_clear_bindings";
+    @target(os: "linux")
+    fn sqlite3_bind_text(stmt: u64, idx: i32, val: std.ffi.CStr, n: i32, destr: i64) -> i32 = "sqlite3_bind_text";
+    @target(os: "linux")
+    fn sqlite3_bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "sqlite3_bind_int64";
+    @target(os: "linux")
+    fn sqlite3_finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+
+    @target(os: "linux")
+    fn cairo_image_surface_create(fmt: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create";
+    @target(os: "linux")
+    fn cairo_image_surface_create_for_data(data: u64, fmt: i32, w: i32, h: i32, stride: i32) -> u64 = "cairo_image_surface_create_for_data";
+    @target(os: "linux")
+    fn cairo_surface_status(surf: u64) -> i32 = "cairo_surface_status";
+    @target(os: "linux")
+    fn cairo_surface_reference(surf: u64) -> u64 = "cairo_surface_reference";
+    @target(os: "linux")
+    fn cairo_surface_destroy(surf: u64) = "cairo_surface_destroy";
+    @target(os: "linux")
+    fn cairo_image_surface_get_width(surf: u64) -> i32 = "cairo_image_surface_get_width";
+    @target(os: "linux")
+    fn cairo_image_surface_get_height(surf: u64) -> i32 = "cairo_image_surface_get_height";
+    @target(os: "linux")
+    fn cairo_surface_flush(surf: u64) = "cairo_surface_flush";
+    @target(os: "linux")
+    fn cairo_surface_write_to_png(surf: u64, path: std.ffi.CStr) -> i32 = "cairo_surface_write_to_png";
+    @target(os: "linux")
+    fn cairo_image_surface_get_stride(surf: u64) -> i32 = "cairo_image_surface_get_stride";
+    @target(os: "linux")
+    fn cairo_image_surface_get_data(surf: u64) -> std.ffi.Ptr<u8> = "cairo_image_surface_get_data";
+    @target(os: "linux")
+    fn cairo_create(surf: u64) -> u64 = "cairo_create";
+    @target(os: "linux")
+    fn cairo_destroy(cr: u64) = "cairo_destroy";
+    @target(os: "linux")
+    fn cairo_identity_matrix(cr: u64) = "cairo_identity_matrix";
+    @target(os: "linux")
+    fn cairo_save(cr: u64) = "cairo_save";
+    @target(os: "linux")
+    fn cairo_restore(cr: u64) = "cairo_restore";
+    @target(os: "linux")
+    fn cairo_translate(cr: u64, x: f64, y: f64) = "cairo_translate";
+    @target(os: "linux")
+    fn cairo_rotate(cr: u64, rad: f64) = "cairo_rotate";
+    @target(os: "linux")
+    fn cairo_scale(cr: u64, sx: f64, sy: f64) = "cairo_scale";
+    @target(os: "linux")
+    fn cairo_set_operator(cr: u64, op: i32) = "cairo_set_operator";
+    @target(os: "linux")
+    fn cairo_paint(cr: u64) = "cairo_paint";
+    @target(os: "linux")
+    fn cairo_paint_with_alpha(cr: u64, alpha: f64) = "cairo_paint_with_alpha";
+    @target(os: "linux")
+    fn cairo_push_group(cr: u64) = "cairo_push_group";
+    @target(os: "linux")
+    fn cairo_pop_group_to_source(cr: u64) = "cairo_pop_group_to_source";
+    @target(os: "linux")
+    fn cairo_set_source_rgba(cr: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba";
+    @target(os: "linux")
+    fn cairo_set_source(cr: u64, pat: u64) = "cairo_set_source";
+    @target(os: "linux")
+    fn cairo_set_source_surface(cr: u64, surf: u64, x: f64, y: f64) = "cairo_set_source_surface";
+    @target(os: "linux")
+    fn cairo_get_source(cr: u64) -> u64 = "cairo_get_source";
+    @target(os: "linux")
+    fn cairo_pattern_set_filter(pat: u64, filter: i32) = "cairo_pattern_set_filter";
+    @target(os: "linux")
+    fn cairo_pattern_set_extend(pat: u64, extend: i32) = "cairo_pattern_set_extend";
+    @target(os: "linux")
+    fn cairo_set_antialias(cr: u64, mode: i32) = "cairo_set_antialias";
+    @target(os: "linux")
+    fn cairo_set_line_width(cr: u64, w: f64) = "cairo_set_line_width";
+    @target(os: "linux")
+    fn cairo_set_line_cap(cr: u64, cap: i32) = "cairo_set_line_cap";
+    @target(os: "linux")
+    fn cairo_set_line_join(cr: u64, join: i32) = "cairo_set_line_join";
+    @target(os: "linux")
+    fn cairo_new_path(cr: u64) = "cairo_new_path";
+    @target(os: "linux")
+    fn cairo_new_sub_path(cr: u64) = "cairo_new_sub_path";
+    @target(os: "linux")
+    fn cairo_close_path(cr: u64) = "cairo_close_path";
+    @target(os: "linux")
+    fn cairo_rectangle(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle";
+    @target(os: "linux")
+    fn cairo_arc(cr: u64, cx: f64, cy: f64, r: f64, a0: f64, a1: f64) = "cairo_arc";
+    @target(os: "linux")
+    fn cairo_move_to(cr: u64, x: f64, y: f64) = "cairo_move_to";
+    @target(os: "linux")
+    fn cairo_line_to(cr: u64, x: f64, y: f64) = "cairo_line_to";
+    @target(os: "linux")
+    fn cairo_curve_to(cr: u64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) = "cairo_curve_to";
+    @target(os: "linux")
+    fn cairo_fill(cr: u64) = "cairo_fill";
+    @target(os: "linux")
+    fn cairo_fill_preserve(cr: u64) = "cairo_fill_preserve";
+    @target(os: "linux")
+    fn cairo_stroke(cr: u64) = "cairo_stroke";
+    @target(os: "linux")
+    fn cairo_clip(cr: u64) = "cairo_clip";
+    @target(os: "linux")
+    fn cairo_pattern_create_radial(cx0: f64, cy0: f64, r0: f64, cx1: f64, cy1: f64, r1: f64) -> u64 = "cairo_pattern_create_radial";
+    @target(os: "linux")
+    fn cairo_pattern_add_color_stop_rgba(pat: u64, offset: f64, r: f64, g: f64, b: f64, a: f64) = "cairo_pattern_add_color_stop_rgba";
+    @target(os: "linux")
+    fn cairo_pattern_destroy(pat: u64) = "cairo_pattern_destroy";
+
+    @target(os: "linux")
+    fn g_object_unref(obj: u64) = "g_object_unref";
+    @target(os: "linux")
+    fn pango_cairo_create_layout(cr: u64) -> u64 = "pango_cairo_create_layout";
+    @target(os: "linux")
+    fn pango_cairo_show_layout(cr: u64, layout: u64) = "pango_cairo_show_layout";
+    @target(os: "linux")
+    fn pango_font_description_new() -> u64 = "pango_font_description_new";
+    @target(os: "linux")
+    fn pango_font_description_free(desc: u64) = "pango_font_description_free";
+    @target(os: "linux")
+    fn pango_font_description_set_family(desc: u64, family: std.ffi.CStr) = "pango_font_description_set_family";
+    @target(os: "linux")
+    fn pango_font_description_set_absolute_size(desc: u64, size: f64) = "pango_font_description_set_absolute_size";
+    @target(os: "linux")
+    fn pango_font_description_set_weight(desc: u64, weight: i32) = "pango_font_description_set_weight";
+    @target(os: "linux")
+    fn pango_layout_set_font_description(layout: u64, desc: u64) = "pango_layout_set_font_description";
+    @target(os: "linux")
+    fn pango_layout_set_width(layout: u64, width: i32) = "pango_layout_set_width";
+    @target(os: "linux")
+    fn pango_layout_set_ellipsize(layout: u64, mode: i32) = "pango_layout_set_ellipsize";
+    @target(os: "linux")
+    fn pango_layout_set_alignment(layout: u64, align: i32) = "pango_layout_set_alignment";
+    @target(os: "linux")
+    fn pango_layout_set_text(layout: u64, @ptr text: [u8], len: i32) = "pango_layout_set_text";
+    @target(os: "linux")
+    fn pango_layout_get_pixel_size(layout: u64, mut w: IntSlot, mut h: IntSlot) = "pango_layout_get_pixel_size";
+
+    @target(os: "linux")
+    fn pa_simple_new(
+        server: u64,
+        name: std.ffi.CStr,
+        dir: i32,
+        dev: u64,
+        stream_name: std.ffi.CStr,
+        ss: PaSampleSpec,
+        map: u64,
+        attr: PaBufferAttr,
+        mut err: IntSlot,
+    ) -> u64 = "pa_simple_new";
+    @target(os: "linux")
+    fn pa_simple_new_device(
+        server: u64,
+        name: std.ffi.CStr,
+        dir: i32,
+        dev: std.ffi.CStr,
+        stream_name: std.ffi.CStr,
+        ss: PaSampleSpec,
+        map: u64,
+        attr: PaBufferAttr,
+        mut err: IntSlot,
+    ) -> u64 = "pa_simple_new";
+    @target(os: "linux")
+    fn pa_simple_read(pa: u64, @ptr mut data: [f32], bytes: u64, mut err: IntSlot) -> i32 = "pa_simple_read";
+    @target(os: "linux")
+    fn pa_simple_free(pa: u64) = "pa_simple_free";
+
+    // =====================================================================
+    // Windows-only Win32, GDI+, WinMM, HID & SetupAPI
+    // =====================================================================
+
+    @target(os: "windows")
+    @c_symbol("osk_win_wndproc")
+    fn win_wndproc_ptr() -> std.ffi.CFn<u64>;
+
+    // User32: input, windowing, layered overlay, DPI, foreground app
+    @target(os: "windows")
+    fn win_send_input(count: u32, @ptr inputs: [WinKeyInput], cb_size: i32) -> u32 = "SendInput";
+    @target(os: "windows")
+    fn win_map_virtual_key_w(code: u32, map_type: u32) -> u32 = "MapVirtualKeyW";
+    @target(os: "windows")
+    fn win_register_class_ex_w(wc: WinWndClassExW) -> u16 = "RegisterClassExW";
+    @target(os: "windows")
+    fn win_create_window_ex_w(
+        ex_style: u32,
+        @ptr cls: [u16],
+        @ptr title: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        inst: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW";
+    @target(os: "windows")
+    fn win_destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
+    @target(os: "windows")
+    fn win_show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    @target(os: "windows")
+    fn win_message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], utype: u32) -> i32 = "MessageBoxW";
+    @target(os: "windows")
+    fn win_set_window_pos(hwnd: u64, after: i64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos";
+    @target(os: "windows")
+    fn win_update_layered_window(
+        hwnd: u64,
+        hdc_dst: u64,
+        ppt_dst: WinPoint,
+        psize: WinSize,
+        hdc_src: u64,
+        ppt_src: WinPoint,
+        cr_key: u32,
+        pblend: WinBlendFunction,
+        dw_flags: u32,
+    ) -> i32 = "UpdateLayeredWindow";
+    @target(os: "windows")
+    fn win_def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
+    @target(os: "windows")
+    fn win_peek_message_w(mut msg: WinMsg, hwnd: u64, min_f: u32, max_f: u32, remove: u32) -> i32 = "PeekMessageW";
+    @target(os: "windows")
+    fn win_translate_message(msg: WinMsg) -> i32 = "TranslateMessage";
+    @target(os: "windows")
+    fn win_dispatch_message_w(msg: WinMsg) -> i64 = "DispatchMessageW";
+    @target(os: "windows")
+    fn win_msg_wait_for_multiple_objects(count: u32, @ptr handles: [u64], wait_all: i32, ms: u32, wake_mask: u32) -> u32 = "MsgWaitForMultipleObjects";
+    @target(os: "windows")
+    fn win_msg_wait_none(count: u32, handles: u64, wait_all: i32, ms: u32, wake_mask: u32) -> u32 = "MsgWaitForMultipleObjects";
+    @target(os: "windows")
+    fn win_get_cursor_pos(mut pt: WinPoint) -> i32 = "GetCursorPos";
+    @target(os: "windows")
+    fn win_screen_to_client(hwnd: u64, mut pt: WinPoint) -> i32 = "ScreenToClient";
+    @target(os: "windows")
+    fn win_set_capture(hwnd: u64) -> u64 = "SetCapture";
+    @target(os: "windows")
+    fn win_release_capture() -> i32 = "ReleaseCapture";
+    @target(os: "windows")
+    fn win_track_mouse_event(mut tme: WinTrackMouseEvent) -> i32 = "TrackMouseEvent";
+    @target(os: "windows")
+    fn win_get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow";
+    @target(os: "windows")
+    fn win_set_process_dpi_awareness_context(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    @target(os: "windows")
+    fn win_system_parameters_info_w(action: u32, param: u32, mut rect: WinRect, win_ini: u32) -> i32 = "SystemParametersInfoW";
+    @target(os: "windows")
+    fn win_get_foreground_window() -> u64 = "GetForegroundWindow";
+    @target(os: "windows")
+    fn win_get_window_thread_process_id(hwnd: u64, mut pid: U32Slot) -> u32 = "GetWindowThreadProcessId";
+    @target(os: "windows")
+    fn win_get_gui_thread_info(tid: u32, mut info: WinGuiThreadInfo) -> i32 = "GetGUIThreadInfo";
+    @target(os: "windows")
+    fn win_get_class_name_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetClassNameW";
+    @target(os: "windows")
+    fn win_get_system_metrics(idx: i32) -> i32 = "GetSystemMetrics";
+    @target(os: "windows")
+    fn win_monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    @target(os: "windows")
+    fn win_get_num_physical_monitors(hmon: u64, mut count: U32Slot) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR";
+    @target(os: "windows")
+    fn win_get_physical_monitors(hmon: u64, count: u32, @ptr mut arr: [WinPhysicalMonitor]) -> i32 = "GetPhysicalMonitorsFromHMONITOR";
+    @target(os: "windows")
+    fn win_get_monitor_brightness(hphys: u64, mut min_b: U32Slot, mut cur_b: U32Slot, mut max_b: U32Slot) -> i32 = "GetMonitorBrightness";
+    @target(os: "windows")
+    fn win_set_monitor_brightness(hphys: u64, new_b: u32) -> i32 = "SetMonitorBrightness";
+    @target(os: "windows")
+    fn win_destroy_physical_monitors(count: u32, @ptr arr: [WinPhysicalMonitor]) -> i32 = "DestroyPhysicalMonitors";
+    @target(os: "windows")
+    fn win_get_window_long_ptr_w(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrW";
+    @target(os: "windows")
+    fn win_set_window_long_ptr_w(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrW";
+    @target(os: "windows")
+    fn win_load_cursor_w(inst: u64, name: u64) -> u64 = "LoadCursorW";
+    @target(os: "windows")
+    fn win_get_dc(hwnd: u64) -> u64 = "GetDC";
+    @target(os: "windows")
+    fn win_release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC";
+
+    // GDI32: DIB sections for layered window pixel buffer
+    @target(os: "windows")
+    fn win_create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC";
+    @target(os: "windows")
+    fn win_delete_dc(hdc: u64) -> i32 = "DeleteDC";
+    @target(os: "windows")
+    fn win_create_dib_section(hdc: u64, bmi: WinBitmapInfoHeader, usage: u32, mut ppv_bits: PtrSlot, sec: u64, off: u32) -> u64 = "CreateDIBSection";
+    @target(os: "windows")
+    fn win_select_object(hdc: u64, obj: u64) -> u64 = "SelectObject";
+    @target(os: "windows")
+    fn win_delete_object(obj: u64) -> i32 = "DeleteObject";
+
+    // Kernel32: module, console, events, processes, named pipes, HID file I/O
+    @target(os: "windows")
+    fn win_get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW";
+    @target(os: "windows")
+    fn win_get_module_file_name_w(module: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    @target(os: "windows")
+    fn win_get_console_window() -> u64 = "GetConsoleWindow";
+    @target(os: "windows")
+    fn win_get_console_process_list(@ptr mut pids: [u32], count: u32) -> u32 = "GetConsoleProcessList";
+    @target(os: "windows")
+    fn win_create_event_w(sec: u64, manual_reset: i32, init_state: i32, name: u64) -> u64 = "CreateEventW";
+    @target(os: "windows")
+    fn win_set_event(h: u64) -> i32 = "SetEvent";
+    @target(os: "windows")
+    fn win_reset_event(h: u64) -> i32 = "ResetEvent";
+    @target(os: "windows")
+    fn win_wait_for_single_object(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    fn win_close_handle(h: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    fn win_open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    fn win_query_full_process_image_name_w(proc: u64, flags: u32, @ptr mut buf: [u16], mut size: U32Slot) -> i32 = "QueryFullProcessImageNameW";
+    @target(os: "windows")
+    fn win_create_named_pipe_w(
+        @ptr name: [u16],
+        open_mode: u32,
+        pipe_mode: u32,
+        max_inst: u32,
+        out_buf: u32,
+        in_buf: u32,
+        timeout: u32,
+        sec: u64,
+    ) -> u64 = "CreateNamedPipeW";
+    @target(os: "windows")
+    fn win_connect_named_pipe(pipe: u64, ov: u64) -> i32 = "ConnectNamedPipe";
+    @target(os: "windows")
+    fn win_disconnect_named_pipe(pipe: u64) -> i32 = "DisconnectNamedPipe";
+    @target(os: "windows")
+    fn win_wait_named_pipe_w(@ptr name: [u16], timeout: u32) -> i32 = "WaitNamedPipeW";
+    @target(os: "windows")
+    fn win_create_file_w(
+        @ptr name: [u16],
+        access: u32,
+        share: u32,
+        sec: u64,
+        disp: u32,
+        flags: u32,
+        tmpl: u64,
+    ) -> u64 = "CreateFileW";
+    @target(os: "windows")
+    fn win_read_file(h: u64, @ptr mut buf: [u8], to_read: u32, mut read: U32Slot, ov: u64) -> i32 = "ReadFile";
+    @target(os: "windows")
+    fn win_write_file(h: u64, @ptr buf: [u8], to_write: u32, mut written: U32Slot, ov: u64) -> i32 = "WriteFile";
+    @target(os: "windows")
+    fn win_read_file_ov(h: u64, @ptr mut buf: [u8], to_read: u32, mut read: U32Slot, mut ov: WinOverlapped) -> i32 = "ReadFile";
+    @target(os: "windows")
+    fn win_write_file_ov(h: u64, @ptr buf: [u8], to_write: u32, mut written: U32Slot, mut ov: WinOverlapped) -> i32 = "WriteFile";
+    @target(os: "windows")
+    fn win_get_overlapped_result(h: u64, ov: WinOverlapped, mut transferred: U32Slot, wait: i32) -> i32 = "GetOverlappedResult";
+    @target(os: "windows")
+    fn win_cancel_io_ex(h: u64, ov: WinOverlapped) -> i32 = "CancelIoEx";
+    @target(os: "windows")
+    fn win_get_last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    fn win_flush_file_buffers(h: u64) -> i32 = "FlushFileBuffers";
+
+    // GDI+ Flat API (gdiplus.dll)
+    @target(os: "windows")
+    fn gdip_startup(mut token: PtrSlot, input: GdiplusStartupInput, output: u64) -> i32 = "GdiplusStartup";
+    @target(os: "windows")
+    fn gdip_shutdown(token: u64) = "GdiplusShutdown";
+    @target(os: "windows")
+    fn gdip_create_bitmap_from_scan0(w: i32, h: i32, stride: i32, fmt: i32, scan0: u64, mut bmp: PtrSlot) -> i32 = "GdipCreateBitmapFromScan0";
+    @target(os: "windows")
+    fn gdip_create_bitmap_from_slice(w: i32, h: i32, stride: i32, fmt: i32, @ptr scan0: [u8], mut bmp: PtrSlot) -> i32 = "GdipCreateBitmapFromScan0";
+    @target(os: "windows")
+    fn gdip_get_image_graphics_context(img: u64, mut gfx: PtrSlot) -> i32 = "GdipGetImageGraphicsContext";
+    @target(os: "windows")
+    fn gdip_dispose_image(img: u64) -> i32 = "GdipDisposeImage";
+    @target(os: "windows")
+    fn gdip_clone_image(img: u64, mut clone: PtrSlot) -> i32 = "GdipCloneImage";
+    @target(os: "windows")
+    fn gdip_delete_graphics(gfx: u64) -> i32 = "GdipDeleteGraphics";
+    @target(os: "windows")
+    fn gdip_get_image_width(img: u64, mut w: U32Slot) -> i32 = "GdipGetImageWidth";
+    @target(os: "windows")
+    fn gdip_get_image_height(img: u64, mut h: U32Slot) -> i32 = "GdipGetImageHeight";
+    @target(os: "windows")
+    fn gdip_set_smoothing_mode(gfx: u64, mode: i32) -> i32 = "GdipSetSmoothingMode";
+    @target(os: "windows")
+    fn gdip_set_pixel_offset_mode(gfx: u64, mode: i32) -> i32 = "GdipSetPixelOffsetMode";
+    @target(os: "windows")
+    fn gdip_set_text_rendering_hint(gfx: u64, mode: i32) -> i32 = "GdipSetTextRenderingHint";
+    @target(os: "windows")
+    fn gdip_set_interpolation_mode(gfx: u64, mode: i32) -> i32 = "GdipSetInterpolationMode";
+    @target(os: "windows")
+    fn gdip_set_compositing_mode(gfx: u64, mode: i32) -> i32 = "GdipSetCompositingMode";
+    @target(os: "windows")
+    fn gdip_graphics_clear(gfx: u64, argb: u32) -> i32 = "GdipGraphicsClear";
+    @target(os: "windows")
+    fn gdip_save_graphics(gfx: u64, mut state: U32Slot) -> i32 = "GdipSaveGraphics";
+    @target(os: "windows")
+    fn gdip_restore_graphics(gfx: u64, state: u32) -> i32 = "GdipRestoreGraphics";
+    @target(os: "windows")
+    fn gdip_reset_world_transform(gfx: u64) -> i32 = "GdipResetWorldTransform";
+    @target(os: "windows")
+    fn gdip_translate_world_transform(gfx: u64, dx: f32, dy: f32, order: i32) -> i32 = "GdipTranslateWorldTransform";
+    @target(os: "windows")
+    fn gdip_rotate_world_transform(gfx: u64, angle_deg: f32, order: i32) -> i32 = "GdipRotateWorldTransform";
+    @target(os: "windows")
+    fn gdip_scale_world_transform(gfx: u64, sx: f32, sy: f32, order: i32) -> i32 = "GdipScaleWorldTransform";
+    @target(os: "windows")
+    fn gdip_create_solid_fill(argb: u32, mut brush: PtrSlot) -> i32 = "GdipCreateSolidFill";
+    @target(os: "windows")
+    fn gdip_delete_brush(brush: u64) -> i32 = "GdipDeleteBrush";
+    @target(os: "windows")
+    fn gdip_create_pen1(argb: u32, width: f32, unit: i32, mut pen: PtrSlot) -> i32 = "GdipCreatePen1";
+    @target(os: "windows")
+    fn gdip_set_pen_line_cap(pen: u64, start_cap: i32, end_cap: i32, dash_cap: i32) -> i32 = "GdipSetPenLineCap197819";
+    @target(os: "windows")
+    fn gdip_set_pen_line_join(pen: u64, join: i32) -> i32 = "GdipSetPenLineJoin";
+    @target(os: "windows")
+    fn gdip_delete_pen(pen: u64) -> i32 = "GdipDeletePen";
+    @target(os: "windows")
+    fn gdip_create_path(fill_mode: i32, mut path: PtrSlot) -> i32 = "GdipCreatePath";
+    @target(os: "windows")
+    fn gdip_delete_path(path: u64) -> i32 = "GdipDeletePath";
+    @target(os: "windows")
+    fn gdip_close_path_figure(path: u64) -> i32 = "GdipClosePathFigure";
+    @target(os: "windows")
+    fn gdip_add_path_rectangle(path: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "GdipAddPathRectangle";
+    @target(os: "windows")
+    fn gdip_add_path_arc(path: u64, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32 = "GdipAddPathArc";
+    @target(os: "windows")
+    fn gdip_add_path_ellipse(path: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "GdipAddPathEllipse";
+    @target(os: "windows")
+    fn gdip_add_path_line(path: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> i32 = "GdipAddPathLine";
+    @target(os: "windows")
+    fn gdip_add_path_bezier(path: u64, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32) -> i32 = "GdipAddPathBezier";
+    @target(os: "windows")
+    fn gdip_fill_path(gfx: u64, brush: u64, path: u64) -> i32 = "GdipFillPath";
+    @target(os: "windows")
+    fn gdip_draw_path(gfx: u64, pen: u64, path: u64) -> i32 = "GdipDrawPath";
+    @target(os: "windows")
+    fn gdip_fill_ellipse(gfx: u64, brush: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "GdipFillEllipse";
+    @target(os: "windows")
+    fn gdip_draw_line(gfx: u64, pen: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> i32 = "GdipDrawLine";
+    @target(os: "windows")
+    fn gdip_draw_arc(gfx: u64, pen: u64, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32 = "GdipDrawArc";
+    @target(os: "windows")
+    fn gdip_set_clip_path(gfx: u64, path: u64, mode: i32) -> i32 = "GdipSetClipPath";
+    @target(os: "windows")
+    fn gdip_set_clip_rect(gfx: u64, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32 = "GdipSetClipRect";
+    @target(os: "windows")
+    fn gdip_create_path_gradient_from_path(path: u64, mut brush: PtrSlot) -> i32 = "GdipCreatePathGradientFromPath";
+    @target(os: "windows")
+    fn gdip_set_path_gradient_preset_blend(brush: u64, @ptr colors: [u32], @ptr positions: [f32], count: i32) -> i32 = "GdipSetPathGradientPresetBlend";
+    @target(os: "windows")
+    fn gdip_create_image_attributes(mut attr: PtrSlot) -> i32 = "GdipCreateImageAttributes";
+    @target(os: "windows")
+    fn gdip_dispose_image_attributes(attr: u64) -> i32 = "GdipDisposeImageAttributes";
+    @target(os: "windows")
+    fn gdip_set_image_attributes_color_matrix(attr: u64, adj_type: i32, enable: i32, cm: GpColorMatrix, gray: u64, flags: i32) -> i32 = "GdipSetImageAttributesColorMatrix";
+    @target(os: "windows")
+    fn gdip_set_image_attributes_wrap_mode(attr: u64, wrap: i32, argb: u32, clamp: i32) -> i32 = "GdipSetImageAttributesWrapMode";
+    @target(os: "windows")
+    fn gdip_draw_image_rect_rect(
+        gfx: u64,
+        img: u64,
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        src_x: f32,
+        src_y: f32,
+        src_w: f32,
+        src_h: f32,
+        src_unit: i32,
+        attr: u64,
+        cb: u64,
+        cb_data: u64,
+    ) -> i32 = "GdipDrawImageRectRect";
+    @target(os: "windows")
+    fn gdip_create_font_family_from_name(@ptr name: [u16], col: u64, mut fam: PtrSlot) -> i32 = "GdipCreateFontFamilyFromName";
+    @target(os: "windows")
+    fn gdip_get_generic_font_family_sans_serif(mut fam: PtrSlot) -> i32 = "GdipGetGenericFontFamilySansSerif";
+    @target(os: "windows")
+    fn gdip_delete_font_family(fam: u64) -> i32 = "GdipDeleteFontFamily";
+    @target(os: "windows")
+    fn gdip_create_font(fam: u64, size: f32, style: i32, unit: i32, mut font: PtrSlot) -> i32 = "GdipCreateFont";
+    @target(os: "windows")
+    fn gdip_delete_font(font: u64) -> i32 = "GdipDeleteFont";
+    @target(os: "windows")
+    fn gdip_create_string_format(flags: i32, lang: u16, mut fmt: PtrSlot) -> i32 = "GdipCreateStringFormat";
+    @target(os: "windows")
+    fn gdip_delete_string_format(fmt: u64) -> i32 = "GdipDeleteStringFormat";
+    @target(os: "windows")
+    fn gdip_set_string_format_align(fmt: u64, align: i32) -> i32 = "GdipSetStringFormatAlign";
+    @target(os: "windows")
+    fn gdip_set_string_format_line_align(fmt: u64, align: i32) -> i32 = "GdipSetStringFormatLineAlign";
+    @target(os: "windows")
+    fn gdip_set_string_format_trimming(fmt: u64, trim: i32) -> i32 = "GdipSetStringFormatTrimming";
+    @target(os: "windows")
+    fn gdip_measure_string(
+        gfx: u64,
+        @ptr text: [u16],
+        len: i32,
+        font: u64,
+        layout: GpRectF,
+        fmt: u64,
+        mut bounds: GpRectF,
+        mut fitted: IntSlot,
+        mut lines: IntSlot,
+    ) -> i32 = "GdipMeasureString";
+    @target(os: "windows")
+    fn gdip_draw_string(
+        gfx: u64,
+        @ptr text: [u16],
+        len: i32,
+        font: u64,
+        layout: GpRectF,
+        fmt: u64,
+        brush: u64,
+    ) -> i32 = "GdipDrawString";
+    @target(os: "windows")
+    fn gdip_bitmap_lock_bits(bmp: u64, rect: GpRectI, flags: u32, fmt: i32, mut data: GpBitmapData) -> i32 = "GdipBitmapLockBits";
+    @target(os: "windows")
+    fn gdip_bitmap_unlock_bits(bmp: u64, mut data: GpBitmapData) -> i32 = "GdipBitmapUnlockBits";
+    @target(os: "windows")
+    fn gdip_save_image_to_file(img: u64, @ptr filename: [u16], clsid: WinGuid, params: u64) -> i32 = "GdipSaveImageToFile";
+
+    // WinMM: microphone audio capture (winmm.dll)
+    @target(os: "windows")
+    fn win_wave_in_get_num_devs() -> u32 = "waveInGetNumDevs";
+    @target(os: "windows")
+    fn win_wave_in_get_dev_caps_w(dev_id: u64, mut caps: WinWaveInCapsW, cb_caps: u32) -> u32 = "waveInGetDevCapsW";
+    @target(os: "windows")
+    fn win_wave_in_open(mut phwi: PtrSlot, dev_id: u32, fmt: WinWaveFormatEx, cb: u64, inst: u64, flags: u32) -> u32 = "waveInOpen";
+    @target(os: "windows")
+    fn win_wave_in_prepare_header(hwi: u64, hdr: u64, cb_hdr: u32) -> u32 = "waveInPrepareHeader";
+    @target(os: "windows")
+    fn win_wave_in_unprepare_header(hwi: u64, hdr: u64, cb_hdr: u32) -> u32 = "waveInUnprepareHeader";
+    @target(os: "windows")
+    fn win_wave_in_add_buffer(hwi: u64, hdr: u64, cb_hdr: u32) -> u32 = "waveInAddBuffer";
+    @target(os: "windows")
+    fn win_wave_in_start(hwi: u64) -> u32 = "waveInStart";
+    @target(os: "windows")
+    fn win_wave_in_stop(hwi: u64) -> u32 = "waveInStop";
+    @target(os: "windows")
+    fn win_wave_in_reset(hwi: u64) -> u32 = "waveInReset";
+    @target(os: "windows")
+    fn win_wave_in_close(hwi: u64) -> u32 = "waveInClose";
+
+    // HID & SetupAPI (hid.dll, setupapi.dll) for VIA USB keyboard transport
+    @target(os: "windows")
+    fn win_hid_get_guid(mut guid: WinGuid) = "HidD_GetHidGuid";
+    @target(os: "windows")
+    fn win_hid_get_preparsed_data(h: u64, mut ppd: PtrSlot) -> i32 = "HidD_GetPreparsedData";
+    @target(os: "windows")
+    fn win_hid_free_preparsed_data(ppd: u64) -> i32 = "HidD_FreePreparsedData";
+    @target(os: "windows")
+    fn win_hidp_get_caps(ppd: u64, mut caps: WinHidpCaps) -> i32 = "HidP_GetCaps";
+    @target(os: "windows")
+    fn win_setup_di_get_class_devs_w(guid: WinGuid, enumerator: u64, hwnd: u64, flags: u32) -> u64 = "SetupDiGetClassDevsW";
+    @target(os: "windows")
+    fn win_setup_di_enum_device_interfaces(dev_info: u64, dev_data: u64, guid: WinGuid, idx: u32, mut iface_data: WinSpDevInterfaceData) -> i32 = "SetupDiEnumDeviceInterfaces";
+    @target(os: "windows")
+    fn win_setup_di_get_device_interface_detail_w(
+        dev_info: u64,
+        iface_data: WinSpDevInterfaceData,
+        @ptr mut detail_buf: [u8],
+        detail_size: u32,
+        mut req_size: U32Slot,
+        dev_data: u64,
+    ) -> i32 = "SetupDiGetDeviceInterfaceDetailW";
+    @target(os: "windows")
+    fn win_setup_di_destroy_device_info_list(dev_info: u64) -> i32 = "SetupDiDestroyDeviceInfoList";
+
+    // URLMon: native HTTPS file download without spawning a console process
+    @target(os: "windows")
+    fn win_url_download_to_file_w(caller: u64, @ptr url: [u16], @ptr dest: [u16], reserved: u32, cb: u64) -> i32 = "URLDownloadToFileW";
+
+    // Shell32: detached process launch for seamless self-update relaunch
+    @target(os: "windows")
+    fn win_shell_execute_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW";
+}
+
+// =========================================================================
+// Cross-platform helpers (clock, colors, paths, UTF-16)
+// =========================================================================
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+pub fn sleep_ms(ms: u32) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+pub fn rgba(rgb: u32, alpha: f64) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5).floor().to_u32() & 0xFF
+    ((rgb & 0xFFFFFF) << 8) | a
+}
+
+pub fn rgb_opaque(rgb: u32) -> u32 {
+    ((rgb & 0xFFFFFF) << 8) | 0xFF
+}
+
+pub fn env_var_compat(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    if std.sys.Env.var(legacy) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn config_dir_for(win_name: str, unix_name: str) -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() { return .Some(std.path.join(t, win_name)) }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() { return .Some(std.path.join(std.path.join(t, ".config"), unix_name)) }
+        }
+        return .None
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() { return .Some(std.path.join(t, unix_name)) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() { return .Some(std.path.join(std.path.join(t, ".config"), unix_name)) }
+    }
+    .None
+}
+
+pub fn config_base_dir() -> Option<str> needs { std.sys.Env } {
+    config_dir_for(APP_NAME, APP_SLUG)
+}
+
+pub fn legacy_config_base_dir() -> Option<str> needs { std.sys.Env } {
+    config_dir_for("osk", "osk")
+}
+
+priv fn data_dir_for(win_name: str, unix_name: str) -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() { return std.path.join(t, win_name) }
+        }
+        if std.sys.Env.var("APPDATA") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() { return std.path.join(t, win_name) }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() { return std.path.join(std.path.join(t, "AppData/Local"), win_name) }
+        }
+        return unix_name.clone()
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() && t.starts_with("/") {
+            return std.path.join(t, unix_name)
+        }
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => std.path.join(std.path.join(h.trim(), ".local/share"), unix_name)
+        .None => unix_name.clone()
+    }
+}
+
+pub fn data_base_dir() -> str needs { std.sys.Env } {
+    data_dir_for(APP_NAME, APP_SLUG)
+}
+
+pub fn legacy_data_base_dir() -> str needs { std.sys.Env } {
+    data_dir_for("osk", "osk")
+}
+
+pub fn cache_base_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        return std.path.join(data_base_dir(), "cache")
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() && t.starts_with("/") {
+            return std.path.join(t, APP_SLUG)
+        }
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => std.path.join(std.path.join(h.trim(), ".cache"), APP_SLUG)
+        .None => std.path.join(data_base_dir(), "cache")
+    }
+}
+
+pub fn models_dir() -> str needs { std.sys.Env } {
+    std.path.join(data_base_dir(), "models")
+}
+
+pub fn legacy_models_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    out.push(std.path.join(legacy_data_base_dir(), "models"))
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() {
+                out.push(std.path.join(std.path.join(std.path.join(t, "Documents"), "osk"), "models"))
+            }
+        }
+    }
+    out
+}
+
+pub fn to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1)
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp < 0x10000 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn from_utf16(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u == 0 { break }
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                let _ = b.push_scalar(cp)
+                i += 2
+                continue
+            }
+        }
+        let _ = b.push_scalar(u)
+        i += 1
+    }
+    try { b.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "platform clock and utf16 roundtrip" {
+    provide { std.sys.Host } {
+        let t0 = now_ms()
+        assert t0 > 0
+        sleep_ms(1)
+        let t1 = now_ms()
+        assert t1 >= t0
+    }
+    let w = to_utf16_nul("osk — héllo 🎤")
+    assert w[w.len() - 1] == 0u16
+    assert from_utf16(w.view_of()) == "osk — héllo 🎤"
+}

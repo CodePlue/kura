@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3A475A"/>
+      <stop offset="45%" stop-color="#1E2735"/>
+      <stop offset="100%" stop-color="#0E131B"/>
+    </linearGradient>
+    <linearGradient id="face" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#1F2937"/>
+      <stop offset="55%" stop-color="#151D29"/>
+      <stop offset="100%" stop-color="#101620"/>
+    </linearGradient>
+    <linearGradient id="kgrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34F5C5"/>
+      <stop offset="50%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <filter id="glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <!-- Sculpted obsidian keycap body -->
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#rim)"/>
+  <rect x="22" y="22" width="468" height="468" rx="106" fill="none" stroke="#64748B" stroke-opacity="0.28" stroke-width="2.5"/>
+  <!-- Concave keycap dish -->
+  <rect x="52" y="50" width="408" height="404" rx="80" fill="url(#face)" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="2"/>
+  <!-- Luminous Kura saddle-K monogram + voice pulse dot -->
+  <g filter="url(#glow)" fill="none" stroke="url(#kgrad)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left spine -->
+    <path d="M 164 134 L 164 378"/>
+    <!-- Upper saddle arch -->
+    <path d="M 164 256 C 232 256, 286 210, 314 134"/>
+    <!-- Lower saddle arch -->
+    <path d="M 164 256 C 232 256, 286 302, 314 378"/>
+    <!-- Inner contour accent -->
+    <path d="M 206 134 L 206 218 C 246 208, 272 178, 286 134" stroke-width="11" stroke-opacity="0.72"/>
+    <path d="M 206 378 L 206 294 C 246 304, 272 334, 286 378" stroke-width="11" stroke-opacity="0.72"/>
+  </g>
+  <!-- Voice pulse orb -->
+  <circle cx="348" cy="256" r="18" fill="url(#kgrad)" filter="url(#glow)"/>
+</svg>

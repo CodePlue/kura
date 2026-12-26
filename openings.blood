@@ -1,0 +1,1507 @@
+namespace osk.openings
+
+// Catalog and renderers for all 10 user-selectable opening animations:
+//   0 · Arcane    (650 ms) — Elder Futhark seals, eye, shockwaves & rune decipher (osk.summon)
+//   1 · Clockwork (620 ms) — 3 meshed toothed gears, vernier dial & ratchet lock
+//   2 · Anvil     (580 ms) — Forge hammer slam, chassis recoil, magma cracks & gravity embers
+//   3 · Mecha     (600 ms) — 4 beveled blast doors, twist-lock core, PCB bus rails & clamps
+//   4 · Shatter   (600 ms) — 24 spiraling prism shards, chromatic shockwaves & tumbling facets
+//   5 · Gravity   (620 ms) — Event horizon warping keys inward & white-hole slingshot burst
+//   6 · Railgun   (560 ms) — Magnetic coils, arcs, hypersonic kinetic slug & Mach shock cone
+//   7 · Katana    (560 ms) — Twin diagonal blade slashes, X-cleave detonation & sheared keys
+//   8 · Iris      (580 ms) — 8 armored vault iris blades twisting open around reticle
+//   9 · Drop      (540 ms) — Heavy tray thud & falling tilted keycaps with impact squash
+
+pub const OPENING_COUNT: u64 = 10
+pub const DEFAULT_OPENING_IDX: u64 = 0
+pub const OPENING_COLUMNS: u64 = 5
+
+pub struct OpeningSpec {
+    pub id: str
+    pub label: str
+    pub duration_ms: u64
+}
+
+pub fn spec_at(idx: u64) -> OpeningSpec {
+    match idx {
+        0 => OpeningSpec { id: "arcane", label: "Arcane", duration_ms: osk.summon.SUMMON_DURATION_MS }
+        1 => OpeningSpec { id: "clockwork", label: "Clockwork", duration_ms: 620 }
+        2 => OpeningSpec { id: "anvil", label: "Anvil", duration_ms: 580 }
+        3 => OpeningSpec { id: "mecha", label: "Mecha", duration_ms: 600 }
+        4 => OpeningSpec { id: "shatter", label: "Shatter", duration_ms: 600 }
+        5 => OpeningSpec { id: "gravity", label: "Gravity", duration_ms: 620 }
+        6 => OpeningSpec { id: "railgun", label: "Railgun", duration_ms: 560 }
+        7 => OpeningSpec { id: "katana", label: "Katana", duration_ms: 560 }
+        8 => OpeningSpec { id: "iris", label: "Iris", duration_ms: 580 }
+        9 => OpeningSpec { id: "drop", label: "Drop", duration_ms: 540 }
+        _ => OpeningSpec { id: "arcane", label: "Arcane", duration_ms: osk.summon.SUMMON_DURATION_MS }
+    }
+}
+
+pub fn index_by_name(raw: str) -> Option<u64> {
+    let s = raw.trim().lower()
+    if s == "arcane" || s == "0" { return .Some(0) }
+    if s == "clockwork" || s == "chronos" || s == "1" { return .Some(1) }
+    if s == "anvil" || s == "forge" || s == "2" { return .Some(2) }
+    if s == "mecha" || s == "armor" || s == "3" { return .Some(3) }
+    if s == "shatter" || s == "orbital" || s == "4" { return .Some(4) }
+    if s == "gravity" || s == "singularity" || s == "5" { return .Some(5) }
+    if s == "railgun" || s == "6" { return .Some(6) }
+    if s == "katana" || s == "slash" || s == "7" { return .Some(7) }
+    if s == "iris" || s == "vault" || s == "8" { return .Some(8) }
+    if s == "drop" || s == "kinetic" || s == "9" { return .Some(9) }
+    .None
+}
+
+pub fn is_custom(idx: u64) -> bool {
+    idx >= 1 && idx < OPENING_COUNT
+}
+
+pub fn duration_ms(idx: u64) -> u64 {
+    spec_at(idx).duration_ms
+}
+
+pub fn progress(idx: u64, elapsed_ms: u64) -> f64 {
+    if !is_custom(idx) {
+        return osk.summon.progress(elapsed_ms)
+    }
+    let dur = duration_ms(idx).to_f64().max(1.0)
+    let u = (elapsed_ms.to_f64() / dur).clamp(0.0, 1.0)
+    0.025 + 0.975 * u
+}
+
+// ---------- Math & Geometry Helpers ----------
+
+priv const PI: f64 = 3.141592653589793
+priv const TAU: f64 = 6.283185307179586
+
+priv fn fcos(a: f64) -> f64 { std.f32.cos(a.to_f32()).to_f64() }
+priv fn fsin(a: f64) -> f64 { std.f32.sin(a.to_f32()).to_f64() }
+
+priv fn ease_out_cubic(u: f64) -> f64 {
+    let c = 1.0 - u.clamp(0.0, 1.0)
+    1.0 - c * c * c
+}
+
+priv fn ease_out_quad(u: f64) -> f64 {
+    let c = 1.0 - u.clamp(0.0, 1.0)
+    1.0 - c * c
+}
+
+priv fn ease_in_cubic(u: f64) -> f64 {
+    let c = u.clamp(0.0, 1.0)
+    c * c * c
+}
+
+priv fn ease_in_quad(u: f64) -> f64 {
+    let c = u.clamp(0.0, 1.0)
+    c * c
+}
+
+priv fn ease_out_back(u: f64, overshoot: f64) -> f64 {
+    let x = u.clamp(0.0, 1.0) - 1.0
+    1.0 + (overshoot + 1.0) * x * x * x + overshoot * x * x
+}
+
+// Damped physical impulse recoil (peaks sharply, rebounds once, settles cleanly to 0)
+priv fn impulse_recoil(t: f64, impact: f64, span: f64) -> f64 {
+    let dt = t - impact
+    if dt <= 0.0 || dt >= span { return 0.0 }
+    let u = dt / span
+    let env = (1.0 - u) * (1.0 - u)
+    fsin(u * PI * 2.2) * env
+}
+
+priv fn lerp(a: f64, b: f64, u: f64) -> f64 {
+    a + (b - a) * u.clamp(0.0, 1.0)
+}
+
+priv fn rgba(v: u32, a: f64) -> u32 {
+    osk.platform.rgba(v, a)
+}
+
+priv fn draw_star4(g: osk.gfx.Canvas, cx: f64, cy: f64, rx: f64, ry: f64, waist: f64, col: u32) needs { osk.platform.Native } {
+    if rx <= 0.5 || ry <= 0.5 || (col & 0xFF) == 0 { return }
+    let pts: [f64; 16] = [
+        cx - rx, cy, cx - waist, cy - waist, cx, cy - ry, cx + waist, cy - waist,
+        cx + rx, cy, cx + waist, cy + waist, cx, cy + ry, cx - waist, cy + waist,
+    ]
+    g.polyline(pts, 0.0, 0, col, true)
+}
+
+priv fn draw_gear(
+    g: osk.gfx.Canvas,
+    cx: f64,
+    cy: f64,
+    r_outer: f64,
+    teeth: u64,
+    rot: f64,
+    fill_rgb: u32,
+    edge_rgb: u32,
+    glow_rgb: u32,
+    alpha: f64,
+) needs { osk.platform.Native } {
+    if alpha <= 0.01 || r_outer <= 3.0 { return }
+    let r_root = r_outer * 0.84
+    let r_inner = r_outer * 0.64
+    let r_hub = r_outer * 0.24
+    g.save()
+    g.translate(cx, cy)
+    g.rotate(rot)
+
+    g.arc(0.0, 0.0, r_root, 0.0, TAU, 7.5, rgba(glow_rgb, 0.16 * alpha))
+
+    let pts = Vec.with_capacity<f64>(teeth * 8)
+    let step = TAU / teeth.to_f64()
+    for i in 0..teeth {
+        let base = i.to_f64() * step
+        let a0 = base
+        let a1 = base + step * 0.18
+        let a2 = base + step * 0.48
+        let a3 = base + step * 0.66
+        pts.push(r_root * fcos(a0)); pts.push(r_root * fsin(a0))
+        pts.push(r_outer * fcos(a1)); pts.push(r_outer * fsin(a1))
+        pts.push(r_outer * fcos(a2)); pts.push(r_outer * fsin(a2))
+        pts.push(r_root * fcos(a3)); pts.push(r_root * fsin(a3))
+    }
+    g.polyline(pts.view_of(), 1.6, rgba(edge_rgb, 0.92 * alpha), rgba(fill_rgb, 0.72 * alpha), true)
+
+    g.arc(0.0, 0.0, r_inner, 0.0, TAU, 2.2, rgba(edge_rgb, 0.75 * alpha))
+    g.circle(0.0, 0.0, r_inner - 1.5, rgba(0x0b0e14, 0.48 * alpha))
+    let spokes: u64 = if teeth >= 14 { 6 } else { 4 }
+    for s in 0..spokes {
+        let a = s.to_f64() * TAU / spokes.to_f64()
+        g.line(r_hub * fcos(a), r_hub * fsin(a), r_inner * fcos(a), r_inner * fsin(a), 3.6, rgba(edge_rgb, 0.85 * alpha))
+        g.line(r_hub * fcos(a), r_hub * fsin(a), r_inner * fcos(a), r_inner * fsin(a), 1.3, rgba(0xFFFFFF, 0.45 * alpha))
+    }
+
+    g.circle(0.0, 0.0, r_hub, rgba(fill_rgb, 0.92 * alpha))
+    g.arc(0.0, 0.0, r_hub, 0.0, TAU, 1.8, rgba(edge_rgb, alpha))
+    g.circle(0.0, 0.0, r_hub * 0.42, rgba(0xFFFFFF, 0.85 * alpha))
+    g.restore()
+}
+
+priv fn draw_jagged_bolt(
+    g: osk.gfx.Canvas,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    segs: u64,
+    amp: f64,
+    seed: u64,
+    glow_col: u32,
+    core_col: u32,
+    width: f64,
+    alpha: f64,
+) needs { osk.platform.Native } {
+    if alpha <= 0.01 || segs < 2 { return }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt().max(1.0)
+    let nx = -dy / len
+    let ny = dx / len
+    let pts = Vec.with_capacity<f64>((segs + 1) * 2)
+    pts.push(x0); pts.push(y0)
+    for i in 1..segs {
+        let u = i.to_f64() / segs.to_f64()
+        let h = (((i * 29 + seed * 17) % 19).to_f64() / 9.0) - 1.0
+        let env = 1.0 - (2.0 * u - 1.0).abs()
+        let off = h * amp * (0.45 + 0.55 * env)
+        pts.push(x0 + dx * u + nx * off)
+        pts.push(y0 + dy * u + ny * off)
+    }
+    pts.push(x1); pts.push(y1)
+    let pv = pts.view_of()
+    g.polyline(pv, width * 4.5, rgba(glow_col, 0.22 * alpha), 0, false)
+    g.polyline(pv, width * 2.0, rgba(glow_col, 0.55 * alpha), 0, false)
+    g.polyline(pv, width, rgba(core_col, 0.96 * alpha), 0, false)
+}
+
+// ---------- Case Transform & Recoil ----------
+
+@derive(Copy)
+pub struct OpeningCase {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub alpha: f64
+    pub board_dx: f64
+    pub board_dy: f64
+    pub use_clip: bool
+    pub clip_x: f64
+    pub clip_y: f64
+    pub clip_w: f64
+    pub clip_h: f64
+}
+
+pub fn opening_case(idx: u64, w: f64, h: f64, t: f64) -> OpeningCase {
+    let full = OpeningCase {
+        x: 0.0, y: 0.0, w, h, alpha: 1.0,
+        board_dx: 0.0, board_dy: 0.0,
+        use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+    }
+    if !is_custom(idx) { return full }
+
+    if idx == 1 {
+        let imp = 0.24
+        let rec = impulse_recoil(t, imp, 0.26)
+        let pad_x = w * 0.012 * rec
+        let pad_y = h * 0.018 * rec
+        let a = if t < imp { lerp(0.08, 0.28, t / imp) }
+            else if t < 0.62 { lerp(0.28, 1.0, ease_out_cubic((t - imp) / (0.62 - imp))) }
+            else { 1.0 }
+        return OpeningCase {
+            x: pad_x, y: pad_y, w: (w - 2.0 * pad_x).max(2.0), h: (h - 2.0 * pad_y).max(2.0),
+            alpha: a, board_dx: 0.0, board_dy: 2.5 * rec,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 2 {
+        let imp = 0.19
+        let rec = impulse_recoil(t, imp, 0.30)
+        let bdy = 7.5 * rec
+        let sq = 0.018 * rec
+        let a = if t < imp { lerp(0.06, 0.24, t / imp) }
+            else if t < 0.56 { lerp(0.24, 1.0, ease_out_cubic((t - imp) / (0.56 - imp))) }
+            else { 1.0 }
+        return OpeningCase {
+            x: -w * sq, y: h * sq, w: (w * (1.0 + 2.0 * sq)).max(2.0), h: (h * (1.0 - 2.0 * sq)).max(2.0),
+            alpha: a, board_dx: 0.0, board_dy: bdy,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 3 {
+        let rec = impulse_recoil(t, 0.32, 0.24)
+        let a = ease_out_cubic((t / 0.16).clamp(0.0, 1.0))
+        return OpeningCase {
+            x: 0.0, y: 0.0, w, h, alpha: lerp(0.35, 1.0, a),
+            board_dx: 0.0, board_dy: 3.5 * rec,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 4 {
+        let imp = 0.22
+        let rec = impulse_recoil(t, imp, 0.28)
+        let a = if t < imp { lerp(0.04, 0.16, t / imp) }
+            else if t < 0.58 { lerp(0.16, 1.0, ease_out_cubic((t - imp) / (0.58 - imp))) }
+            else { 1.0 }
+        let exp = 0.015 * rec
+        return OpeningCase {
+            x: -w * exp, y: -h * exp, w: (w * (1.0 + 2.0 * exp)).max(2.0), h: (h * (1.0 + 2.0 * exp)).max(2.0),
+            alpha: a, board_dx: 0.0, board_dy: 0.0,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 5 {
+        let imp = 0.24
+        let pinch = if t < imp { lerp(0.02, 0.075, ease_in_quad(t / imp)) }
+            else { -0.025 * impulse_recoil(t, imp, 0.34) }
+        let a = if t < imp { lerp(0.05, 0.22, t / imp) }
+            else if t < 0.60 { lerp(0.22, 1.0, ease_out_cubic((t - imp) / (0.60 - imp))) }
+            else { 1.0 }
+        let dx = w * pinch
+        let dy = h * pinch * 1.4
+        return OpeningCase {
+            x: dx, y: dy, w: (w - 2.0 * dx).max(2.0), h: (h - 2.0 * dy).max(2.0),
+            alpha: a, board_dx: 0.0, board_dy: 0.0,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 6 {
+        let kick = impulse_recoil(t, 0.44, 0.28) * 6.5 - impulse_recoil(t, 0.16, 0.16) * 3.0
+        let a = if t < 0.16 { lerp(0.18, 0.45, t / 0.16) }
+            else if t < 0.48 { lerp(0.45, 1.0, ease_out_cubic((t - 0.16) / 0.32)) }
+            else { 1.0 }
+        return OpeningCase {
+            x: 0.0, y: 0.0, w, h, alpha: a,
+            board_dx: kick, board_dy: 0.0,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 7 {
+        let imp = 0.24
+        let rec = impulse_recoil(t, imp, 0.26)
+        let a = if t < imp { lerp(0.08, 0.26, t / imp) }
+            else if t < 0.56 { lerp(0.26, 1.0, ease_out_cubic((t - imp) / (0.56 - imp))) }
+            else { 1.0 }
+        return OpeningCase {
+            x: 0.0, y: 0.0, w, h, alpha: a,
+            board_dx: 3.5 * rec, board_dy: -2.5 * rec,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    if idx == 8 {
+        let imp = 0.15
+        let rec = impulse_recoil(t, imp, 0.25)
+        let a = ease_out_cubic((t / 0.22).clamp(0.0, 1.0))
+        return OpeningCase {
+            x: 0.0, y: 0.0, w, h, alpha: lerp(0.40, 1.0, a),
+            board_dx: 0.0, board_dy: 2.0 * rec,
+            use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+        }
+    }
+
+    // 9 · Drop
+    let land = 0.15
+    let bdy = if t < land { lerp(-24.0, 0.0, ease_in_quad(t / land)) }
+        else { 5.5 * impulse_recoil(t, land, 0.24) }
+    let a = ease_out_cubic((t / 0.12).clamp(0.0, 1.0))
+    OpeningCase {
+        x: 0.0, y: 0.0, w, h, alpha: lerp(0.30, 1.0, a),
+        board_dx: 0.0, board_dy: bdy,
+        use_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: w, clip_h: h,
+    }
+}
+
+pub fn opening_controls_alpha(idx: u64, t: f64) -> f64 {
+    if !is_custom(idx) { return 1.0 }
+    match idx {
+        1 => ease_out_cubic(((t - 0.56) / 0.28).clamp(0.0, 1.0))
+        2 => ease_out_cubic(((t - 0.52) / 0.28).clamp(0.0, 1.0))
+        3 => ease_out_cubic(((t - 0.48) / 0.28).clamp(0.0, 1.0))
+        4 => ease_out_cubic(((t - 0.56) / 0.28).clamp(0.0, 1.0))
+        5 => ease_out_cubic(((t - 0.56) / 0.28).clamp(0.0, 1.0))
+        6 => ease_out_cubic(((t - 0.50) / 0.28).clamp(0.0, 1.0))
+        7 => ease_out_cubic(((t - 0.52) / 0.28).clamp(0.0, 1.0))
+        8 => ease_out_cubic(((t - 0.50) / 0.28).clamp(0.0, 1.0))
+        9 => ease_out_cubic(((t - 0.48) / 0.28).clamp(0.0, 1.0))
+        _ => 1.0
+    }
+}
+
+// ---------- Per-Key Physics & Pose ----------
+
+@derive(Copy)
+pub struct OpeningKeyPose {
+    pub alpha: f64
+    pub leg_alpha: f64
+    pub fill_alpha: f64
+    pub dx: f64
+    pub dy: f64
+    pub scale_x: f64
+    pub scale_y: f64
+    pub rot: f64
+    pub accent_flash: f64
+    pub flash_rgb: u32
+}
+
+pub fn opening_key_pose(idx: u64, w: f64, h: f64, cell: osk.geometry.KeyCell, t: f64) -> OpeningKeyPose {
+    let rest = OpeningKeyPose {
+        alpha: 1.0, leg_alpha: 1.0, fill_alpha: 1.0,
+        dx: 0.0, dy: 0.0, scale_x: 1.0, scale_y: 1.0, rot: 0.0,
+        accent_flash: 0.0, flash_rgb: 0,
+    }
+    if !is_custom(idx) { return rest }
+    let hidden = OpeningKeyPose {
+        alpha: 0.0, leg_alpha: 0.0, fill_alpha: 0.0,
+        dx: 0.0, dy: 0.0, scale_x: 0.85, scale_y: 0.85, rot: 0.0,
+        accent_flash: 0.0, flash_rgb: 0,
+    }
+
+    let kcx = cell.rect.x + cell.rect.w * 0.5
+    let kcy = cell.rect.y + cell.rect.h * 0.5
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let nx = (kcx / w.max(1.0)).clamp(0.0, 1.0)
+    let ny = (kcy / h.max(1.0)).clamp(0.0, 1.0)
+    let rd = osk.summon.radial_distance(w, h, cell.rect)
+    let sign = if (cell.id + cell.row) % 2 == 0 { 1.0 } else { -1.0 }
+
+    if idx == 1 {
+        let angle = (((kcx - cx) * 0.012 + (kcy - cy) * 0.015).abs() % 1.0)
+        let arrive = 0.21 + 0.34 * rd + 0.06 * angle
+        let kt = (t - arrive) / 0.34
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.28).clamp(0.0, 1.0))
+        let sc = if kt < 0.42 { lerp(1.24, 0.94, ease_in_quad(kt / 0.42)) }
+            else { lerp(0.94, 1.0, ease_out_back((kt - 0.42) / 0.58, 1.8)) }
+        let rot = sign * 0.22 * (1.0 - ease_out_cubic((kt / 0.55).clamp(0.0, 1.0)))
+        let flash = if kt < 0.42 { kt / 0.42 * 0.5 }
+            else { 1.0 - ease_out_cubic((kt - 0.42) / 0.58) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.14) / 0.32).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx: 0.0, dy: -6.0 * (1.0 - ease_out_cubic((kt / 0.45).clamp(0.0, 1.0))),
+            scale_x: sc, scale_y: sc, rot,
+            accent_flash: flash * 0.90, flash_rgb: 0xffd27a,
+        }
+    }
+
+    if idx == 2 {
+        let arrive = 0.18 + 0.38 * rd
+        let kt = (t - arrive) / 0.36
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.22).clamp(0.0, 1.0))
+        let dy = if kt < 0.34 { lerp(-18.0, 3.5, ease_in_quad(kt / 0.34)) }
+            else { lerp(3.5, 0.0, ease_out_cubic((kt - 0.34) / 0.66)) }
+        let sx = if kt < 0.34 { lerp(0.88, 1.12, ease_in_quad(kt / 0.34)) }
+            else { lerp(1.12, 1.0, ease_out_cubic((kt - 0.34) / 0.66)) }
+        let sy = if kt < 0.34 { lerp(1.16, 0.86, ease_in_quad(kt / 0.34)) }
+            else { lerp(0.86, 1.0, ease_out_cubic((kt - 0.34) / 0.66)) }
+        let flash = if kt < 0.34 { 0.35 + 0.65 * (kt / 0.34) }
+            else { 1.0 - ease_out_cubic((kt - 0.34) / 0.66) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.12) / 0.34).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx: 0.0, dy, scale_x: sx, scale_y: sy, rot: 0.0,
+            accent_flash: flash * 0.95, flash_rgb: 0xff9b42,
+        }
+    }
+
+    if idx == 3 {
+        let arrive = 0.16 + 0.26 * rd + 0.12 * ny
+        let kt = (t - arrive) / 0.36
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.24).clamp(0.0, 1.0))
+        let dy = if kt < 0.44 { lerp(-15.0, 2.8, ease_in_quad(kt / 0.44)) }
+            else { lerp(2.8, 0.0, ease_out_cubic((kt - 0.44) / 0.56)) }
+        let sc = if kt < 0.44 { lerp(0.92, 1.04, kt / 0.44) }
+            else { lerp(1.04, 1.0, (kt - 0.44) / 0.56) }
+        let flash = if kt < 0.44 { (kt / 0.44) * 0.45 }
+            else { 1.0 - ease_out_cubic((kt - 0.44) / 0.56) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.18) / 0.30).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx: 0.0, dy, scale_x: sc, scale_y: sc, rot: 0.0,
+            accent_flash: flash * 0.88, flash_rgb: 0,
+        }
+    }
+
+    if idx == 4 {
+        let arrive = 0.20 + 0.36 * rd
+        let kt = (t - arrive) / 0.38
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.26).clamp(0.0, 1.0))
+        let ux = (kcx - cx) / w.max(1.0)
+        let uy = (kcy - cy) / h.max(1.0)
+        let flight = 1.0 - ease_out_back(kt, 1.1)
+        let dx = -ux * 42.0 * flight
+        let dy = -uy * 26.0 * flight
+        let sc = if kt < 0.46 { lerp(0.42, 1.08, ease_out_cubic(kt / 0.46)) }
+            else { lerp(1.08, 1.0, (kt - 0.46) / 0.54) }
+        let rot = sign * 0.36 * (1.0 - ease_out_cubic((kt / 0.65).clamp(0.0, 1.0)))
+        let flash = if kt < 0.24 { kt / 0.24 } else { 1.0 - ease_out_cubic((kt - 0.24) / 0.76) }
+        let tint = if cell.id % 2 == 0 { 0x6bf5ff } else { 0xe58cff }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.14) / 0.34).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx, dy, scale_x: sc, scale_y: sc, rot,
+            accent_flash: flash * 0.92, flash_rgb: tint,
+        }
+    }
+
+    if idx == 5 {
+        let imp = 0.24
+        let vx = kcx - cx
+        let vy = kcy - cy
+        if t < imp {
+            let u = t / imp
+            let pull = lerp(0.18, 0.44, ease_in_quad(u))
+            let a = lerp(0.0, 0.42, u) * (1.0 - 0.5 * rd)
+            let sc = lerp(0.86, 0.58, ease_in_quad(u))
+            return OpeningKeyPose {
+                alpha: a, leg_alpha: 0.0, fill_alpha: 0.75,
+                dx: -vx * pull, dy: -vy * pull,
+                scale_x: sc, scale_y: sc, rot: sign * 0.14 * u,
+                accent_flash: u * 0.55, flash_rgb: 0,
+            }
+        }
+        let arrive = imp + 0.22 * rd
+        let kt = (t - arrive) / 0.46
+        if kt <= 0.0 {
+            return OpeningKeyPose {
+                alpha: 0.40, leg_alpha: 0.0, fill_alpha: 0.75,
+                dx: -vx * 0.44, dy: -vy * 0.44,
+                scale_x: 0.58, scale_y: 0.58, rot: sign * 0.14,
+                accent_flash: 0.65, flash_rgb: 0,
+            }
+        }
+        if kt >= 1.0 { return rest }
+        let disp = if kt < 0.46 { lerp(-0.44, 0.08, ease_out_cubic(kt / 0.46)) }
+            else { lerp(0.08, 0.0, ease_out_quad((kt - 0.46) / 0.54)) }
+        let sc = if kt < 0.46 { lerp(0.58, 1.09, ease_out_cubic(kt / 0.46)) }
+            else { lerp(1.09, 1.0, (kt - 0.46) / 0.54) }
+        let rot = sign * 0.14 * (1.0 - ease_out_cubic((kt / 0.55).clamp(0.0, 1.0)))
+        let flash = 1.0 - ease_out_cubic(kt)
+        return OpeningKeyPose {
+            alpha: lerp(0.40, 1.0, ease_out_cubic((kt / 0.25).clamp(0.0, 1.0))),
+            leg_alpha: ease_out_cubic(((kt - 0.14) / 0.30).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx: vx * disp, dy: vy * disp,
+            scale_x: sc, scale_y: sc, rot,
+            accent_flash: flash * 0.95, flash_rgb: 0,
+        }
+    }
+
+    if idx == 6 {
+        let slug_arrive = 0.15 + 0.28 * nx + 0.09 * (ny - 0.5).abs() * 2.0
+        let kt = (t - slug_arrive) / 0.38
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.20).clamp(0.0, 1.0))
+        let ydir = if kcy < cy { -1.0 } else { 1.0 }
+        let dx = if kt < 0.42 { lerp(-20.0, 3.8, ease_out_cubic(kt / 0.42)) }
+            else { lerp(3.8, 0.0, (kt - 0.42) / 0.58) }
+        let dy = ydir * 12.0 * (1.0 - ease_out_cubic((kt / 0.55).clamp(0.0, 1.0)))
+        let sx = if kt < 0.36 { lerp(1.26, 0.95, ease_out_cubic(kt / 0.36)) }
+            else { lerp(0.95, 1.0, (kt - 0.36) / 0.64) }
+        let sy = if kt < 0.36 { lerp(0.76, 1.04, ease_out_cubic(kt / 0.36)) }
+            else { lerp(1.04, 1.0, (kt - 0.36) / 0.64) }
+        let flash = if kt < 0.18 { kt / 0.18 } else { 1.0 - ease_out_cubic((kt - 0.18) / 0.82) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.12) / 0.30).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx, dy, scale_x: sx, scale_y: sy, rot: 0.0,
+            accent_flash: flash * 0.95, flash_rgb: 0x7ef3ff,
+        }
+    }
+
+    if idx == 7 {
+        let d1 = (nx - ny).abs()
+        let d2 = (nx + ny - 1.0).abs()
+        let near = if d1 < d2 { d1 } else { d2 }
+        let arrive = 0.18 + 0.32 * near
+        let kt = (t - arrive) / 0.38
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.22).clamp(0.0, 1.0))
+        let shear = 1.0 - ease_out_back(kt, 1.3)
+        let sdir = if d1 < d2 { 1.0 } else { -1.0 }
+        let side = if kcy < cy { -1.0 } else { 1.0 }
+        let dx = 22.0 * sdir * side * shear
+        let dy = 10.0 * side * shear
+        let sc = if kt < 0.44 { lerp(0.74, 1.05, ease_out_cubic(kt / 0.44)) }
+            else { lerp(1.05, 1.0, (kt - 0.44) / 0.56) }
+        let flash = if kt < 0.20 { kt / 0.20 } else { 1.0 - ease_out_cubic((kt - 0.20) / 0.80) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.10) / 0.30).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx, dy, scale_x: sc, scale_y: sc,
+            rot: 0.16 * sdir * shear,
+            accent_flash: flash * 0.92, flash_rgb: 0,
+        }
+    }
+
+    if idx == 8 {
+        let arrive = 0.16 + 0.36 * rd
+        let kt = (t - arrive) / 0.38
+        if kt <= 0.0 { return hidden }
+        if kt >= 1.0 { return rest }
+        let alpha = ease_out_cubic((kt / 0.26).clamp(0.0, 1.0))
+        let sc = if kt < 0.48 { lerp(0.58, 1.06, ease_out_cubic(kt / 0.48)) }
+            else { lerp(1.06, 1.0, (kt - 0.48) / 0.52) }
+        let rot = -0.20 * (1.0 - ease_out_cubic((kt / 0.62).clamp(0.0, 1.0)))
+        let flash = if kt < 0.24 { kt / 0.24 } else { 1.0 - ease_out_cubic((kt - 0.24) / 0.76) }
+        return OpeningKeyPose {
+            alpha, leg_alpha: ease_out_cubic(((kt - 0.12) / 0.30).clamp(0.0, 1.0)),
+            fill_alpha: 1.0, dx: 0.0, dy: 0.0, scale_x: sc, scale_y: sc, rot,
+            accent_flash: flash * 0.85, flash_rgb: 0,
+        }
+    }
+
+    // 9 · Drop
+    let arrive = 0.12 + 0.26 * ny + 0.14 * ((nx - 0.5).abs() * 2.0)
+    let kt = (t - arrive) / 0.42
+    if kt <= 0.0 { return hidden }
+    if kt >= 1.0 { return rest }
+    let hit = 0.38
+    if kt < hit {
+        let u = kt / hit
+        let g_u = ease_in_quad(u)
+        return OpeningKeyPose {
+            alpha: ease_out_cubic((u / 0.35).clamp(0.0, 1.0)),
+            leg_alpha: ease_out_cubic((u / 0.45).clamp(0.0, 1.0)),
+            fill_alpha: 1.0,
+            dx: 0.0, dy: lerp(-32.0, 0.0, g_u),
+            scale_x: lerp(1.22, 1.0, g_u), scale_y: lerp(1.26, 1.0, g_u),
+            rot: sign * 0.15 * (1.0 - g_u),
+            accent_flash: 0.0, flash_rgb: 0,
+        }
+    }
+    let ru = (kt - hit) / (1.0 - hit)
+    let squash = if ru < 0.25 { ease_out_quad(ru / 0.25) }
+        else { 1.0 - ease_out_cubic((ru - 0.25) / 0.75) }
+    let dy = 3.2 * squash - 1.2 * (if ru > 0.25 && ru < 0.65 { fsin(((ru - 0.25) / 0.40) * PI) } else { 0.0 })
+    let sx = 1.0 + 0.11 * squash
+    let sy = 1.0 - 0.13 * squash
+    let flash = 1.0 - ease_out_cubic(ru)
+    OpeningKeyPose {
+        alpha: 1.0, leg_alpha: 1.0, fill_alpha: 1.0,
+        dx: 0.0, dy, scale_x: sx, scale_y: sy, rot: 0.0,
+        accent_flash: flash * 0.88, flash_rgb: 0,
+    }
+}
+
+// ---------- Underlay (Beneath Keys, Above Case) ----------
+
+pub fn draw_opening_underlay(
+    g: osk.gfx.Canvas,
+    idx: u64,
+    w: f64,
+    h: f64,
+    r_case: f64,
+    t: f64,
+    theme: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    if !is_custom(idx) || t <= 0.0 || t >= 1.0 { return }
+    let cx = w * 0.5
+    let cy = h * 0.5
+
+    if idx == 2 {
+        let ct = t - 0.18
+        if ct <= 0.0 || ct >= 0.72 { return }
+        let u = ct / 0.72
+        let reach = ease_out_cubic((u / 0.35).clamp(0.0, 1.0))
+        let op = if u < 0.16 { u / 0.16 } else { 1.0 - ease_out_cubic((u - 0.16) / 0.84) }
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+        for i in 0..8u64 {
+            let a = i.to_f64() * (TAU / 8.0) + 0.28
+            let ex = cx + w * 0.58 * reach * fcos(a)
+            let ey = cy + h * 0.68 * reach * fsin(a)
+            draw_jagged_bolt(g, cx, cy, ex, ey, 6, 12.0, i + 3, 0xff7b29, 0xfff0c2, 1.6, op)
+        }
+        g.reset_clip()
+        return
+    }
+
+    if idx == 3 {
+        let pt = t - 0.14
+        if pt <= 0.0 || pt >= 0.68 { return }
+        let u = pt / 0.68
+        let reach = ease_out_cubic((u / 0.45).clamp(0.0, 1.0))
+        let op = if u < 0.20 { u / 0.20 } else { 1.0 - ease_out_cubic((u - 0.20) / 0.80) }
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+        for r in 0..4u64 {
+            let y = h * (0.24 + 0.18 * r.to_f64())
+            let half = w * 0.48 * reach
+            g.line(cx - half, y, cx + half, y, 4.0, rgba(theme.accent, 0.18 * op))
+            g.line(cx - half, y, cx + half, y, 1.2, rgba(0xFFFFFF, 0.55 * op))
+        }
+        g.reset_clip()
+        return
+    }
+
+    if idx == 6 {
+        if t >= 0.86 { return }
+        let op = if t < 0.14 { t / 0.14 }
+            else if t < 0.46 { 1.0 }
+            else { 1.0 - ease_out_cubic((t - 0.46) / 0.40) }
+        let y1 = cy - h * 0.22
+        let y2 = cy + h * 0.22
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+        g.line(0.0, y1, w, y1, 6.0, rgba(theme.accent, 0.20 * op))
+        g.line(0.0, y1, w, y1, 1.5, rgba(0x9ff6ff, 0.75 * op))
+        g.line(0.0, y2, w, y2, 6.0, rgba(theme.accent, 0.20 * op))
+        g.line(0.0, y2, w, y2, 1.5, rgba(0x9ff6ff, 0.75 * op))
+        g.reset_clip()
+        return
+    }
+
+    if idx == 9 {
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+        for r in 0..5u64 {
+            let hit_t = 0.12 + 0.26 * (0.20 + 0.16 * r.to_f64()) + 0.16
+            let dt = t - hit_t
+            if dt <= 0.0 || dt >= 0.28 { continue }
+            let u = dt / 0.28
+            let op = (1.0 - ease_out_cubic(u)) * 0.75
+            let y = h * (0.25 + 0.16 * r.to_f64())
+            let half = w * lerp(0.18, 0.49, ease_out_quad(u))
+            g.line(cx - half, y, cx + half, y, 5.0, rgba(theme.accent, 0.22 * op))
+            g.line(cx - half, y, cx + half, y, 1.4, rgba(0xFFFFFF, 0.70 * op))
+        }
+        g.reset_clip()
+    }
+}
+
+// ---------- Overlay (Moving Physical Pieces, Impact Bursts & Debris) ----------
+
+pub fn draw_opening_overlay(
+    g: osk.gfx.Canvas,
+    idx: u64,
+    w: f64,
+    h: f64,
+    r_case: f64,
+    t: f64,
+    theme: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    if !is_custom(idx) || t <= 0.0 || t >= 1.0 { return }
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let d = if w < h { w } else { h }
+    let light = osk.theme.mix_rgb(theme.accent, 0xFFFFFF, 0.65)
+    let brass = osk.theme.mix_rgb(theme.accent, 0xffd27a, 0.65)
+
+    // 1 · Clockwork
+    if idx == 1 {
+        let imp = 0.24
+        if t < 0.74 {
+            let gear_op = if t < 0.12 { ease_out_cubic(t / 0.12) }
+                else if t < 0.44 { 1.0 }
+                else { 1.0 - ease_out_cubic((t - 0.44) / 0.30) }
+            let spin = if t < imp { lerp(-2.2, 0.0, ease_out_quad(t / imp)) }
+                else { -0.14 * impulse_recoil(t, imp, 0.26) + 0.35 * ease_in_quad((t - imp) / 0.50) }
+            let sc = if t < 0.14 { lerp(0.35, 1.02, ease_out_cubic(t / 0.14)) }
+                else if t < imp { lerp(1.02, 0.96, (t - 0.14) / (imp - 0.14)) }
+                else if t < 0.44 { lerp(0.96, 1.04, ease_out_cubic((t - imp) / (0.44 - imp))) }
+                else { lerp(1.04, 1.24, (t - 0.44) / 0.30) }
+
+            let r_main = d * 0.40 * sc
+            let r_pin = d * 0.24 * sc
+            let sep = r_main * 0.93 + r_pin * 0.93
+            let dark_metal = osk.theme.mix_rgb(theme.case_bg, 0x181c26, 0.55)
+
+            g.clip_round_rect(0.0, 0.0, w, h, r_case)
+            draw_gear(g, cx - sep, cy + d * 0.06, r_pin, 10, -spin * 1.8 + 0.32, dark_metal, brass, theme.accent, gear_op * 0.92)
+            draw_gear(g, cx + sep, cy - d * 0.06, r_pin, 10, -spin * 1.8 + 0.10, dark_metal, brass, theme.accent, gear_op * 0.92)
+            draw_gear(g, cx, cy, r_main, 18, spin, dark_metal, brass, theme.accent, gear_op)
+
+            let dial_r = r_main * 1.18
+            g.arc(cx, cy, dial_r, 0.0, TAU, 1.3, rgba(brass, 0.55 * gear_op))
+            for i in 0..24u64 {
+                let a = i.to_f64() * (TAU / 24.0)
+                let tick = if i % 6 == 0 { 9.0 } else { 4.5 }
+                g.line(cx + (dial_r - tick) * fcos(a), cy + (dial_r - tick) * fsin(a),
+                    cx + dial_r * fcos(a), cy + dial_r * fsin(a), 1.4, rgba(light, 0.72 * gear_op))
+            }
+            let hand_a = if t < imp { lerp(-PI * 1.6, -PI * 0.5, ease_out_cubic(t / imp)) }
+                else { -PI * 0.5 - 0.18 * impulse_recoil(t, imp, 0.24) }
+            g.line(cx, cy, cx + r_main * 0.85 * fcos(hand_a), cy + r_main * 0.85 * fsin(hand_a), 2.6, rgba(0xFFFFFF, gear_op))
+            g.line(cx, cy, cx - r_main * 0.62 * fcos(hand_a), cy - r_main * 0.62 * fsin(hand_a), 2.0, rgba(brass, gear_op))
+
+            let st = t - imp
+            if st > 0.0 && st < 0.50 {
+                let su = st / 0.50
+                let rr = (w * w + h * h).sqrt() * 0.54 * ease_out_quad(su)
+                let sop = if su < 0.12 { su / 0.12 } else { 1.0 - ease_out_cubic((su - 0.12) / 0.88) }
+                g.arc(cx, cy, rr, 0.0, TAU, 10.0, rgba(brass, 0.18 * sop))
+                g.arc(cx, cy, rr, 0.0, TAU, 2.0, rgba(0xFFFFFF, 0.90 * sop))
+                for i in 0..28u64 {
+                    let a = i.to_f64() * 2.399963 + 0.5
+                    let base_d = 0.20 + 0.30 * (((i * 13) % 17).to_f64() / 17.0)
+                    let dist = base_d * lerp(0.45, 1.22, ease_out_cubic(su))
+                    let x = cx + w * dist * fcos(a)
+                    let y = cy + h * dist * fsin(a)
+                    g.line(cx + (x - cx) * 0.90, cy + (y - cy) * 0.90, x, y, 1.7, rgba(brass, sop * 0.92))
+                }
+            }
+            g.reset_clip()
+        }
+        return
+    }
+
+    // 2 · Anvil
+    if idx == 2 {
+        let imp = 0.19
+        let molten = 0xff8a2b
+        let hot = 0xfff3c4
+
+        if t < imp + 0.16 {
+            let u = (t / imp).clamp(0.0, 1.0)
+            let drop_y = if t < imp { lerp(-h * 0.35, cy, ease_in_cubic(u)) }
+                else { cy + 5.0 * impulse_recoil(t, imp, 0.16) }
+            let hop = if t < imp { ease_out_cubic((u / 0.40).clamp(0.0, 1.0)) }
+                else { 1.0 - ease_out_cubic((t - imp) / 0.16) }
+            let hw = w * 0.16
+            let hh = d * 0.26
+            let wedge: [f64; 10] = [
+                cx - hw, drop_y - hh,
+                cx + hw, drop_y - hh,
+                cx + hw * 0.72, drop_y - hh * 0.18,
+                cx, drop_y + 10.0,
+                cx - hw * 0.72, drop_y - hh * 0.18,
+            ]
+            g.polyline(wedge, 2.2, rgba(hot, hop), rgba(0x1f1410, 0.85 * hop), true)
+            g.line(cx - hw * 0.70, drop_y - hh * 0.18, cx + hw * 0.70, drop_y - hh * 0.18, 2.5, rgba(molten, hop))
+            if t < imp {
+                g.line(cx - hw * 0.5, drop_y - hh - 42.0, cx - hw * 0.5, drop_y - hh, 1.6, rgba(molten, 0.65 * u))
+                g.line(cx + hw * 0.5, drop_y - hh - 42.0, cx + hw * 0.5, drop_y - hh, 1.6, rgba(molten, 0.65 * u))
+                g.line(cx, drop_y - hh - 56.0, cx, drop_y - hh, 2.2, rgba(hot, 0.85 * u))
+            }
+        }
+
+        let st = t - imp
+        if st > 0.0 && st < 0.74 {
+            let su = st / 0.74
+            g.clip_round_rect(0.0, 0.0, w, h, r_case)
+            if st < 0.24 {
+                let fu = st / 0.24
+                let fop = if fu < 0.16 { fu / 0.16 } else { 1.0 - ease_out_cubic((fu - 0.16) / 0.84) }
+                let fw = w * lerp(0.18, 0.54, ease_out_cubic(fu))
+                let fstops: [f64; 4] = [0.0, 0.18, 0.45, 1.0]
+                let fcols: [u32; 4] = [
+                    rgba(0xFFFFFF, fop), rgba(hot, 0.85 * fop),
+                    rgba(molten, 0.45 * fop), rgba(molten, 0.0),
+                ]
+                g.elliptical_radial_stops(cx, cy, fw, h * 0.24, fstops, fcols)
+                g.line(cx - fw, cy, cx + fw, cy, 3.0, rgba(0xFFFFFF, fop))
+            }
+            let rr = (w * w + h * h).sqrt() * 0.56 * ease_out_quad((su / 0.78).clamp(0.0, 1.0))
+            let rop = 1.0 - ease_out_cubic((su / 0.82).clamp(0.0, 1.0))
+            if rop > 0.01 {
+                g.arc(cx, cy, rr, 0.0, TAU, 16.0, rgba(molten, 0.20 * rop))
+                g.arc(cx, cy, rr, 0.0, TAU, 5.0, rgba(theme.accent, 0.48 * rop))
+                g.arc(cx, cy, rr, 0.0, TAU, 2.0, rgba(hot, 0.95 * rop))
+            }
+            let eop = if su < 0.10 { su / 0.10 } else { 1.0 - ease_out_cubic((su - 0.10) / 0.90) }
+            for i in 0..44u64 {
+                let a = (i.to_f64() * 2.399963) - PI * 0.5
+                let spd = 0.40 + 0.65 * (((i * 19 + 7) % 23).to_f64() / 23.0)
+                let vx = w * 0.65 * spd * fcos(a)
+                let vy = h * 0.72 * spd * fsin(a) - h * 0.28
+                let grav = h * 1.15
+                let ex = cx + vx * su
+                let ey = cy + vy * su + 0.5 * grav * su * su
+                let su_prev = (su - 0.045).max(0.0)
+                let px = cx + vx * su_prev
+                let py = cy + vy * su_prev + 0.5 * grav * su_prev * su_prev
+                let col = if i % 3 == 0 { hot } else if i % 2 == 0 { molten } else { theme.accent }
+                g.line(px, py, ex, ey, if i % 4 == 0 { 2.4 } else { 1.6 }, rgba(col, eop * 0.92))
+            }
+            g.reset_clip()
+        }
+        return
+    }
+
+    // 3 · Mecha
+    if idx == 3 {
+        let dark_plate = osk.theme.mix_rgb(theme.case_bg, 0x0d1219, 0.65)
+        let trim = theme.accent
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < 0.72 {
+            let slide = if t < 0.15 { -0.028 * fsin((t / 0.15) * PI) }
+                else { ease_out_quad(((t - 0.15) / 0.52).clamp(0.0, 1.0)) }
+            let pop = if t < 0.56 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.56) / 0.16) }
+            let ox = cx * slide * 1.04
+            let oy = cy * slide * 1.04
+            let bev = 30.0
+
+            let tl: [f64; 10] = [
+                -ox, -oy, cx - ox, -oy, cx - ox, cy - bev - oy, cx - bev - ox, cy - oy, -ox, cy - oy,
+            ]
+            let tr: [f64; 10] = [
+                cx + ox, -oy, w + ox, -oy, w + ox, cy - oy, cx + bev + ox, cy - oy, cx + ox, cy - bev - oy,
+            ]
+            let bl: [f64; 10] = [
+                -ox, cy + oy, cx - bev - ox, cy + oy, cx - ox, cy + bev + oy, cx - ox, h + oy, -ox, h + oy,
+            ]
+            let br: [f64; 10] = [
+                cx + bev + ox, cy + oy, w + ox, cy + oy, w + ox, h + oy, cx + ox, h + oy, cx + ox, cy + bev + oy,
+            ]
+            let fill_c = rgba(dark_plate, 0.94 * pop)
+            let edge_c = rgba(trim, 0.95 * pop)
+            g.polyline(tl, 2.2, edge_c, fill_c, true)
+            g.polyline(tr, 2.2, edge_c, fill_c, true)
+            g.polyline(bl, 2.2, edge_c, fill_c, true)
+            g.polyline(br, 2.2, edge_c, fill_c, true)
+            g.line(cx - ox, cy - bev - oy, cx - bev - ox, cy - oy, 3.4, rgba(light, pop))
+            g.line(cx + ox, cy - bev - oy, cx + bev + ox, cy - oy, 3.4, rgba(light, pop))
+            g.line(cx - bev - ox, cy + oy, cx - ox, cy + bev + oy, 3.4, rgba(light, pop))
+            g.line(cx + bev + ox, cy + oy, cx + ox, cy + bev + oy, 3.4, rgba(light, pop))
+            g.line(cx - 88.0 - ox, cy - 14.0 - oy, cx - 34.0 - ox, cy - 14.0 - oy, 2.0, rgba(trim, 0.55 * pop))
+            g.line(cx + 34.0 + ox, cy - 14.0 - oy, cx + 88.0 + ox, cy - 14.0 - oy, 2.0, rgba(trim, 0.55 * pop))
+            g.line(cx - 88.0 - ox, cy + 14.0 + oy, cx - 34.0 - ox, cy + 14.0 + oy, 2.0, rgba(trim, 0.55 * pop))
+            g.line(cx + 34.0 + ox, cy + 14.0 + oy, cx + 88.0 + ox, cy + 14.0 + oy, 2.0, rgba(trim, 0.55 * pop))
+        }
+
+        if t < 0.40 {
+            let lop = if t < 0.22 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.22) / 0.18) }
+            let rot = if t < 0.14 { lerp(0.0, PI * 0.25, ease_out_cubic(t / 0.14)) } else { PI * 0.25 }
+            let rad = if t < 0.14 { 28.0 } else { lerp(28.0, 56.0, ease_out_cubic((t - 0.14) / 0.26)) }
+            let oct = [0.0f64; 16]
+            for i in 0..8u64 {
+                let a = rot + i.to_f64() * (TAU / 8.0)
+                oct[i * 2] = cx + rad * fcos(a)
+                oct[i * 2 + 1] = cy + rad * fsin(a)
+            }
+            g.polyline(oct, 2.4, rgba(light, lop), rgba(dark_plate, 0.72 * lop), true)
+            g.circle(cx, cy, rad * 0.34, rgba(trim, 0.85 * lop))
+        }
+
+        if t > 0.18 && t < 0.82 {
+            let u = ((t - 0.18) / 0.14).clamp(0.0, 1.0)
+            let inset = if t < 0.32 { lerp(-24.0, 3.0, ease_in_quad(u)) }
+                else { 3.0 - 2.0 * impulse_recoil(t, 0.32, 0.20) }
+            let cop = if t < 0.56 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.56) / 0.26) }
+            let blen = 26.0
+            let col = rgba(light, 0.95 * cop)
+            let glow = rgba(trim, 0.35 * cop)
+            g.line(inset, inset + blen, inset, inset, 5.0, glow); g.line(inset, inset, inset + blen, inset, 5.0, glow)
+            g.line(inset, inset + blen, inset, inset, 2.4, col); g.line(inset, inset, inset + blen, inset, 2.4, col)
+            g.line(w - inset - blen, inset, w - inset, inset, 5.0, glow); g.line(w - inset, inset, w - inset, inset + blen, 5.0, glow)
+            g.line(w - inset - blen, inset, w - inset, inset, 2.4, col); g.line(w - inset, inset, w - inset, inset + blen, 2.4, col)
+            g.line(inset, h - inset - blen, inset, h - inset, 5.0, glow); g.line(inset, h - inset, inset + blen, h - inset, 5.0, glow)
+            g.line(inset, h - inset - blen, inset, h - inset, 2.4, col); g.line(inset, h - inset, inset + blen, h - inset, 2.4, col)
+            g.line(w - inset - blen, h - inset, w - inset, h - inset, 5.0, glow); g.line(w - inset, h - inset, w - inset, h - inset - blen, 5.0, glow)
+            g.line(w - inset - blen, h - inset, w - inset, h - inset, 2.4, col); g.line(w - inset, h - inset, w - inset, h - inset - blen, 2.4, col)
+
+            let jt = t - 0.32
+            if jt > 0.0 && jt < 0.36 {
+                let ju = jt / 0.36
+                let jop = 1.0 - ease_out_cubic(ju)
+                let jet = lerp(18.0, w * 0.26, ease_out_cubic(ju))
+                g.line(22.0, 5.0, 22.0 + jet, 5.0, 3.2, rgba(0xFFFFFF, 0.50 * jop))
+                g.line(w - 22.0, 5.0, w - 22.0 - jet, 5.0, 3.2, rgba(0xFFFFFF, 0.50 * jop))
+                g.line(22.0, h - 5.0, 22.0 + jet, h - 5.0, 3.2, rgba(0xFFFFFF, 0.50 * jop))
+                g.line(w - 22.0, h - 5.0, w - 22.0 - jet, h - 5.0, 3.2, rgba(0xFFFFFF, 0.50 * jop))
+            }
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 4 · Shatter
+    if idx == 4 {
+        let imp = 0.22
+        let cyan = 0x5cf2ff
+        let mag = 0xe879ff
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < imp + 0.04 {
+            let u = (t / imp).clamp(0.0, 1.0)
+            let pull = lerp(1.0, 0.04, ease_in_cubic(u))
+            let op = if u < 0.22 { u / 0.22 } else { 1.0 }
+            for i in 0..24u64 {
+                let a0 = i.to_f64() * (TAU / 24.0)
+                let a = a0 + lerp(0.0, 1.65, ease_in_quad(u))
+                let r = (0.28 + 0.26 * (((i * 7) % 11).to_f64() / 11.0)) * pull
+                let sx = cx + w * r * fcos(a)
+                let sy = cy + h * r * fsin(a)
+                let sz = (12.0 + 10.0 * ((i % 3).to_f64() * 0.5)) * lerp(1.0, 0.55, u)
+                let rot = a + u * 2.4
+                let tri: [f64; 6] = [
+                    sx + sz * fcos(rot), sy + sz * fsin(rot),
+                    sx + sz * 0.55 * fcos(rot + 2.3), sy + sz * 0.55 * fsin(rot + 2.3),
+                    sx + sz * 0.55 * fcos(rot - 2.3), sy + sz * 0.55 * fsin(rot - 2.3),
+                ]
+                let col = if i % 2 == 0 { cyan } else { mag }
+                g.polyline(tri, 1.4, rgba(0xFFFFFF, 0.90 * op), rgba(col, 0.42 * op), true)
+            }
+        }
+
+        let st = t - imp
+        if st > 0.0 && st < 0.72 {
+            let su = st / 0.72
+            let rop = if su < 0.12 { su / 0.12 } else { 1.0 - ease_out_cubic((su - 0.12) / 0.88) }
+            let max_r = (w * w + h * h).sqrt() * 0.55
+            let r1 = max_r * ease_out_quad((su / 0.76).clamp(0.0, 1.0))
+            let r2 = max_r * ease_out_quad(((su - 0.05) / 0.76).clamp(0.0, 1.0))
+            g.arc(cx - 3.0, cy, r1, 0.0, TAU, 9.0, rgba(cyan, 0.22 * rop))
+            g.arc(cx - 3.0, cy, r1, 0.0, TAU, 2.0, rgba(cyan, 0.90 * rop))
+            if r2 > 2.0 {
+                g.arc(cx + 3.0, cy, r2, 0.0, TAU, 9.0, rgba(mag, 0.22 * rop))
+                g.arc(cx + 3.0, cy, r2, 0.0, TAU, 2.0, rgba(mag, 0.90 * rop))
+            }
+            if st < 0.28 {
+                let hu = st / 0.28
+                let hop = 1.0 - ease_out_cubic(hu)
+                let hr = d * lerp(0.08, 0.48, ease_out_cubic(hu))
+                let hex = [0.0f64; 12]
+                for i in 0..6u64 {
+                    let a = hu * 0.8 + i.to_f64() * (TAU / 6.0)
+                    hex[i * 2] = cx + hr * fcos(a)
+                    hex[i * 2 + 1] = cy + hr * fsin(a)
+                }
+                g.polyline(hex, 2.4, rgba(0xFFFFFF, hop), rgba(theme.accent, 0.25 * hop), true)
+                draw_star4(g, cx, cy, w * 0.38 * (1.0 - 0.2 * hu), d * 0.34, 4.5 * hop, rgba(0xFFFFFF, hop))
+            }
+            for i in 0..32u64 {
+                let a = i.to_f64() * 2.399963 + 0.2
+                let spd = 0.26 + 0.34 * (((i * 11) % 13).to_f64() / 13.0)
+                let dist = spd * lerp(0.08, 1.15, ease_out_cubic(su))
+                let sx = cx + w * dist * fcos(a)
+                let sy = cy + h * dist * fsin(a)
+                let sz = (7.0 + 5.0 * ((i % 3).to_f64() * 0.5)) * (1.0 - 0.45 * su)
+                let rot = a + su * (if i % 2 == 0 { 4.2 } else { -4.2 })
+                let dia: [f64; 8] = [
+                    sx + sz * fcos(rot), sy + sz * fsin(rot),
+                    sx + sz * 0.45 * fcos(rot + PI * 0.5), sy + sz * 0.45 * fsin(rot + PI * 0.5),
+                    sx - sz * fcos(rot), sy - sz * fsin(rot),
+                    sx - sz * 0.45 * fcos(rot + PI * 0.5), sy - sz * 0.45 * fsin(rot + PI * 0.5),
+                ]
+                let col = if i % 3 == 0 { 0xFFFFFF } else if i % 2 == 0 { cyan } else { mag }
+                g.polyline(dia, 1.0, rgba(0xFFFFFF, 0.85 * rop), rgba(col, 0.55 * rop), true)
+            }
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 5 · Gravity
+    if idx == 5 {
+        let imp = 0.24
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < imp + 0.08 {
+            let u = (t / imp).clamp(0.0, 1.0)
+            let collapse = if t < imp { lerp(1.0, 0.14, ease_in_cubic(u)) } else { 0.08 }
+            let op = if t < imp { ease_out_cubic((u / 0.25).clamp(0.0, 1.0)) }
+                else { 1.0 - (t - imp) / 0.08 }
+            let core_r = d * 0.26 * collapse
+            for r in 0..3u64 {
+                g.save()
+                g.translate(cx, cy)
+                g.rotate(-0.28 + r.to_f64() * 0.30 + u * 0.9)
+                g.scale_xy(1.0, 0.36 + r.to_f64() * 0.08)
+                let rad = d * (0.48 + r.to_f64() * 0.14) * lerp(1.05, 0.22, ease_in_quad(u))
+                g.arc(0.0, 0.0, rad, 0.0, TAU, 6.0, rgba(theme.accent, 0.26 * op))
+                g.arc(0.0, 0.0, rad, 0.0, TAU, 1.8, rgba(light, 0.90 * op))
+                g.restore()
+            }
+            for i in 0..36u64 {
+                let a = i.to_f64() * 2.399963 + u * 2.8
+                let dist = (0.18 + 0.34 * (((i * 17) % 23).to_f64() / 23.0)) * lerp(1.0, 0.08, ease_in_quad(u))
+                let x = cx + w * dist * fcos(a)
+                let y = cy + h * dist * fsin(a)
+                g.line(cx + (x - cx) * 1.16, cy + (y - cy) * 1.16, x, y, 1.6, rgba(light, 0.85 * op))
+            }
+            g.circle(cx, cy, core_r * 1.25, rgba(theme.accent, 0.35 * op))
+            g.circle(cx, cy, core_r, rgba(0x05030a, 0.98 * op))
+            g.arc(cx, cy, core_r, 0.0, TAU, 2.2, rgba(0xFFFFFF, op))
+        }
+
+        let st = t - imp
+        if st > 0.0 && st < 0.70 {
+            let su = st / 0.70
+            let op = if su < 0.10 { su / 0.10 } else { 1.0 - ease_out_cubic((su - 0.10) / 0.90) }
+            if st < 0.32 {
+                let ju = st / 0.32
+                let jop = 1.0 - ease_out_cubic(ju)
+                let jw = w * lerp(0.16, 0.56, ease_out_cubic(ju))
+                gravity_flash(g, cx, cy, jw, h * 0.16, d * 0.32, 3.8, theme.accent, light, jop)
+            }
+            let rr = (w * w + h * h).sqrt() * 0.56 * ease_out_quad((su / 0.78).clamp(0.0, 1.0))
+            g.arc(cx, cy, rr, 0.0, TAU, 18.0, rgba(theme.accent, 0.20 * op))
+            g.arc(cx, cy, rr - 3.0, 0.0, TAU, 4.0, rgba(0x05030a, 0.55 * op))
+            g.arc(cx, cy, rr, 0.0, TAU, 2.2, rgba(0xFFFFFF, 0.95 * op))
+            g.save()
+            g.translate(cx, cy)
+            g.rotate(-0.22 + su * 0.6)
+            g.scale_xy(1.0, 0.38)
+            g.arc(0.0, 0.0, rr * 0.92, 0.0, TAU, 3.0, rgba(light, 0.60 * op))
+            g.restore()
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 6 · Railgun
+    if idx == 6 {
+        let fire_t = 0.15
+        let exit_t = 0.44
+        let plasma = 0x7ef3ff
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < 0.36 {
+            let cop = if t < 0.22 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.22) / 0.14) }
+            for i in 0..3u64 {
+                let x = 16.0 + i.to_f64() * 26.0
+                let lit = ((t - i.to_f64() * 0.035) / 0.08).clamp(0.0, 1.0)
+                let col = if lit > 0.5 { plasma } else { theme.accent }
+                g.round_rect(x - 5.0, cy - h * 0.32, 10.0, h * 0.64, 4.0,
+                    rgba(col, 0.22 * lit * cop), rgba(0xFFFFFF, 0.85 * lit * cop), 1.8)
+            }
+            if t < fire_t + 0.06 {
+                draw_jagged_bolt(g, 18.0, cy - h * 0.24, 68.0, cy + h * 0.24, 6, 10.0, 1, theme.accent, 0xFFFFFF, 1.6, cop)
+                draw_jagged_bolt(g, 24.0, cy + h * 0.24, 74.0, cy - h * 0.24, 6, 10.0, 5, plasma, 0xFFFFFF, 1.4, cop)
+            }
+        }
+
+        if t >= fire_t && t < 0.72 {
+            let su = ((t - fire_t) / (exit_t - fire_t)).clamp(0.0, 1.35)
+            let sx = lerp(18.0, w + 40.0, su)
+            let wake_op = if t < exit_t { 1.0 } else { 1.0 - ease_out_cubic((t - exit_t) / 0.28) }
+            let trail_x0 = (sx - w * 0.55).max(0.0)
+            let trail_x1 = sx.min(w)
+            if trail_x1 > trail_x0 {
+                g.line(trail_x0, cy, trail_x1, cy, 18.0, rgba(theme.accent, 0.20 * wake_op))
+                g.line(trail_x0, cy, trail_x1, cy, 6.0, rgba(plasma, 0.55 * wake_op))
+                g.line(trail_x0, cy, trail_x1, cy, 2.2, rgba(0xFFFFFF, 0.95 * wake_op))
+            }
+            if sx < w + 80.0 {
+                let cone_dx = h * 0.52
+                let cone_dy = h * 0.54
+                g.line(sx, cy, sx - cone_dx, cy - cone_dy, 9.0, rgba(theme.accent, 0.26 * wake_op))
+                g.line(sx, cy, sx - cone_dx, cy - cone_dy, 2.2, rgba(0xFFFFFF, 0.92 * wake_op))
+                g.line(sx, cy, sx - cone_dx, cy + cone_dy, 9.0, rgba(theme.accent, 0.26 * wake_op))
+                g.line(sx, cy, sx - cone_dx, cy + cone_dy, 2.2, rgba(0xFFFFFF, 0.92 * wake_op))
+                let slug: [f64; 8] = [
+                    sx + 22.0, cy, sx - 10.0, cy - 7.5, sx - 26.0, cy, sx - 10.0, cy + 7.5,
+                ]
+                g.polyline(slug, 1.5, rgba(0xFFFFFF, wake_op), rgba(plasma, 0.90 * wake_op), true)
+                for i in 0..18u64 {
+                    let frac = (i.to_f64() + 1.0) / 19.0
+                    let side = if i % 2 == 0 { -1.0 } else { 1.0 }
+                    let px = sx - frac * cone_dx * 1.35
+                    let py = cy + side * frac * cone_dy * (0.45 + 0.55 * (((i * 7) % 11).to_f64() / 11.0))
+                    g.line(px - 14.0, py, px, py, 1.6, rgba(plasma, wake_op * (1.0 - frac * 0.6)))
+                }
+            }
+        }
+
+        let mt = t - exit_t
+        if mt > 0.0 && mt < 0.34 {
+            let mu = mt / 0.34
+            let mop = 1.0 - ease_out_cubic(mu)
+            g.radial_glow(w - 4.0, cy, 0.0, h * 0.38 * lerp(0.4, 1.2, mu), rgba(0xFFFFFF, 0.90 * mop), rgba(plasma, 0.45 * mop), 0.24, 0)
+            draw_star4(g, w - 4.0, cy, w * 0.14 * mop, h * 0.44 * lerp(0.5, 1.1, mu), 5.0 * mop, rgba(0xFFFFFF, mop))
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 7 · Katana
+    if idx == 7 {
+        let imp = 0.24
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < 0.56 {
+            let u1 = (t / 0.16).clamp(0.0, 1.0)
+            let op1 = if t < 0.24 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.24) / 0.32) }
+            let split = if t < imp { 0.0 } else { 18.0 * ease_out_cubic(((t - imp) / 0.30).clamp(0.0, 1.0)) }
+            let ex = w * ease_out_cubic(u1)
+            let ey = h * ease_out_cubic(u1)
+            g.line(0.0, -split, ex, ey - split, 14.0, rgba(theme.accent, 0.26 * op1))
+            g.line(0.0, -split, ex, ey - split, 2.8, rgba(0xFFFFFF, 0.95 * op1))
+            if split > 0.5 {
+                g.line(0.0, split, ex, ey + split, 10.0, rgba(theme.accent, 0.22 * op1))
+                g.line(0.0, split, ex, ey + split, 2.0, rgba(light, 0.85 * op1))
+            }
+            if u1 < 0.99 {
+                draw_star4(g, ex, ey, 28.0, 10.0, 3.0, rgba(0xFFFFFF, 0.95))
+            }
+        }
+
+        if t > 0.09 && t < 0.62 {
+            let u2 = ((t - 0.09) / 0.15).clamp(0.0, 1.0)
+            let op2 = if t < 0.28 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.28) / 0.34) }
+            let split = if t < imp { 0.0 } else { 18.0 * ease_out_cubic(((t - imp) / 0.30).clamp(0.0, 1.0)) }
+            let ex = w * ease_out_cubic(u2)
+            let ey = h * (1.0 - ease_out_cubic(u2))
+            g.line(0.0, h + split, ex, ey + split, 14.0, rgba(theme.accent, 0.26 * op2))
+            g.line(0.0, h + split, ex, ey + split, 2.8, rgba(0xFFFFFF, 0.95 * op2))
+            if split > 0.5 {
+                g.line(0.0, h - split, ex, ey - split, 10.0, rgba(theme.accent, 0.22 * op2))
+                g.line(0.0, h - split, ex, ey - split, 2.0, rgba(light, 0.85 * op2))
+            }
+            if u2 < 0.99 {
+                draw_star4(g, ex, ey, 28.0, 10.0, 3.0, rgba(0xFFFFFF, 0.95))
+            }
+        }
+
+        let ct = t - imp
+        if ct > 0.0 && ct < 0.44 {
+            let cu = ct / 0.44
+            let cop = 1.0 - ease_out_cubic(cu)
+            draw_star4(g, cx, cy, w * 0.44 * lerp(0.3, 1.15, ease_out_cubic(cu)), d * 0.42 * cop, 5.0 * cop, rgba(0xFFFFFF, cop))
+            g.radial_glow(cx, cy, 0.0, d * 0.44, rgba(0xFFFFFF, 0.70 * cop), rgba(theme.accent, 0.35 * cop), 0.22, 0)
+            for i in 0..24u64 {
+                let a = i.to_f64() * 2.399963 + 0.7
+                let dist = (0.16 + 0.34 * (((i * 13) % 19).to_f64() / 19.0)) * lerp(0.15, 1.18, ease_out_cubic(cu))
+                let sx = cx + w * dist * fcos(a)
+                let sy = cy + h * dist * fsin(a)
+                g.line(cx + (sx - cx) * 0.84, cy + (sy - cy) * 0.84, sx, sy, 1.8, rgba(light, cop * 0.92))
+            }
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 8 · Iris
+    if idx == 8 {
+        let imp = 0.14
+        let dark_blade = osk.theme.mix_rgb(theme.case_bg, 0x0b0f17, 0.72)
+        g.clip_round_rect(0.0, 0.0, w, h, r_case)
+
+        if t < 0.66 {
+            let open = if t < imp { -0.04 * fsin((t / imp) * PI) }
+                else { ease_out_cubic(((t - imp) / 0.44).clamp(0.0, 1.0)) }
+            let twist = if t < imp { lerp(0.0, -0.22, ease_out_cubic(t / imp)) }
+                else { lerp(-0.22, 0.72, ease_out_cubic(((t - imp) / 0.46).clamp(0.0, 1.0))) }
+            let bop = if t < 0.46 { 1.0 } else { 1.0 - ease_out_cubic((t - 0.46) / 0.20) }
+            let diag = (w * w + h * h).sqrt() * 0.56
+            let ap_r = (diag * open).max(0.0)
+            let outer_r = diag * 1.25
+
+            for i in 0..8u64 {
+                let a0 = twist + i.to_f64() * (TAU / 8.0)
+                let a1 = a0 + TAU / 8.0 + 0.16
+                let ax = cx + ap_r * fcos(a0)
+                let ay = cy + ap_r * fsin(a0)
+                let bx = cx + (ap_r + diag * 0.34) * fcos(a0 + 0.42)
+                let by = cy + (ap_r + diag * 0.34) * fsin(a0 + 0.42)
+                let cx2 = cx + outer_r * fcos(a1)
+                let cy2 = cy + outer_r * fsin(a1)
+                let dx2 = cx + outer_r * fcos(a0)
+                let dy2 = cy + outer_r * fsin(a0)
+                let blade: [f64; 8] = [ax, ay, bx, by, cx2, cy2, dx2, dy2]
+                g.polyline(blade, 1.8, rgba(theme.accent, 0.92 * bop), rgba(dark_blade, 0.92 * bop), true)
+                g.line(ax, ay, bx, by, 2.4, rgba(light, 0.92 * bop))
+                let rx = cx + (ap_r + 18.0) * fcos(a0 + 0.22)
+                let ry = cy + (ap_r + 18.0) * fsin(a0 + 0.22)
+                g.circle(rx, ry, 2.6, rgba(light, 0.85 * bop))
+            }
+
+            if ap_r > 4.0 {
+                g.arc(cx, cy, ap_r, 0.0, TAU, 10.0, rgba(theme.accent, 0.22 * bop))
+                g.arc(cx, cy, ap_r, 0.0, TAU, 2.2, rgba(0xFFFFFF, 0.92 * bop))
+            } else {
+                let pulse = 0.6 + 0.4 * fsin((t / imp) * PI)
+                g.arc(cx, cy, 22.0, 0.0, TAU, 6.0, rgba(theme.accent, 0.35 * pulse))
+                g.arc(cx, cy, 22.0, 0.0, TAU, 2.0, rgba(0xFFFFFF, pulse))
+            }
+        }
+        g.reset_clip()
+        return
+    }
+
+    // 9 · Drop
+    let land = 0.15
+    if t > land && t < land + 0.34 {
+        let u = (t - land) / 0.34
+        let op = 1.0 - ease_out_cubic(u)
+        let spread = lerp(6.0, 62.0, ease_out_cubic(u))
+        for i in 0..8u64 {
+            let frac = (i.to_f64() + 1.0) / 8.0
+            let a_l = PI + 0.12 + frac * 0.55
+            let a_r = -0.12 - frac * 0.55
+            let dist = spread * (0.45 + 0.55 * frac)
+            g.line(10.0 + dist * 0.65 * fcos(a_l), h - 4.0 + dist * 0.65 * fsin(a_l),
+                10.0 + dist * fcos(a_l), h - 4.0 + dist * fsin(a_l), 2.0, rgba(light, op * 0.85))
+            g.line(w - 10.0 + dist * 0.65 * fcos(a_r), h - 4.0 + dist * 0.65 * fsin(a_r),
+                w - 10.0 + dist * fcos(a_r), h - 4.0 + dist * fsin(a_r), 2.0, rgba(light, op * 0.85))
+        }
+        g.round_rect_glow(cx - w * 0.46, h - 3.0, w * 0.92, 3.0, 1.5, theme.accent, 0.55 * op, 9.0)
+    }
+    if t > 0.48 && t < 0.84 {
+        let u = (t - 0.48) / 0.36
+        let op = if u < 0.18 { u / 0.18 } else { 1.0 - ease_out_cubic((u - 0.18) / 0.82) }
+        draw_star4(g, cx - w * 0.14, h * 0.88, 22.0 * op, 8.0 * op, 2.2 * op, rgba(0xFFFFFF, op))
+        draw_star4(g, cx + w * 0.14, h * 0.88, 22.0 * op, 8.0 * op, 2.2 * op, rgba(0xFFFFFF, op))
+    }
+}
+
+test "all 10 opening animations have one-word labels, lookup and valid poses" {
+    let cell = osk.geometry.KeyCell {
+        id: 105, row: 1, index: 5,
+        rect: osk.geometry.Rect { x: 200.0, y: 120.0, w: 48.0, h: 48.0 },
+        key: osk.key.Key.letter("t", osk.key.KEY_T),
+        label: "t", nav_slot: .None, is_chord: false, is_blank: false,
+    }
+    for i in 0..OPENING_COUNT {
+        let sp = spec_at(i)
+        assert !sp.label.is_empty() && !sp.label.contains(" ")
+        assert index_by_name(sp.id) == .Some(i)
+        assert index_by_name(sp.label) == .Some(i)
+        assert sp.duration_ms >= 500 && sp.duration_ms <= 700
+        let t0 = progress(i, 0)
+        let t_end = progress(i, sp.duration_ms)
+        assert t0 > 0.0 && t0 < 0.1
+        assert t_end == 1.0
+        let c_mid = opening_case(i, 800.0, 320.0, 0.5)
+        assert c_mid.alpha > 0.0 && c_mid.w > 0.0 && c_mid.h > 0.0
+        let k_end = opening_key_pose(i, 800.0, 320.0, cell, 1.0)
+        assert k_end.alpha == 1.0 && k_end.scale_x == 1.0 && k_end.scale_y == 1.0 && k_end.rot == 0.0
+    }
+}
+
+priv fn gravity_flash(g: osk.gfx.Canvas, cx: f64, cy: f64, w: f64, h: f64, ray: f64,
+    waist: f64, accent: u32, light: u32, a: f64) needs { osk.platform.Native } {
+    let fstops: [f64; 4] = [0.0, 0.15, 0.42, 1.0]
+    let fcols: [u32; 4] = [
+        rgba(0xFFFFFF, a), rgba(light, 0.85 * a),
+        rgba(accent, 0.40 * a), rgba(accent, 0.0),
+    ]
+    g.elliptical_radial_stops(cx, cy, w, h, fstops, fcols)
+    draw_star4(g, cx, cy, w, ray * a, waist * a, rgba(0xFFFFFF, a))
+}
+
+// Gravity dismissal. The button is close to two surface edges. Let the new
+// horizon drift in as it grows so the whole inclined disk fits on the surface.
+@derive(Copy)
+pub struct GravityWell {
+    pub x: f64
+    pub y: f64
+    pub radius: f64
+    pub t: f64
+    origin_x: f64
+    origin_y: f64
+    reach: f64
+    unit: f64
+}
+
+priv fn smooth(u: f64) -> f64 {
+    let v = u.clamp(0.0, 1.0)
+    v * v * (3.0 - 2.0 * v)
+}
+
+pub fn gravity_well(button: osk.geometry.Rect, h: f64, t: f64) -> GravityWell {
+    let ox = button.x + button.w * 0.5
+    let oy = button.y + button.h * 0.5
+    let unit = button.w
+    let drift = smooth((t - 0.055) / 0.28)
+    let feed = smooth((t - 0.34) / 0.46)
+    let crush = ease_in_cubic((t - 0.77) / 0.12)
+    let radius = unit * (0.50 + 0.62 * drift + 0.15 * feed) * (1.0 - crush)
+    GravityWell {
+        x: ox - unit * 3.55 * drift, y: oy + unit * 1.88 * drift,
+        radius, t, origin_x: ox, origin_y: oy, unit,
+        reach: (ox * ox + (h - oy) * (h - oy)).sqrt().max(1.0),
+    }
+}
+
+// Use the same pose and legend renderer as the Gravity launch. Solve each
+// trajectory from elapsed time so dropped frames never change the landing.
+pub fn GravityWell.key_pose(me: GravityWell, r: osk.geometry.Rect) -> OpeningKeyPose {
+    me.pose_at(r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+pub fn GravityWell.pose_at(me: GravityWell, x: f64, y: f64) -> OpeningKeyPose {
+    let dx = x - me.origin_x
+    let dy = y - me.origin_y
+    let dist = (dx * dx + dy * dy).sqrt()
+    let distance = (dist / me.reach).clamp(0.0, 1.0)
+    let start = 0.025 + 0.13 * distance
+    let u = ((me.t - start) / (0.30 + 0.38 * distance)).clamp(0.0, 1.0)
+    // Initial tug, then accelerating free fall. Angular speed rises as
+    // the radius contracts. Project the turn onto the tilted disk.
+    let pull = u * u * (0.74 + 0.26 * u * u)
+    let rem = 1.0 - pull
+    let angle = -2.55 * pull / (1.0 + 3.2 * rem)
+    let c = fcos(angle)
+    let s = fsin(angle)
+    // Entrained material follows the horizon as it clears the corner.
+    let drag = 1.0 - smooth((dist / me.unit - 2.0) / 4.8)
+    let vx = x - me.x - (me.origin_x - me.x) * drag
+    let vy = y - me.y - (me.origin_y - me.y) * drag
+    let kick = me.unit * 0.16 * impulse_recoil(me.t, start, 0.19)
+    // Limit the projected orbit on tall layouts so bottom-right keys
+    // swing around the hole without passing through the surface edge.
+    let px = me.x + (vx * c - vy.min(me.unit * 2.8) * s) * rem - kick
+    let tilt = (me.unit * 10.0 / me.reach).min(0.48)
+    let py = me.y + (vy * c + vx * s * tilt) * rem + kick * 0.32
+    // Compress the near rows as the growing disk pushes into their space.
+    let squeeze = 0.38 * smooth((me.t - 0.07) / 0.19) * (1.0 - smooth(dist / (me.unit * 8.0)))
+    let scale = (rem * 0.65 + rem.sqrt() * 0.35) * (1.0 - squeeze)
+    let heat = smooth((pull - 0.21) / 0.56)
+    OpeningKeyPose {
+        dx: px - x, dy: py - y,
+        scale_x: scale * (1.0 + heat * 0.50), scale_y: scale * (1.0 - heat * 0.47),
+        rot: angle * 0.76, alpha: 1.0 - smooth((pull - 0.95) / 0.05),
+        leg_alpha: 1.0 - smooth((pull - 0.35) / 0.34), fill_alpha: 1.0,
+        accent_flash: heat, flash_rgb: 0,
+    }
+}
+
+// The far side bends up around the shadow. The near side crosses in
+// front. Faster inner filaments shear past the cooler outer bands.
+priv fn draw_disk(g: osk.gfx.Canvas, r: f64, t: f64, a: f64, accent: u32) needs { osk.platform.Native } {
+    let ember = 0xff632b
+    let hot = 0xffe9b1
+    let halo_stops: [f64; 5] = [0.0, 0.42, 0.52, 0.77, 1.0]
+    let colors: [u32; 5] = [
+        rgba(0x010206, a), rgba(0x010206, a), rgba(ember, 0.74 * a),
+        rgba(0xff7733, 0.22 * a), rgba(accent, 0.0),
+    ]
+    g.radial_gradient_stops(0.0, 0.0, r * 2.10, halo_stops, colors)
+    g.arc(0.0, 0.0, r * 1.18, PI, TAU, r * 0.32, rgba(ember, 0.50 * a))
+    for i in 0..9u64 {
+        let v = i.to_f64() / 9.0
+        let orbit = 1.04 + 0.36 * v
+        let phase = 2.4 * i.to_f64() - t * 31.0 / (orbit * orbit.sqrt())
+        let rad = r * orbit
+        let col = osk.theme.mix_rgb(hot, ember, v)
+        g.arc(0.0, 0.0, rad, PI, TAU, r * 0.055, rgba(col, (0.82 - 0.72 * v) * a))
+        let angle = PI + (phase + 12.0 * PI) % PI
+        g.arc(0.0, 0.0, rad, angle, (angle + 0.94).min(TAU), r * 0.034, rgba(hot, 0.84 * a))
+    }
+    g.circle(0.0, 0.0, r, rgba(0x010105, a))
+    g.arc(0.0, 0.0, r, 0.0, TAU, 0.05 * r, rgba(hot, a))
+    g.arc(0.0, 0.0, r * 0.94, 0.0, PI, 0.022 * r, rgba(accent, 0.78 * a))
+
+    // Unfurl the outer bands only as the button clears the right edge.
+    let disk = smooth((t - 0.04) / 0.15)
+    g.save()
+    g.scale_xy(0.42 + 0.58 * disk, 1.0)
+    let stops: [f64; 5] = [0.0, 0.25, 0.32, 0.52, 1.0]
+    let light: [u32; 5] = [
+        rgba(hot, 0.66 * a), rgba(0xff982e, 0.54 * a), rgba(ember, 0.48 * a),
+        rgba(ember, 0.22 * a), rgba(ember, 0.0),
+    ]
+    g.elliptical_radial_stops(0.0, 0.18 * r, 3.65 * r, 0.65 * r, stops, light)
+    g.save()
+    g.scale_xy(1.0, 0.16)
+    for i in 0..18u64 {
+        let v = i.to_f64() / 18.0
+        let orbit = 1.16 + 1.95 * v
+        let speed = 31.0 / (orbit * orbit.sqrt())
+        let rad = orbit * r
+        let col = osk.theme.mix_rgb(hot, ember, v)
+        let opacity = (1.0 - v) * a
+        g.arc(0.0, 0.0, rad, 0.0, PI, 0.14 * r, rgba(col, 0.88 * opacity))
+        let head = (i.to_f64() * 2.399963 - speed * t + 12.0 * PI) % PI
+        g.arc(0.0, 0.0, rad, head, (head + 0.82).min(PI), 0.12 * r, rgba(0xffffff, opacity))
+    }
+    g.restore()
+    // Bright approaching limb and the thin, hot inner edge.
+    g.elliptical_radial_stops(-1.14 * r, 0.09 * r, r * 1.42, r * 0.40, stops, light)
+    g.line(-2.85 * r, 0.0, 2.85 * r, 0.0, 0.024 * r, rgba(hot, 0.72 * a))
+    g.restore()
+}
+
+pub fn GravityWell.draw(me: GravityWell, g: osk.gfx.Canvas, theme: osk.theme.Theme) needs { osk.platform.Native } {
+    let t = me.t
+    if t <= 0.0 || t >= 1.0 { return }
+    let r = me.radius
+    let a = smooth(t / 0.085)
+    let light = osk.theme.mix_rgb(theme.accent, 0xffffff, 0.58)
+    g.save()
+    g.translate(me.x, me.y)
+    g.rotate(-0.36)
+    if r > 0.1 {
+        draw_disk(g, r, t, a, theme.accent)
+    }
+    // Pinch to a point, then release the Gravity flash and pressure ring.
+    if t > 0.84 {
+        let flash = smooth((t - 0.84) / 0.05) * (1.0 - ease_out_quad((t - 0.89) / 0.11))
+        let wave = ease_out_quad((t - 0.89) / 0.11)
+        let span = me.unit * (1.0 + 2.5 * flash)
+        g.arc(0.0, 0.0, me.unit * 2.55 * wave, 0.0, TAU, me.unit * 0.064, rgba(light, 0.9 * flash))
+        g.radial_glow(0.0, 0.0, 0.0, span.min(me.y), rgba(0xffffff, flash), rgba(theme.accent, 0.56 * flash), 0.28, 0)
+        gravity_flash(g, 0.0, 0.0, span, me.unit * 0.52, me.unit * 1.42, me.unit * 0.16, theme.accent, light, flash)
+    }
+    g.restore()
+}
+
+test "Gravity starts on the close button and swallows nearby keys first" {
+    let button = osk.geometry.Rect { x: 720.0, y: 8.0, w: 28.0, h: 28.0 }
+    let near = osk.geometry.Rect { x: 710.0, y: 46.0, w: 44.0, h: 44.0 }
+    let far = osk.geometry.Rect { x: 8.0, y: 220.0, w: 60.0, h: 44.0 }
+    let start = gravity_well(button, 278.0, 0.0)
+    assert start.x == 734.0 && start.y == 22.0 && start.radius == 14.0
+    let rest = start.key_pose(far)
+    assert rest.dx == 0.0 && rest.dy == 0.0 && rest.scale_x == 1.0 && rest.alpha == 1.0
+
+    let mid = gravity_well(button, 278.0, 0.5)
+    assert mid.key_pose(near).alpha == 0.0
+    let fall = mid.key_pose(far)
+    assert fall.alpha == 1.0 && fall.rot < 0.0 && fall.dx > 0.0
+    let earlier = gravity_well(button, 278.0, 0.4).key_pose(far)
+    let later = gravity_well(button, 278.0, 0.6).key_pose(far)
+    assert later.dx - fall.dx > fall.dx - earlier.dx
+    assert later.scale_y < fall.scale_y && later.scale_y < later.scale_x
+
+    let impact = gravity_well(button, 278.0, 0.84)
+    let end = impact.key_pose(far)
+    assert end.alpha == 0.0 && impact.radius > 0.0
+    assert (38.0 + end.dx - impact.x).abs() < 0.001
+    assert (242.0 + end.dy - impact.y).abs() < 0.001
+    assert gravity_well(button, 278.0, 1.0).radius == 0.0
+}

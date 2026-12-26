@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:tear": "tear test interaction.tear.ts events.tear.ts --runs 100",
+    "test:tear:interaction": "tear test interaction.tear.ts --runs 100",
+    "test:tear:events": "tear test events.tear.ts --runs 20"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0"
+  }
+}

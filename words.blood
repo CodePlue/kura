@@ -1,0 +1,27 @@
+namespace osk.words
+
+// Frequency-ranked common English words (top of google-10000-english),
+// plus common contractions and system/development vocabulary (4028 entries).
+// Loaded from `data/words.txt`, matching `osk-core/src/words.rs`.
+
+pub fn load(data_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(data_dir, "words.txt")
+    let raw = std.sys.Fs.read_text(path)?
+    let out = Vec.with_capacity<str>(4096)
+    for line in raw.lines() {
+        let w = line.trim()
+        if !w.is_empty() {
+            out.push(w)
+        }
+    }
+    out
+}
+
+test "words table loads all 4028 entries" {
+    provide { std.sys.Host } {
+        let ws = load("data")?
+        assert ws.len() == 4028
+        assert ws[0] == "the"
+        assert ws[ws.len() - 1] == "rust"
+    }
+}

@@ -1,0 +1,167 @@
+namespace osk.typekey
+
+pub struct KeyRec {
+    pub events: Vec<osk.events.OskEvent>
+}
+pub fn KeyRec.new() -> KeyRec { KeyRec { events: Vec.new<osk.events.OskEvent>() } }
+pub fn KeyRec.press(mut me: KeyRec, code: u16) {
+    me.events.push(osk.events.OskEvent { code, press: true })
+}
+pub fn KeyRec.release(mut me: KeyRec, code: u16) {
+    me.events.push(osk.events.OskEvent { code, press: false })
+}
+
+@derive(Copy, Eq)
+pub struct NoKey {
+    pub c: u32
+}
+
+@derive(Copy, Eq)
+pub struct CharMap {}
+
+pub fn CharMap.new() -> CharMap { CharMap {} }
+
+priv fn letter_code(cp: u32) -> u16 {
+    match cp {
+        'a' => osk.key.KEY_A, 'b' => osk.key.KEY_B, 'c' => osk.key.KEY_C,
+        'd' => osk.key.KEY_D, 'e' => osk.key.KEY_E, 'f' => osk.key.KEY_F,
+        'g' => osk.key.KEY_G, 'h' => osk.key.KEY_H, 'i' => osk.key.KEY_I,
+        'j' => osk.key.KEY_J, 'k' => osk.key.KEY_K, 'l' => osk.key.KEY_L,
+        'm' => osk.key.KEY_M, 'n' => osk.key.KEY_N, 'o' => osk.key.KEY_O,
+        'p' => osk.key.KEY_P, 'q' => osk.key.KEY_Q, 'r' => osk.key.KEY_R,
+        's' => osk.key.KEY_S, 't' => osk.key.KEY_T, 'u' => osk.key.KEY_U,
+        'v' => osk.key.KEY_V, 'w' => osk.key.KEY_W, 'x' => osk.key.KEY_X,
+        'y' => osk.key.KEY_Y, 'z' => osk.key.KEY_Z,
+        _ => 0,
+    }
+}
+
+pub fn CharMap.char_to_key(me: CharMap, cp: u32) -> Option<(u16, bool)> {
+    if cp >= 'a' && cp <= 'z' {
+        return .Some((letter_code(cp), false))
+    }
+    if cp >= 'A' && cp <= 'Z' {
+        return .Some((letter_code(cp + 32), true))
+    }
+    if cp >= '0' && cp <= '9' {
+        let code = if cp == '0' { osk.key.KEY_0 } else { osk.key.KEY_1 + (cp - '1').to_u16() }
+        return .Some((code, false))
+    }
+    match cp {
+        '-' => .Some((osk.key.KEY_MINUS, false))
+        '_' => .Some((osk.key.KEY_MINUS, true))
+        '=' => .Some((osk.key.KEY_EQUAL, false))
+        '+' => .Some((osk.key.KEY_EQUAL, true))
+        '[' => .Some((osk.key.KEY_LEFTBRACE, false))
+        '{' => .Some((osk.key.KEY_LEFTBRACE, true))
+        ']' => .Some((osk.key.KEY_RIGHTBRACE, false))
+        '}' => .Some((osk.key.KEY_RIGHTBRACE, true))
+        '\\' => .Some((osk.key.KEY_BACKSLASH, false))
+        '|' => .Some((osk.key.KEY_BACKSLASH, true))
+        ';' => .Some((osk.key.KEY_SEMICOLON, false))
+        ':' => .Some((osk.key.KEY_SEMICOLON, true))
+        '\'' => .Some((osk.key.KEY_APOSTROPHE, false))
+        '"' => .Some((osk.key.KEY_APOSTROPHE, true))
+        '`' => .Some((osk.key.KEY_GRAVE, false))
+        '~' => .Some((osk.key.KEY_GRAVE, true))
+        ',' => .Some((osk.key.KEY_COMMA, false))
+        '<' => .Some((osk.key.KEY_COMMA, true))
+        '.' => .Some((osk.key.KEY_DOT, false))
+        '>' => .Some((osk.key.KEY_DOT, true))
+        '/' => .Some((osk.key.KEY_SLASH, false))
+        '?' => .Some((osk.key.KEY_SLASH, true))
+        '!' => .Some((osk.key.KEY_1, true))
+        '@' => .Some((osk.key.KEY_2, true))
+        '#' => .Some((osk.key.KEY_3, true))
+        '$' => .Some((osk.key.KEY_4, true))
+        '%' => .Some((osk.key.KEY_5, true))
+        '^' => .Some((osk.key.KEY_6, true))
+        '&' => .Some((osk.key.KEY_7, true))
+        '*' => .Some((osk.key.KEY_8, true))
+        '(' => .Some((osk.key.KEY_9, true))
+        ')' => .Some((osk.key.KEY_0, true))
+        _ => .None
+    }
+}
+
+pub fn type_string(mut rec: KeyRec, map: CharMap, s: str) -> Result<(), NoKey> {
+    for c in s.chars() {
+        if c == ' ' { continue }
+        if map.char_to_key(c) is .None { return .Err(NoKey { c }) }
+    }
+    for c in s.chars() {
+        if c == ' ' {
+            rec.press(osk.key.KEY_SPACE)
+            rec.release(osk.key.KEY_SPACE)
+        } else {
+            let pair = match map.char_to_key(c) {
+                .Some(p) => p
+                .None => return .Err(NoKey { c })
+            }
+            if pair.1 { rec.press(osk.key.KEY_LEFTSHIFT) }
+            rec.press(pair.0)
+            rec.release(pair.0)
+            if pair.1 { rec.release(osk.key.KEY_LEFTSHIFT) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn type_text(mut rec: KeyRec, map: CharMap, s: str) -> Result<(), NoKey> {
+    for c in s.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { continue }
+        if map.char_to_key(c) is .None { return .Err(NoKey { c }) }
+    }
+    let cvec = Vec.new<u32>()
+    for c in s.chars() {
+        let u: u32 = c
+        cvec.push(u)
+    }
+    for i in 0..cvec.len() {
+        let c = cvec[i]
+        if c == '\r' {
+            if i + 1 < cvec.len() && cvec[i + 1] == '\n' { continue }
+            rec.press(osk.key.KEY_ENTER)
+            rec.release(osk.key.KEY_ENTER)
+        } else if c == ' ' {
+            rec.press(osk.key.KEY_SPACE)
+            rec.release(osk.key.KEY_SPACE)
+        } else if c == '\n' {
+            rec.press(osk.key.KEY_ENTER)
+            rec.release(osk.key.KEY_ENTER)
+        } else if c == '\t' {
+            rec.press(osk.key.KEY_TAB)
+            rec.release(osk.key.KEY_TAB)
+        } else {
+            let pair = match map.char_to_key(c) {
+                .Some(p) => p
+                .None => return .Err(NoKey { c })
+            }
+            if pair.1 { rec.press(osk.key.KEY_LEFTSHIFT) }
+            rec.press(pair.0)
+            rec.release(pair.0)
+            if pair.1 { rec.release(osk.key.KEY_LEFTSHIFT) }
+        }
+    }
+    .Ok(())
+}
+
+test "char map basics" {
+    let m = CharMap.new()
+    assert m.char_to_key('a') == .Some((osk.key.KEY_A, false))
+    assert m.char_to_key('A') == .Some((osk.key.KEY_A, true))
+    assert m.char_to_key('1') == .Some((osk.key.KEY_1, false))
+    assert m.char_to_key('!') == .Some((osk.key.KEY_1, true))
+    assert m.char_to_key('?') == .Some((osk.key.KEY_SLASH, true))
+    assert m.char_to_key('~') == .Some((osk.key.KEY_GRAVE, true))
+}
+
+test "type string sequence" {
+    let m = CharMap.new()
+    let r = KeyRec.new()
+    let _ = type_string(mut r, m, "A")
+    assert r.events.len() == 4
+    assert r.events[0].code == osk.key.KEY_LEFTSHIFT && r.events[0].press
+    assert r.events[1].code == osk.key.KEY_A && r.events[1].press
+    assert r.events[3].code == osk.key.KEY_LEFTSHIFT && !r.events[3].press
+}

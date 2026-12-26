@@ -1,0 +1,283 @@
+namespace osk.language
+
+@derive(Copy)
+pub struct Evidence {
+    pub trusted: bool
+    pub core: bool
+    pub dialogue: bool
+    pub prior: i32
+    pub followers: u32
+}
+
+pub struct Language {
+    pub model: osk.ngm.Model
+    pub evidence: Map<str, Evidence>
+    pub words: Vec<str>
+    pub priors: Vec<i32>
+    pub trusted: Vec<bool>
+    pub core: Vec<bool>
+    pub dictionary: Vec<str>
+    pub fivegram: Map<str, str>
+}
+
+pub fn contraction(word: str) -> Option<str> {
+    match word {
+        "im" => .Some("i'm")
+        "ive" => .Some("i've")
+        "dont" => .Some("don't")
+        "wont" => .Some("won't")
+        "cant" => .Some("can't")
+        "isnt" => .Some("isn't")
+        "arent" => .Some("aren't")
+        "wasnt" => .Some("wasn't")
+        "werent" => .Some("weren't")
+        "didnt" => .Some("didn't")
+        "doesnt" => .Some("doesn't")
+        "havent" => .Some("haven't")
+        "hasnt" => .Some("hasn't")
+        "hadnt" => .Some("hadn't")
+        "wouldnt" => .Some("wouldn't")
+        "couldnt" => .Some("couldn't")
+        "shouldnt" => .Some("shouldn't")
+        "youre" => .Some("you're")
+        "theyre" => .Some("they're")
+        "thats" => .Some("that's")
+        "whats" => .Some("what's")
+        "theres" => .Some("there's")
+        "whos" => .Some("who's")
+        "its" => .Some("it's")
+        "were" => .Some("we're")
+        "well" => .Some("we'll")
+        "ill" => .Some("i'll")
+        "lets" => .Some("let's")
+        _ => .None
+    }
+}
+
+pub fn usable(w: str) -> bool {
+    if w.len() == 1 && !(w == "a" || w == "i") { return false }
+    if w == "its" || w == "were" || w == "well" || w == "ill" || w == "lets" { return true }
+    if contraction(w) is .Some(_) { return false }
+    !(w == "adn" || w == "teh" || w == "tht" || w == "thts" || w == "recieve" || w == "recieved" || w == "tomolo" || w == "happend"
+        || w == "pple" || w == "dnt" || w == "tatoeba" || w == "helo" || w == "tomorow" || w == "tomoro" || w == "cappucino"
+        || w == "coffe" || w == "goingto" || w == "thankyou" || w == "ableto" || w == "frappucino" || w == "resturant"
+        || w == "alot" || w == "everytime" || w == "sexcam" || w == "milfhunter" || w == "beastiality" || w == "upskirt"
+        || w == "blowjobs" || w == "dildo" || w == "boobs" || w == "milfs" || w == "epinions" || w == "uniprotkb")
+}
+
+priv fn everyday_tier_prior(tier: u8) -> i32 {
+    match tier {
+        1 => 68
+        2 => 56
+        3 => 44
+        4 => 32
+        _ => 26
+    }
+}
+
+priv fn get_ev(ev: Map<str, Evidence>, w: str) -> Evidence {
+    match ev.lookup(w) {
+        .Some(e) => e
+        .None => Evidence { trusted: false, core: false, dialogue: false, prior: 0, followers: 0 }
+    }
+}
+priv fn put_ev(mut ev: Map<str, Evidence>, w: str, e: Evidence) {
+    ev.insert(w.clone(), e)
+}
+
+pub fn Language.load(dir: str) -> Language needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let model = osk.ngm.Model.load(std.path.join(dir, "ngm.bin"))?
+    let ev = Map.new<str, Evidence>()
+    let scale = (model.len().to_f64() + 1.0).ln()
+    for id in 0..model.len() {
+        if model.word(id.to_u16()) is .Some(w) {
+            let e = get_ev(ev, w)
+            let prior = (1000.0 * (1.0 - (id.to_f64() + 1.0).ln() / scale)).to_i32()
+            put_ev(mut ev, w, Evidence { prior, dialogue: true, trusted: true, core: true, ..e })
+        }
+    }
+    let web = std.sys.Fs.read_text(std.path.join(dir, "words.txt"))?
+    let web_lines = web.lines()
+    let web_scale = (web_lines.len().to_f64() + 1.0).ln()
+    let web_bonus = Map.new<str, i32>()
+    for rank in 0..web_lines.len() {
+        let w = web_lines[rank]
+        if w.is_empty() { continue }
+        let e = get_ev(ev, w)
+        if e.dialogue {
+            web_bonus.insert(w.clone(), ((web_lines.len() - rank) / 32).to_i32())
+        } else {
+            let wp = (200.0 * (1.0 - (rank.to_f64() + 1.0).ln() / web_scale)).to_i32()
+            let prior = if wp > e.prior { wp } else { e.prior }
+            put_ev(mut ev, w, Evidence { prior, trusted: true, core: true, ..e })
+        }
+    }
+    for w in ["definitely", "tomorrow", "autocomplete", "keyboard", "prefix"] {
+        let e = get_ev(ev, w)
+        let prior = if e.prior > 300 { e.prior } else { 300 }
+        put_ev(mut ev, w, Evidence { prior, dialogue: true, trusted: true, core: true, ..e })
+    }
+    let everyday = std.sys.Fs.read_text(std.path.join(dir, "everyday.txt"))?
+    let tier: u8 = 4
+    for line in everyday.lines() {
+        if line.starts_with("#tier ") {
+            let rest = line[6..].trim()
+            let parsed = std.num.parse_u64(rest) ?? 4
+            tier = parsed.to_u8()
+            continue
+        }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let e = get_ev(ev, line)
+        let tp = everyday_tier_prior(tier)
+        let prior = if e.prior > tp { e.prior } else { tp }
+        put_ev(mut ev, line, Evidence { trusted: true, prior, ..e })
+    }
+    let proper = std.sys.Fs.read_text(std.path.join(dir, "proper-names.txt"))?
+    for line in proper.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let e = get_ev(ev, line)
+        let prior = if e.prior > 10 { e.prior } else { 10 }
+        put_ev(mut ev, line, Evidence { prior, ..e })
+    }
+    let five_text = std.sys.Fs.read_text(std.path.join(dir, "fivegram.tsv"))?
+    let rows = five_text.lines()
+    let fivegram = Map.with_capacity<str, str>(rows.len())
+    for line in rows.view_of() {
+        let tab = line.find("\t") ?? 0
+        if tab > 0 && tab < line.len() {
+            let key = line[..tab].clone()
+            let val = line[tab + 1..].clone()
+            for w in key.split(" ") {
+                if ev.lookup(w) is .Some(e) {
+                    put_ev(mut ev, w, Evidence { followers: e.followers + 1, ..e })
+                }
+            }
+            fivegram.insert(key, val)
+        }
+    }
+    // Keep the evidence table and update only the adjusted priors.
+    let words = Vec.with_capacity<str>(ev.len())
+    let excluded = Vec.new<str>()
+    for w in ev.keys_view() {
+        if usable(w) { words.push(w.clone()) } else { excluded.push(w.clone()) }
+    }
+    for w in excluded { let _ = ev.remove(w) }
+    words.sort()
+    let priors = Vec.with_capacity<i32>(words.len())
+    let trusted = Vec.with_capacity<bool>(words.len())
+    let core = Vec.with_capacity<bool>(words.len())
+    let dictionary = Vec.new<str>()
+    for w in words.view_of() {
+        let e = get_ev(ev, w)
+        let prior = e.prior
+        if e.core {
+            let fol_prior = 75 + (70.0 * (1.0 + e.followers.to_f64()).log2()).to_i32()
+            if fol_prior > prior { prior = fol_prior }
+        }
+        if web_bonus.lookup(w) is .Some(bonus) { prior += bonus }
+        if prior != e.prior { put_ev(mut ev, w, Evidence { prior, ..e }) }
+        priors.push(prior)
+        trusted.push(e.trusted)
+        core.push(e.core)
+        if e.core { dictionary.push(w.clone()) }
+    }
+    Language { model, evidence: ev, words, priors, trusted, core, dictionary, fivegram }
+}
+
+pub fn Language.known(me: Language, word: str) -> bool {
+    match me.evidence.lookup(word) {
+        .Some(e) => e.trusted
+        .None => false
+    }
+}
+pub fn Language.is_core(me: Language, word: str) -> bool {
+    match me.evidence.lookup(word) {
+        .Some(e) => e.core
+        .None => false
+    }
+}
+pub fn Language.has_dialogue(me: Language, word: str) -> bool {
+    match me.evidence.lookup(word) {
+        .Some(e) => e.dialogue
+        .None => false
+    }
+}
+pub fn Language.prior(me: Language, word: str) -> i32 {
+    match me.evidence.lookup(word) {
+        .Some(e) => e.prior
+        .None => 0
+    }
+}
+pub fn Language.prefix_range(me: Language, p: str) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = me.words.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(me.words[mid], p) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let start = lo
+    let hi2 = me.words.len()
+    let lo2 = start
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if me.words[mid].starts_with(p) { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    (start, lo2)
+}
+
+pub fn Language.followers(me: Language, text: str) -> Vec<str> {
+    let t = std.text.trim_end(text)
+    let starts = Vec.new<u64>()
+    let i = t.len()
+    let spaces: u64 = 0
+    while i > 0 && spaces < 4 {
+        i -= 1
+        if std.text.byte(t, i) == ' ' {
+            starts.push(i + 1)
+            spaces += 1
+        }
+    }
+    if starts.len() < 4 { starts.push(0) }
+    let out = Vec.new<str>()
+    for k in 0..starts.len() {
+        let idx = starts[starts.len() - 1 - k]
+        if me.fivegram.lookup(t[idx..]) is .Some(row) {
+            for w in row.split(" ") {
+                if !w.is_empty() { out.push(w.clone()) }
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn Language.empty() -> Language {
+    Language {
+        model: osk.ngm.Model.empty(),
+        evidence: Map.new<str, Evidence>(),
+        words: Vec.new<str>(),
+        priors: Vec.new<i32>(),
+        trusted: Vec.new<bool>(),
+        core: Vec.new<bool>(),
+        dictionary: Vec.new<str>(),
+        fivegram: Map.new<str, str>(),
+    }
+}
+
+pub fn load(dir: str) -> Language needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Language.load(dir)?
+}
+
+test "lexicon data" {
+    provide { std.sys.Host } {
+        let l = load("data")?
+        assert l.known("breakfasts")
+        assert !l.is_core("breakfasts")
+        assert !l.known("coffe")
+        assert l.known("don't")
+        assert l.followers("i don't know").len() > 0
+        assert l.followers("i don't know")[0] == "if"
+        let r = l.prefix_range("the")
+        assert r.1 > r.0
+    }
+}

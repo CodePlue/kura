@@ -1,0 +1,419 @@
+// bandage-ignore-file test-only-definition -- Synthetic mel-spectrogram tests use this configuration.
+namespace osk.infer_mel
+
+// Parameterized audio Mel-spectrogram front-end for pure-Blood ASR models.
+// Default preset matches Cohere Transcribe 2 / Nano (16 kHz, 128 mels,
+// n_fft=512, win=400, hop=160, dither=1e-5, pre_emphasis=0.97,
+// symmetric Hann window, zero-padded center STFT, natural log + per-feature Z-norm).
+
+priv const TAU: f32 = 6.283185307179586f32
+
+@derive(Copy, Eq)
+pub enum MelNorm {
+    FeatureNormLn
+}
+
+@derive(Copy)
+pub struct MelConfig {
+    pub sample_rate: u64
+    pub n_fft: u64
+    pub win_length: u64
+    pub hop_length: u64
+    pub n_mels: u64
+    pub pre_emphasis: f32
+    pub dither: f32
+    pub pad_zero: bool
+    pub drop_last_frame: bool
+    pub symmetric_hann: bool
+    pub norm: MelNorm
+}
+
+pub fn MelConfig.cohere_transcribe_2() -> MelConfig {
+    MelConfig {
+        sample_rate: 16000,
+        n_fft: 512,
+        win_length: 400,
+        hop_length: 160,
+        n_mels: 128,
+        pre_emphasis: 0.97f32,
+        dither: 1e-5f32,
+        pad_zero: true,
+        drop_last_frame: true,
+        symmetric_hann: true,
+        norm: .FeatureNormLn,
+    }
+}
+
+// Slaney mel scale conversions (matches librosa / Hugging Face CohereAsrFeatureExtractor)
+priv fn hz_to_mel_slaney(hz: f64) -> f64 {
+    let f_sp = 200.0 / 3.0
+    let min_log_hz = 1000.0
+    let min_log_mel = min_log_hz / f_sp
+    let logstep = std.f64.ln(6.4) / 27.0
+    if hz >= min_log_hz {
+        min_log_mel + std.f64.ln(hz / min_log_hz) / logstep
+    } else {
+        hz / f_sp
+    }
+}
+
+priv fn mel_to_hz_slaney(mel: f64) -> f64 {
+    let f_sp = 200.0 / 3.0
+    let min_log_hz = 1000.0
+    let min_log_mel = min_log_hz / f_sp
+    let logstep = std.f64.ln(6.4) / 27.0
+    if mel >= min_log_mel {
+        min_log_hz * std.f64.exp(logstep * (mel - min_log_mel))
+    } else {
+        mel * f_sp
+    }
+}
+
+// Generates Slaney-normalized triangular Mel filterbank: [n_mels, n_fft/2 + 1]
+pub fn build_slaney_filterbank(n_mels: u64, n_fft: u64, sample_rate: u64) -> Vec<f32> {
+    let n_bins = n_fft / 2 + 1
+    let sr = sample_rate.to_f64()
+    let fmax = sr * 0.5
+    let m_min = hz_to_mel_slaney(0.0)
+    let m_max = hz_to_mel_slaney(fmax)
+    let n_pts = n_mels + 2
+    let f_pts = Vec.with_capacity<f64>(n_pts)
+    for i in 0..n_pts {
+        let m = m_min + (m_max - m_min) * (i.to_f64() / (n_pts - 1).to_f64())
+        f_pts.push(mel_to_hz_slaney(m))
+    }
+    let fb = Vec.with_capacity<f32>(n_mels * n_bins)
+    for _ in 0..(n_mels * n_bins) { fb.push(0.0f32) }
+    let fb_m = fb.slice_mut(0, n_mels * n_bins)
+    for m in 0..n_mels {
+        let f_left = f_pts[m]
+        let f_center = f_pts[m + 1]
+        let f_right = f_pts[m + 2]
+        let enorm = 2.0 / (f_right - f_left)
+        let row = m * n_bins
+        for k in 0..n_bins {
+            let freq = k.to_f64() * sr / n_fft.to_f64()
+            let v: f64 = if freq > f_left && freq <= f_center {
+                (freq - f_left) / (f_center - f_left)
+            } else if freq > f_center && freq < f_right {
+                (f_right - freq) / (f_right - f_center)
+            } else {
+                0.0
+            }
+            fb_m[row + k] = (v * enorm).to_f32()
+        }
+    }
+    fb
+}
+
+// Deterministic Box-Muller Gaussian dither seeded by waveform length
+// (prevents digital silence from collapsing to all-zero normalized frames).
+priv fn add_gaussian_dither(mut sig: [f32], dither: f32, seed: u64) {
+    if dither <= 0.0f32 || sig.len() == 0 { return }
+    let st: u64 = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed ^ 0x9E3779B97F4A7C15u64 }
+    let i: u64 = 0
+    while i < sig.len() {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u1 = ((st >> 11).to_f64() / 9007199254740992.0)
+        let u1_safe = if u1 < 1e-12 { 1e-12 } else { u1 }
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u2 = ((st >> 11).to_f64() / 9007199254740992.0)
+        let r = (-2.0 * std.f64.ln(u1_safe)).sqrt()
+        let theta = 6.283185307179586 * u2
+        sig[i] = sig[i] + dither * (r * std.f64.cos(theta)).to_f32()
+        if i + 1 < sig.len() {
+            sig[i + 1] = sig[i + 1] + dither * (r * std.f64.sin(theta)).to_f32()
+        }
+        i += 2
+    }
+}
+
+// In-place iterative radix-2 Cooley-Tukey FFT (for power-of-2 n_fft like 512)
+priv fn fft_radix2_inplace(mut re: [f32], mut im: [f32], n: u64) {
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let ang_step = -TAU / len.to_f32()
+        let wlen_r = std.f32.cos(ang_step)
+        let wlen_i = std.f32.sin(ang_step)
+        let i: u64 = 0
+        while i < n {
+            let wr = 1.0f32
+            let wi = 0.0f32
+            for k in 0..half {
+                let u_r = re[i + k]
+                let u_i = im[i + k]
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr
+                re[i + k] = u_r + v_r
+                im[i + k] = u_i + v_i
+                re[i + k + half] = u_r - v_r
+                im[i + k + half] = u_i - v_i
+                let nwr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = nwr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+// Compute log-Mel spectrogram in time-major layout [n_frames, n_mels].
+// If `custom_filters` is non-empty, uses it (e.g. `fe.mel_fb` from GGUF);
+// otherwise builds the Slaney filterbank dynamically.
+// If `custom_window` is non-empty, uses it (e.g. `fe.window` from GGUF);
+// otherwise generates the Hann window.
+pub fn compute_mel_time_major_par(
+    pcm_in: [f32],
+    cfg: MelConfig,
+    custom_filters: [f32],
+    custom_window: [f32],
+) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let n_fft = cfg.n_fft
+    let win_len = cfg.win_length
+    let hop = cfg.hop_length
+    let n_mels = cfg.n_mels
+    let n_bins = n_fft / 2 + 1
+    let half_fft = n_fft / 2
+
+    // 1. Copy + optional dither + pre-emphasis
+    let dithered = Vec.with_capacity<f32>(pcm_in.len())
+    for i in 0..pcm_in.len() { dithered.push(pcm_in[i]) }
+    if cfg.dither > 0.0f32 && dithered.len() > 0 {
+        let dlen = dithered.len()
+        add_gaussian_dither(mut dithered.slice_mut(0, dlen), cfg.dither, dlen)
+    }
+    let sig = Vec.with_capacity<f32>(dithered.len())
+    if cfg.pre_emphasis > 0.0f32 && dithered.len() > 0 {
+        sig.push(dithered[0])
+        for i in 1..dithered.len() {
+            sig.push(dithered[i] - cfg.pre_emphasis * dithered[i - 1])
+        }
+    } else {
+        for i in 0..dithered.len() { sig.push(dithered[i]) }
+    }
+
+    // 2. Determine frame count
+    let stft_frames = if sig.len() == 0 { 1u64 } else { sig.len() / hop + 1 }
+    let n_frames = if cfg.drop_last_frame && stft_frames > 1 { stft_frames - 1 } else { stft_frames }
+
+    // Center-pad left by n_fft/2 and right so every frame fits cleanly
+    let need_len = n_frames * hop + n_fft
+    let padded = Vec.with_capacity<f32>(need_len)
+    for _ in 0..need_len { padded.push(0.0f32) }
+    let pad_m = padded.slice_mut(0, need_len)
+    if sig.len() > 0 {
+        if !cfg.pad_zero {
+            for i in 0..half_fft {
+                let src_i = half_fft - i
+                let clamped = if src_i < sig.len() { src_i } else { sig.len() - 1 }
+                pad_m[i] = sig[clamped]
+            }
+        }
+        let copy_n = if sig.len() < need_len - half_fft { sig.len() } else { need_len - half_fft }
+        for i in 0..copy_n {
+            pad_m[half_fft + i] = sig[i]
+        }
+    }
+    let pad_v = padded.view_of()
+
+    // 3. Window centered in n_fft when win_len < n_fft
+    let win = Vec.with_capacity<f32>(n_fft)
+    for _ in 0..n_fft { win.push(0.0f32) }
+    let win_m = win.slice_mut(0, n_fft)
+    let win_pad = (n_fft - win_len) / 2
+    if custom_window.len() >= win_len {
+        for i in 0..win_len {
+            win_m[win_pad + i] = custom_window[i]
+        }
+    } else {
+        let denom = if cfg.symmetric_hann && win_len > 1 { (win_len - 1).to_f32() } else { win_len.to_f32() }
+        for i in 0..win_len {
+            win_m[win_pad + i] = 0.5f32 * (1.0f32 - std.f32.cos(TAU * i.to_f32() / denom))
+        }
+    }
+    let win_v = win.view_of()
+
+    // 4. Filterbank [n_mels, n_bins]
+    let fb_owned = if custom_filters.len() >= n_mels * n_bins {
+        Vec.new<f32>()
+    } else {
+        build_slaney_filterbank(n_mels, n_fft, cfg.sample_rate)
+    }
+    let fb_v: [f32] = if custom_filters.len() >= n_mels * n_bins {
+        custom_filters
+    } else {
+        fb_owned.view_of()
+    }
+
+    // 5. Optional DFT tables for non-power-of-2 n_fft
+    let use_radix2 = is_power_of_two(n_fft)
+    let cos_tbl = Vec.with_capacity<f32>(if use_radix2 { 0 } else { n_bins * n_fft })
+    let sin_tbl = Vec.with_capacity<f32>(if use_radix2 { 0 } else { n_bins * n_fft })
+    if !use_radix2 {
+        for k in 0..n_bins {
+            let step = TAU * k.to_f32() / n_fft.to_f32()
+            for n in 0..n_fft {
+                let ang = step * n.to_f32()
+                cos_tbl.push(std.f32.cos(ang))
+                sin_tbl.push(-std.f32.sin(ang))
+            }
+        }
+    }
+    let cos_v = cos_tbl.view_of()
+    let sin_v = sin_tbl.view_of()
+
+    // 6. Compute per-frame mel energies in parallel into [n_frames, n_mels]
+    let mel_tf = Vec.with_capacity<f32>(n_frames * n_mels)
+    for _ in 0..(n_frames * n_mels) { mel_tf.push(0.0f32) }
+    let chunk_f: u64 = if n_frames >= 64 { 16 } else if n_frames >= 16 { 4 } else { 1 }
+    std.tasks.par_for_chunks_mut(mut mel_tf.slice_mut(0, n_frames * n_mels), chunk_f * n_mels) { ci, mut slice =>
+        let f0 = ci * chunk_f
+        let nf = slice.len() / n_mels
+        let frame = Vec.with_capacity<f32>(n_fft)
+        let im = Vec.with_capacity<f32>(if use_radix2 { n_fft } else { 0 })
+        let mag2 = Vec.with_capacity<f32>(n_bins)
+        for _ in 0..n_fft { frame.push(0.0f32) }
+        if use_radix2 { for _ in 0..n_fft { im.push(0.0f32) } }
+        for _ in 0..n_bins { mag2.push(0.0f32) }
+        let fr_m = frame.slice_mut(0, n_fft)
+        let mag_m = mag2.slice_mut(0, n_bins)
+
+        for df in 0..nf {
+            let f = f0 + df
+            let off = f * hop
+            for i in 0..n_fft {
+                fr_m[i] = pad_v[off + i] * win_v[i]
+            }
+            if use_radix2 {
+                let im_m = im.slice_mut(0, n_fft)
+                for i in 0..n_fft { im_m[i] = 0.0f32 }
+                fft_radix2_inplace(mut fr_m, mut im_m, n_fft)
+                for k in 0..n_bins {
+                    mag_m[k] = fr_m[k] * fr_m[k] + im_m[k] * im_m[k]
+                }
+            } else {
+                for k in 0..n_bins {
+                    let tb = k * n_fft
+                    let re_s = osk.infer_ops.dot_f32_slices(fr_m, 0, cos_v, tb, n_fft)
+                    let im_s = osk.infer_ops.dot_f32_slices(fr_m, 0, sin_v, tb, n_fft)
+                    mag_m[k] = re_s * re_s + im_s * im_s
+                }
+            }
+            let ob = df * n_mels
+            for m in 0..n_mels {
+                slice[ob + m] = osk.infer_ops.dot_f32_slices(fb_v, m * n_bins, mag_m, 0, n_bins)
+            }
+        }
+    }
+
+    // 7. Apply log + per-feature Z-normalization in-place on [n_frames, n_mels]
+    // Process contiguous rows [n_mels] with AVX2 f32x8 accumulators (eliminates stride-128 cache misses!)
+    let out_m = mel_tf.slice_mut(0, n_frames * n_mels)
+    match cfg.norm {
+        .FeatureNormLn => {
+            let guard = 5.9604645e-8f32 // 2^-24
+            // Step 7a: parallel per-frame log(x + guard)
+            let log_chunk: u64 = if n_frames >= 64 { 16 } else { 4 }
+            std.tasks.par_for_chunks_mut(mut out_m, log_chunk * n_mels) { _, mut slice =>
+                for i in 0..slice.len() {
+                    slice[i] = std.f32.ln(slice[i] + guard)
+                }
+            }
+            // Step 7b: SIMD row-wise mean & variance across frames (contiguous in m!)
+            let mean_v = Vec.with_capacity<f32>(n_mels)
+            let inv_std_v = Vec.with_capacity<f32>(n_mels)
+            for _ in 0..n_mels { mean_v.push(0.0f32); inv_std_v.push(0.0f32) }
+            let mean_m = mean_v.slice_mut(0, n_mels)
+            let var_m = inv_std_v.slice_mut(0, n_mels)
+            for f in 0..n_frames {
+                let row = f * n_mels
+                let m: u64 = 0
+                while m + 8 <= n_mels {
+                    let s = std.simd.f32x8.add(std.simd.f32x8.load_slice(mean_m, m), std.simd.f32x8.load_slice(out_m, row + m))
+                    std.simd.f32x8.store_slice(s, mut mean_m, m)
+                    m += 8
+                }
+                while m < n_mels { mean_m[m] = mean_m[m] + out_m[row + m]; m += 1 }
+            }
+            let inv_nf = 1.0f32 / n_frames.to_f32()
+            for m in 0..n_mels { mean_m[m] = mean_m[m] * inv_nf }
+            for f in 0..n_frames {
+                let row = f * n_mels
+                let m: u64 = 0
+                while m + 8 <= n_mels {
+                    let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(out_m, row + m), std.simd.f32x8.load_slice(mean_m, m))
+                    let v = std.simd.f32x8.fma(d, d, std.simd.f32x8.load_slice(var_m, m))
+                    std.simd.f32x8.store_slice(v, mut var_m, m)
+                    m += 8
+                }
+                while m < n_mels {
+                    let d = out_m[row + m] - mean_m[m]
+                    var_m[m] = var_m[m] + d * d
+                    m += 1
+                }
+            }
+            let denom = if n_frames > 1 { (n_frames - 1).to_f32() } else { 1.0f32 }
+            for m in 0..n_mels {
+                var_m[m] = 1.0f32 / ((var_m[m] / denom).sqrt() + 1e-5f32)
+            }
+            let mv_ro = mean_v.view_of()
+            let iv_ro = inv_std_v.view_of()
+            std.tasks.par_for_chunks_mut(mut out_m, log_chunk * n_mels) { _, mut slice =>
+                let nf = slice.len() / n_mels
+                for df in 0..nf {
+                    let row = df * n_mels
+                    let m: u64 = 0
+                    while m + 8 <= n_mels {
+                        let x = std.simd.f32x8.load_slice(slice, row + m)
+                        let mn = std.simd.f32x8.load_slice(mv_ro, m)
+                        let iv = std.simd.f32x8.load_slice(iv_ro, m)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.sub(x, mn), iv), mut slice, row + m)
+                        m += 8
+                    }
+                    while m < n_mels {
+                        slice[row + m] = (slice[row + m] - mv_ro[m]) * iv_ro[m]
+                        m += 1
+                    }
+                }
+            }
+        }
+    }
+    (mel_tf, n_frames)
+}
+
+test "infer_mel cohere spectrogram" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 0.25s 440 Hz sine wave @ 16 kHz -> 4000 / 160 = 25 frames (drop_last_frame = true)
+        let pcm = Vec.with_capacity<f32>(4000)
+        for i in 0..4000u64 {
+            pcm.push(0.5f32 * std.f32.sin(TAU * 440.0f32 * i.to_f32() / 16000.0f32))
+        }
+        let empty = Vec.new<f32>()
+        let c = compute_mel_time_major_par(
+            pcm.view_of(),
+            MelConfig.cohere_transcribe_2(),
+            empty.view_of(),
+            empty.view_of(),
+        )
+        assert c.1 == 25 && c.0.len() == 128 * 25
+    }
+}

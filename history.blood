@@ -1,0 +1,295 @@
+// bandage-ignore-file test-only-definition -- Persistence helper is exercised by history round-trip tests.
+namespace osk.history
+
+// Persistence boundary between pure osk.predict.Predictor and disk.
+// Reads/writes user_history.sqlite3 directly via libsqlite3 (compatible with
+// Rust osk-backend) with fallback to legacy user_history.tsv.
+
+priv const SQLITE_OK: i32 = 0
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+priv const SQLITE_OPEN_READONLY: i32 = 1
+priv const SQLITE_OPEN_READWRITE: i32 = 2
+priv const SQLITE_OPEN_CREATE: i32 = 4
+priv const SQLITE_TRANSIENT: i64 = -1
+
+priv fn read_sqlite_col_text(stmt: u64, col: i32) -> str needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return "" }
+    let ptr = osk.platform.Native.sqlite3_column_text(stmt, col)
+    if ptr.is_null() { return "" }
+    let n = osk.platform.Native.sqlite3_column_bytes(stmt, col)
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        b.push_byte(ptr.read_at(i))
+    }
+    try { b.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn load_sqlite_tsv(path: str) -> Option<str> needs { std.sys.Fs, osk.platform.Native, std.Unsafe } fails { std.Malformed } {
+    if !(std.os.target() is .Linux) { return .None }
+    let present = try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let st = std.sys.Fs.stat(path)?
+        st.len > 0
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !present { return .None }
+
+    let db_slot = osk.platform.PtrSlot { ptr: 0 }
+    let open_rc = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path)?
+        osk.platform.Native.sqlite3_open_v2(cpath, mut db_slot, SQLITE_OPEN_READONLY, 0)
+    }
+    if open_rc != SQLITE_OK {
+        if db_slot.ptr != 0 { let _ = osk.platform.Native.sqlite3_close(db_slot.ptr) }
+        fail std.Malformed { at: 0 }
+    }
+    let db = db_slot.ptr
+    defer { let _ = osk.platform.Native.sqlite3_close(db) }
+
+    let stmt_slot = osk.platform.PtrSlot { ptr: 0 }
+    let sql = c"SELECT kind, context, word, weight FROM history ORDER BY rowid"
+    if osk.platform.Native.sqlite3_prepare_v2(db, sql, -1, mut stmt_slot, 0) != SQLITE_OK {
+        fail std.Malformed { at: 0 }
+    }
+    let stmt = stmt_slot.ptr
+    defer { let _ = osk.platform.Native.sqlite3_finalize(stmt) }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    while osk.platform.Native.sqlite3_step(stmt) == SQLITE_ROW {
+        let k = read_sqlite_col_text(stmt, 0)
+        let c = read_sqlite_col_text(stmt, 1)
+        let w = read_sqlite_col_text(stmt, 2)
+        let wt = osk.platform.Native.sqlite3_column_int64(stmt, 3)
+        out.push_str(k)
+        out.push_byte('\t')
+        out.push_str(c)
+        out.push_byte('\t')
+        out.push_str(w)
+        out.push_byte('\t')
+        out.push_i64(wt)
+        out.push_byte('\n')
+    }
+    .Some(out.into_str()?)
+}
+
+pub fn save_sqlite_tsv(path: str, tsv: str) -> bool needs { std.sys.Fs, osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return false }
+    let db_slot = osk.platform.PtrSlot { ptr: 0 }
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+    let open_rc = provide { std.mem.Arena } {
+        try {
+            let cpath = std.ffi.CStr.from_str(path)?
+            let rc = osk.platform.Native.sqlite3_open_v2(cpath, mut db_slot, flags, 0)
+            if rc == SQLITE_OK {
+                let _ = osk.platform.Native.chmod(cpath, 384) // 0600
+            }
+            rc
+        } catch {
+            std.Malformed { .. } => -1
+        }
+    }
+    if open_rc != SQLITE_OK {
+        if db_slot.ptr != 0 { let _ = osk.platform.Native.sqlite3_close(db_slot.ptr) }
+        return false
+    }
+    let db = db_slot.ptr
+    defer { let _ = osk.platform.Native.sqlite3_close(db) }
+    let _ = osk.platform.Native.sqlite3_busy_timeout(db, 25)
+
+    let ddl = c"BEGIN IMMEDIATE;CREATE TABLE IF NOT EXISTS history(kind TEXT NOT NULL, context TEXT NOT NULL, word TEXT NOT NULL, weight INTEGER NOT NULL);DELETE FROM history;"
+    if osk.platform.Native.sqlite3_exec(db, ddl, 0, 0, 0) != SQLITE_OK {
+        return false
+    }
+
+    let stmt_slot = osk.platform.PtrSlot { ptr: 0 }
+    if osk.platform.Native.sqlite3_prepare_v2(db, c"INSERT INTO history VALUES (?,?,?,?)", -1, mut stmt_slot, 0) != SQLITE_OK {
+        let _ = osk.platform.Native.sqlite3_exec(db, c"ROLLBACK;", 0, 0, 0)
+        return false
+    }
+    let stmt = stmt_slot.ptr
+    let ok = true
+    for raw_line in tsv.lines() {
+        let line = if raw_line.ends_with("\r") { raw_line[..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 4 { continue }
+        let wt = try { std.num.parse_i64(parts[3])? } catch {
+            std.Malformed { .. } => 0i64
+            std.Overflow { .. } => 0i64
+        }
+        let step_rc = provide { std.mem.Arena } {
+            try {
+                let c0 = std.ffi.CStr.from_str(parts[0])?
+                let c1 = std.ffi.CStr.from_str(parts[1])?
+                let c2 = std.ffi.CStr.from_str(parts[2])?
+                let _ = osk.platform.Native.sqlite3_reset(stmt)
+                let _ = osk.platform.Native.sqlite3_clear_bindings(stmt)
+                let _ = osk.platform.Native.sqlite3_bind_text(stmt, 1, c0, parts[0].len().to_i32(), SQLITE_TRANSIENT)
+                let _ = osk.platform.Native.sqlite3_bind_text(stmt, 2, c1, parts[1].len().to_i32(), SQLITE_TRANSIENT)
+                let _ = osk.platform.Native.sqlite3_bind_text(stmt, 3, c2, parts[2].len().to_i32(), SQLITE_TRANSIENT)
+                let _ = osk.platform.Native.sqlite3_bind_int64(stmt, 4, wt)
+                osk.platform.Native.sqlite3_step(stmt)
+            } catch {
+                std.Malformed { .. } => -1
+            }
+        }
+        if step_rc != SQLITE_DONE {
+            ok = false
+            break
+        }
+    }
+    let _ = osk.platform.Native.sqlite3_finalize(stmt)
+    if !ok || osk.platform.Native.sqlite3_exec(db, c"COMMIT;", 0, 0, 0) != SQLITE_OK {
+        let _ = osk.platform.Native.sqlite3_exec(db, c"ROLLBACK;", 0, 0, 0)
+        return false
+    }
+    true
+}
+
+pub fn history_path() -> str needs { std.sys.Env } {
+    std.path.join(osk.platform.data_base_dir(), "user_history.tsv")
+}
+
+pub fn sqlite_path_for(tsv_path: str) -> str {
+    if tsv_path.ends_with(".tsv") {
+        let base = tsv_path[..tsv_path.len() - 4].clone()
+        base.push(".sqlite3")
+        return base
+    }
+    let out = tsv_path.clone()
+    out.push(".sqlite3")
+    out
+}
+
+pub fn load_tsv_from(mut p: osk.predict.Predictor, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        p.load_history_tsv(text)
+    }
+}
+
+pub fn save_tsv_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try {
+        let parent = std.path.parent(path)?
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    } catch {
+        std.NotFound { .. } => {}
+        std.sys.IoError { .. } => {}
+    }
+    let raw = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, raw.view_of())?
+}
+
+pub fn load_history(mut p: osk.predict.Predictor) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } fails { std.sys.IoError, std.Malformed } {
+    let legacy = history_path()
+    let db = sqlite_path_for(legacy)
+    if load_sqlite_tsv(db)? is .Some(text) {
+        if !text.is_empty() {
+            p.load_history_tsv(text)
+        }
+        return
+    }
+    if std.sys.Fs.exists(legacy)? {
+        load_tsv_from(mut p, legacy)?
+        return
+    }
+    // Seamless fallback from legacy osk data directory if Kura history doesn't exist yet
+    let old_dir = osk.platform.legacy_data_base_dir()
+    let old_tsv = std.path.join(old_dir, "user_history.tsv")
+    let old_db = sqlite_path_for(old_tsv)
+    if old_db != db {
+        if load_sqlite_tsv(old_db)? is .Some(text) {
+            if !text.is_empty() {
+                p.load_history_tsv(text)
+            }
+            return
+        }
+    }
+    if old_tsv != legacy && std.sys.Fs.exists(old_tsv)? {
+        load_tsv_from(mut p, old_tsv)?
+        return
+    }
+    if std.os.target() is .Windows {
+        if osk.platform.config_base_dir() is .Some(cfg_dir) {
+            let roaming = std.path.join(cfg_dir, "user_history.tsv")
+            if roaming != legacy && std.sys.Fs.exists(roaming)? {
+                load_tsv_from(mut p, roaming)?
+            }
+        }
+    }
+}
+
+pub fn save_history_if_dirty(mut p: osk.predict.Predictor) needs { std.sys.Env, std.sys.Fs, osk.platform.Native } fails { std.sys.IoError } {
+    if !p.take_history_dirty() { return }
+    let legacy = history_path()
+    let db = sqlite_path_for(legacy)
+    errdefer { p.mark_history_dirty() }
+    let _ = try {
+        let parent = std.path.parent(db)?
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    } catch {
+        std.NotFound { .. } => {}
+        std.sys.IoError { .. } => {}
+    }
+    let text = p.history_tsv()
+    if !save_sqlite_tsv(db, text) {
+        save_tsv_to(legacy, text)?
+    }
+}
+
+pub fn configure_prediction_live(mut p: osk.predict.Predictor) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } fails { std.sys.IoError, std.Malformed } {
+    let phrases = match std.sys.Env.var("OSK_PHRASES") {
+        .Some(v) => v != "0"
+        .None => true
+    }
+    p.set_phrases(phrases)
+    if std.sys.Env.var("OSK_LEARNING") is .Some(v) {
+        if v == "0" {
+            p.set_learning(false)
+            return
+        }
+    }
+    errdefer { p.set_learning(false) }
+    load_history(mut p)?
+}
+
+pub fn save_history_if_dirty_at(mut p: osk.predict.Predictor, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !p.take_history_dirty() { return }
+    let text = p.history_tsv()
+    errdefer { p.mark_history_dirty() }
+    save_tsv_to(path, text)?
+}
+
+test "history tsv and sqlite save and reload" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let dir = std.r#test.TempDir.with_prefix("osk-hist-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let path = std.path.join(std.path.join(dir.path(), "osk"), "user_history.tsv")
+        let p = osk.predict.Predictor.new()
+        p.commit("hello")
+        p.commit("world")
+        p.commit("hello")
+        save_history_if_dirty_at(mut p, path)?
+        let p2 = osk.predict.Predictor.new()
+        load_tsv_from(mut p2, path)?
+        assert p2.is_learned("hello")
+        assert p2.is_learned("world")
+        assert !p.take_history_dirty()
+
+        // Direct Blood -> libsqlite3 round-trip (Linux)
+        if std.os.target() is .Linux {
+            let db = std.path.join(dir.path(), "user_history.sqlite3")
+            assert load_sqlite_tsv(db)? is .None
+            let tsv = "u\thello\t\t3\nb\thello\tworld\t2\n"
+            assert save_sqlite_tsv(db, tsv)
+            let loaded = load_sqlite_tsv(db)?
+            assert loaded == .Some(tsv)
+        }
+    }
+}

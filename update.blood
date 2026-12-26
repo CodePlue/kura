@@ -1,0 +1,481 @@
+namespace osk.update
+
+// One-click GitHub Releases auto-updater for Kura (Linux & Windows).
+// Checks the latest GitHub Release asynchronously, surfaces a top-bar download
+// button when a newer version is available, downloads the platform release,
+// atomically replaces the running executable, and relaunches Kura.
+
+pub struct ReleaseInfo {
+    pub version: str
+    pub asset_url: str
+    pub asset_name: str
+    pub html_url: str
+}
+
+pub struct UpdateEnv {
+    pub api_url: str
+    pub cache_dir: str
+    pub data_dir: str
+    pub mock_version: str
+    pub mock_url: str
+}
+
+pub enum UpdateCmd {
+    Check { env: UpdateEnv }
+    Install { info: ReleaseInfo, exe_path: str, cache_dir: str, data_dir: str }
+    Shutdown
+}
+
+pub enum UpdateEvent {
+    Available { info: ReleaseInfo }
+    UpToDate
+    Progress { msg: str }
+    Installed { version: str, exe_path: str }
+    Failed { msg: str }
+}
+
+pub fn current_env() -> UpdateEnv needs { std.sys.Env } {
+    let api_url = osk.platform.env_var_compat("KURA_UPDATE_API_URL", "OSK_UPDATE_API_URL")
+        ?? "https://api.github.com/repos/${osk.platform.GITHUB_REPO}/releases/latest"
+    let mock_version = osk.platform.env_var_compat("KURA_UPDATE_MOCK_VERSION", "OSK_UPDATE_MOCK_VERSION") ?? ""
+    let mock_url = osk.platform.env_var_compat("KURA_UPDATE_MOCK_URL", "OSK_UPDATE_MOCK_URL") ?? ""
+    UpdateEnv {
+        api_url,
+        cache_dir: osk.platform.cache_base_dir(),
+        data_dir: osk.platform.data_base_dir(),
+        mock_version,
+        mock_url,
+    }
+}
+
+priv fn parse_u64_prefix(s: str) -> u64 {
+    let bs: [u8] = s
+    let val: u64 = 0
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c < '0' || c > '9' { break }
+        val = val * 10 + (c - '0').to_u64()
+    }
+    val
+}
+
+pub fn parse_semver(raw: str) -> (u64, u64, u64) {
+    let t = raw.trim()
+    let clean = if t.starts_with("v") || t.starts_with("V") { t[1..].clone() } else { t.clone() }
+    let parts = clean.split(".")
+    let maj = if parts.len() > 0 { parse_u64_prefix(parts[0]) } else { 0u64 }
+    let min = if parts.len() > 1 { parse_u64_prefix(parts[1]) } else { 0u64 }
+    let pat = if parts.len() > 2 { parse_u64_prefix(parts[2]) } else { 0u64 }
+    (maj, min, pat)
+}
+
+pub fn normalize_version(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("v") || t.starts_with("V") { t[1..].clone() } else { t.clone() }
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let a = parse_semver(candidate)
+    let b = parse_semver(current)
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+priv fn asset_score(name: str, is_windows: bool) -> i32 {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".sha256") || low.ends_with(".sig") || low.ends_with(".asc") || low.ends_with(".txt") {
+        return 0
+    }
+    if is_windows {
+        // Standalone .exe lets Windows self-update natively via URLDownloadToFileW with zero subprocesses
+        if low == "kura-windows-x86_64.exe" { return 100 }
+        if low == "kura-windows-x86_64.zip" { return 85 }
+        if low.contains("win") && (low.contains("x86_64") || low.contains("x64") || low.contains("amd64")) {
+            if low.ends_with(".exe") { return 80 }
+            if low.ends_with(".zip") { return 70 }
+        }
+        return 0
+    }
+    if low == "kura-linux-x86_64.tar.gz" { return 100 }
+    if low == "kura-linux-x86_64" { return 90 }
+    if low.contains("linux") && (low.contains("x86_64") || low.contains("x64") || low.contains("amd64")) {
+        if low.ends_with(".tar.gz") || low.ends_with(".tgz") { return 80 }
+        if !low.ends_with(".deb") && !low.ends_with(".rpm") && !low.ends_with(".appimage") { return 65 }
+    }
+    0
+}
+
+pub fn parse_latest_release_json(bytes: [u8], is_windows: bool) -> Option<ReleaseInfo> {
+    let data = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        bytes[3..]
+    } else {
+        bytes
+    }
+    let c = std.json.Cursor.new(data)
+    let tag = try {
+        match c.get_field("tag_name")? {
+            .Some(f) => f.as_str()?.clone()
+            .None => return .None
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    let ver = normalize_version(tag)
+    if ver.is_empty() { return .None }
+
+    let html_url = try {
+        match c.get_field("html_url")? {
+            .Some(f) => f.as_str()?.clone()
+            .None => "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest"
+        }
+    } catch { std.json.Bad { .. } => "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest" }
+
+    let best_score: i32 = 0
+    let best_name = ""
+    let best_url = ""
+    let _ = try {
+        if c.get_field("assets")? is .Some(arr) {
+            let cur = arr
+            loop {
+                if cur.next_elem()? is .Some(el) {
+                    let aname = match el.get_field("name")? {
+                        .Some(f) => f.as_str()?.clone()
+                        .None => ""
+                    }
+                    let aurl = match el.get_field("browser_download_url")? {
+                        .Some(f) => f.as_str()?.clone()
+                        .None => ""
+                    }
+                    if !aname.is_empty() && !aurl.is_empty() {
+                        let sc = asset_score(aname, is_windows)
+                        if sc > best_score {
+                            best_score = sc
+                            best_name = aname
+                            best_url = aurl
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+
+    if best_url.is_empty() { return .None }
+    .Some(ReleaseInfo {
+        version: ver,
+        asset_url: best_url,
+        asset_name: best_name,
+        html_url,
+    })
+}
+
+pub fn update_check_enabled(cfg_enabled: bool) -> bool needs { std.sys.Env } {
+    if !cfg_enabled { return false }
+    if osk.platform.env_var_compat("KURA_NO_UPDATE_CHECK", "OSK_NO_UPDATE_CHECK") == .Some("1") {
+        return false
+    }
+    true
+}
+
+priv fn sh_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4)
+    b.push_byte('\'')
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == '\'' {
+            b.push_str("'\\''")
+        } else {
+            b.push_byte(bs[i])
+        }
+    }
+    b.push_byte('\'')
+    try { b.into_str()? } catch { std.Malformed { .. } => "''" }
+}
+
+priv fn run_linux_sh(cmdline: str) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return false }
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(cmdline)?
+            osk.platform.Native.c_system(cs) == 0
+        } catch { std.Malformed { .. } => false }
+    }
+}
+
+priv fn download_url(url: str, dest: str, timeout_s: str, is_api: bool) -> bool needs { std.sys.Fs, osk.platform.Native } {
+    let _ = try {
+        let parent = std.path.parent(dest)?
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    } catch {
+        std.NotFound { .. } => {}
+        std.sys.IoError { .. } => {}
+    }
+    let _ = try { std.sys.Fs.remove(dest)? } catch { std.sys.IoError { .. } => {} }
+    if std.os.target() is .Windows {
+        return osk.win32.download_url_to_file(url, dest)
+    }
+    let hdr = if is_api { " -H 'Accept: application/vnd.github+json'" } else { "" }
+    let ua = sh_quote("User-Agent: Kura/${osk.platform.APP_VERSION}")
+    let cmd = "curl -fsSL --max-time ${timeout_s}${hdr} -H ${ua} -o ${sh_quote(dest)} ${sh_quote(url)} >/dev/null 2>&1"
+    run_linux_sh(cmd)
+}
+
+pub fn check_latest_with_env(env: UpdateEnv) -> Option<ReleaseInfo> needs { std.sys.Fs, osk.platform.Native } {
+    if !env.mock_version.is_empty() {
+        let ver = normalize_version(env.mock_version)
+        if is_newer(ver, osk.platform.APP_VERSION) {
+            let mock_name = if std.os.target() is .Windows { "kura-windows-x86_64.exe" } else { "kura-linux-x86_64.tar.gz" }
+            return .Some(ReleaseInfo {
+                version: ver,
+                asset_url: env.mock_url.clone(),
+                asset_name: mock_name,
+                html_url: "https://github.com/${osk.platform.GITHUB_REPO}/releases/latest",
+            })
+        }
+        return .None
+    }
+    let tmp = std.path.join(env.cache_dir, "latest-release.json")
+    if !download_url(env.api_url, tmp, "8", true) { return .None }
+    let bytes = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => return .None }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+    let info = match parse_latest_release_json(bytes.view_of(), std.os.target() is .Windows) {
+        .Some(r) => r
+        .None => return .None
+    }
+    if is_newer(info.version, osk.platform.APP_VERSION) {
+        .Some(info)
+    } else {
+        .None
+    }
+}
+
+pub fn check_latest() -> Option<ReleaseInfo> needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+    check_latest_with_env(current_env())
+}
+
+priv fn parent_dir_str(p: str) -> str {
+    let bs: [u8] = p
+    let last: i64 = -1
+    for i in 0..bs.len() {
+        if bs[i] == '/' || bs[i] == '\\' { last = i.to_i64() }
+    }
+    if last <= 0 { return "" }
+    p[..last.to_u64()].clone()
+}
+
+pub fn cleanup_old_binary(exe_path: str) needs { std.sys.Fs } {
+    if exe_path.is_empty() { return }
+    let old = "${exe_path}.old"
+    let _ = try { std.sys.Fs.remove(old)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn find_extracted_binary(dir: str, is_windows: bool) -> Option<str> needs { std.sys.Fs } {
+    let names: [str; 4] = if is_windows {
+        ["kura.exe", "kura/kura.exe", "bin/kura.exe", "osk.exe"]
+    } else {
+        ["kura", "kura/kura", "bin/kura", "osk"]
+    }
+    for rel in names {
+        let cand = std.path.join(dir, rel)
+        let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn sync_data_files(src_data: str, dst_data: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(src_data)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(dst_data, "chime"))? } catch { std.sys.IoError { .. } => return }
+    let files: [str; 8] = [
+        "words.txt", "everyday.txt", "fivegram.tsv", "proper-names.txt",
+        "ngm.bin", "chime/cifg_int8.bin", "chime/LICENSE.md", "chime/NOTICE.txt",
+    ]
+    for f in files {
+        let s = std.path.join(src_data, f)
+        let d = std.path.join(dst_data, f)
+        if try { std.sys.Fs.exists(s)? } catch { std.sys.IoError { .. } => false } {
+            let _ = try {
+                let raw = std.sys.Fs.read(s)?
+                std.sys.Fs.write_atomic(d, raw.view_of())?
+            } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+priv fn chmod_exec(path: str) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.mem.Arena } {
+        let _ = try {
+            let cpath = std.ffi.CStr.from_str(path)?
+            let _ = osk.platform.Native.chmod(cpath, 0o755u32)
+        } catch { std.Malformed { .. } => {} }
+    }
+}
+
+pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str, data_dir: str) -> Result<str, str> needs { std.sys.Fs, osk.platform.Native } {
+    if info.asset_url.is_empty() { return .Err("No release asset URL available") }
+    if exe_path.is_empty() { return .Err("Cannot determine executable path") }
+
+    let stage = std.path.join(cache_dir, "update-stage")
+    let extract_dir = std.path.join(stage, "extract")
+    let _ = try { std.sys.Fs.make_dir_all(extract_dir)? } catch { std.sys.IoError { .. } => return .Err("Cannot create update cache directory") }
+
+    let archive = std.path.join(stage, info.asset_name)
+    if !download_url(info.asset_url, archive, "120", false) {
+        return .Err("Download failed")
+    }
+
+    let is_win = std.os.target() is .Windows
+    let low = std.text.ascii_lower_str(info.asset_name)
+    let new_bin = archive.clone()
+    let extracted_data = ""
+
+    if (low.ends_with(".tar.gz") || low.ends_with(".tgz")) && !is_win {
+        let ok = run_linux_sh("tar -xzf ${sh_quote(archive)} -C ${sh_quote(extract_dir)} >/dev/null 2>&1")
+        if !ok { return .Err("Failed to extract release archive") }
+        match find_extracted_binary(extract_dir, false) {
+            .Some(p) => { new_bin = p }
+            .None => return .Err("Release archive missing kura binary")
+        }
+        extracted_data = std.path.join(extract_dir, "data")
+    } else if low.ends_with(".zip") && is_win {
+        return .Err("Release only contains zip; run Windows installer script to update")
+    }
+
+    let payload = try { std.sys.Fs.read(new_bin)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read downloaded binary")
+    }
+    if payload.len() < 65536 {
+        return .Err("Downloaded binary appears incomplete")
+    }
+
+    let staged_target = "${exe_path}.new"
+    let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+    let wrote = try {
+        std.sys.Fs.write(staged_target, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return .Err("Install path is not writable (try reinstalling in user space)")
+    }
+
+    if is_win {
+        let old = "${exe_path}.old"
+        let _ = try { std.sys.Fs.remove(old)? } catch { std.sys.IoError { .. } => {} }
+        let moved_old = try { std.sys.Fs.rename(exe_path, old)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved_old {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not stage running executable")
+        }
+        let moved_new = try { std.sys.Fs.rename(staged_target, exe_path)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved_new {
+            let _ = try { std.sys.Fs.rename(old, exe_path)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not replace executable")
+        }
+    } else {
+        chmod_exec(staged_target)
+        let swapped = try { std.sys.Fs.rename(staged_target, exe_path)?; true } catch { std.sys.IoError { .. } => false }
+        if !swapped {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not replace executable")
+        }
+    }
+
+    if !extracted_data.is_empty() {
+        let exe_dir = parent_dir_str(exe_path)
+        let sibling_data = std.path.join(exe_dir, "data")
+        let sibling_exists = try { std.sys.Fs.exists(sibling_data)? } catch { std.sys.IoError { .. } => false }
+        if sibling_exists || is_win {
+            sync_data_files(extracted_data, sibling_data)
+        } else {
+            sync_data_files(extracted_data, std.path.join(data_dir, "data"))
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove(archive)? } catch { std.sys.IoError { .. } => {} }
+    .Ok(exe_path.clone())
+}
+
+pub fn install_update(info: ReleaseInfo, exe_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+    install_update_with_dirs(info, exe_path, osk.platform.cache_base_dir(), osk.platform.data_base_dir())
+}
+
+pub fn relaunch_binary(exe_path: str) -> bool needs { osk.platform.Native } {
+    if exe_path.is_empty() { return false }
+    if std.os.target() is .Windows {
+        return osk.win32.launch_detached(exe_path)
+    }
+    run_linux_sh("nohup ${sh_quote(exe_path)} >/dev/null 2>&1 &")
+}
+
+pub fn worker_loop(
+    cmd_ch: view std.sync.Channel<UpdateCmd>,
+    evt_ch: view std.sync.Channel<UpdateEvent>,
+    wake: osk.dictate.WakeHandle,
+) needs { std.sys.Fs, osk.platform.Native } {
+    loop {
+        let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        match move cmd {
+            .Shutdown => break
+            .Check { env } => {
+                match check_latest_with_env(env) {
+                    .Some(info) => {
+                        let _ = evt_ch.send(.Available { info })
+                        osk.dictate.wake_notify(wake)
+                    }
+                    .None => {
+                        let _ = evt_ch.send(.UpToDate)
+                        osk.dictate.wake_notify(wake)
+                    }
+                }
+            }
+            .Install { info, exe_path, cache_dir, data_dir } => {
+                let ver = info.version.clone()
+                let _ = evt_ch.send(.Progress { msg: "Downloading Kura v$ver..." })
+                osk.dictate.wake_notify(wake)
+                match install_update_with_dirs(info, exe_path, cache_dir, data_dir) {
+                    .Ok(path) => {
+                        let _ = evt_ch.send(.Installed { version: ver, exe_path: path })
+                        osk.dictate.wake_notify(wake)
+                    }
+                    .Err(msg) => {
+                        let _ = evt_ch.send(.Failed { msg })
+                        osk.dictate.wake_notify(wake)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "semver parsing and GitHub release asset selection" {
+    assert parse_semver("v1.2.3") == (1, 2, 3)
+    assert parse_semver("0.10.2-rc1") == (0, 10, 2)
+    assert is_newer("v0.2.0", "0.1.0")
+    assert is_newer("0.1.10", "0.1.2")
+    assert !is_newer("0.1.0", "0.1.0")
+    assert !is_newer("0.0.9", "0.1.0")
+    assert sh_quote("a'b") == "'a'\\''b'"
+
+    let sample = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/CodePlue/kura/releases/tag/v0.2.0\",\"assets\":[{\"name\":\"kura-linux-x86_64.tar.gz\",\"browser_download_url\":\"https://example.com/kura-linux-x86_64.tar.gz\"},{\"name\":\"kura-windows-x86_64.exe\",\"browser_download_url\":\"https://example.com/kura-windows-x86_64.exe\"},{\"name\":\"kura-windows-x86_64.zip\",\"browser_download_url\":\"https://example.com/kura-windows-x86_64.zip\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://example.com/SHA256SUMS.txt\"}]}"
+    let raw = std.bytes.of_str(sample)
+    match parse_latest_release_json(raw.view_of(), false) {
+        .Some(r) => {
+            assert r.version == "0.2.0"
+            assert r.asset_name == "kura-linux-x86_64.tar.gz"
+            assert r.asset_url == "https://example.com/kura-linux-x86_64.tar.gz"
+        }
+        .None => assert false
+    }
+    match parse_latest_release_json(raw.view_of(), true) {
+        .Some(r) => {
+            assert r.version == "0.2.0"
+            assert r.asset_name == "kura-windows-x86_64.exe"
+            assert r.asset_url == "https://example.com/kura-windows-x86_64.exe"
+        }
+        .None => assert false
+    }
+}

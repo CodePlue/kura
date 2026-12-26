@@ -1,0 +1,252 @@
+namespace osk.key
+
+// Linux input event codes used by the osk layouts.
+pub const KEY_ESC: u16 = 1
+pub const KEY_1: u16 = 2
+pub const KEY_2: u16 = 3
+pub const KEY_3: u16 = 4
+pub const KEY_4: u16 = 5
+pub const KEY_5: u16 = 6
+pub const KEY_6: u16 = 7
+pub const KEY_7: u16 = 8
+pub const KEY_8: u16 = 9
+pub const KEY_9: u16 = 10
+pub const KEY_0: u16 = 11
+pub const KEY_MINUS: u16 = 12
+pub const KEY_EQUAL: u16 = 13
+pub const KEY_BACKSPACE: u16 = 14
+pub const KEY_TAB: u16 = 15
+pub const KEY_Q: u16 = 16
+pub const KEY_W: u16 = 17
+pub const KEY_E: u16 = 18
+pub const KEY_R: u16 = 19
+pub const KEY_T: u16 = 20
+pub const KEY_Y: u16 = 21
+pub const KEY_U: u16 = 22
+pub const KEY_I: u16 = 23
+pub const KEY_O: u16 = 24
+pub const KEY_P: u16 = 25
+pub const KEY_LEFTBRACE: u16 = 26
+pub const KEY_RIGHTBRACE: u16 = 27
+pub const KEY_ENTER: u16 = 28
+pub const KEY_LEFTCTRL: u16 = 29
+pub const KEY_A: u16 = 30
+pub const KEY_S: u16 = 31
+pub const KEY_D: u16 = 32
+pub const KEY_F: u16 = 33
+pub const KEY_G: u16 = 34
+pub const KEY_H: u16 = 35
+pub const KEY_J: u16 = 36
+pub const KEY_K: u16 = 37
+pub const KEY_L: u16 = 38
+pub const KEY_SEMICOLON: u16 = 39
+pub const KEY_APOSTROPHE: u16 = 40
+pub const KEY_GRAVE: u16 = 41
+pub const KEY_LEFTSHIFT: u16 = 42
+pub const KEY_BACKSLASH: u16 = 43
+pub const KEY_Z: u16 = 44
+pub const KEY_X: u16 = 45
+pub const KEY_C: u16 = 46
+pub const KEY_V: u16 = 47
+pub const KEY_B: u16 = 48
+pub const KEY_N: u16 = 49
+pub const KEY_M: u16 = 50
+pub const KEY_COMMA: u16 = 51
+pub const KEY_DOT: u16 = 52
+pub const KEY_SLASH: u16 = 53
+pub const KEY_RIGHTSHIFT: u16 = 54
+pub const KEY_LEFTALT: u16 = 56
+pub const KEY_SPACE: u16 = 57
+pub const KEY_CAPSLOCK: u16 = 58
+pub const KEY_F1: u16 = 59
+pub const KEY_F2: u16 = 60
+pub const KEY_F3: u16 = 61
+pub const KEY_F4: u16 = 62
+pub const KEY_F5: u16 = 63
+pub const KEY_F6: u16 = 64
+pub const KEY_F7: u16 = 65
+pub const KEY_F8: u16 = 66
+pub const KEY_F9: u16 = 67
+pub const KEY_F10: u16 = 68
+pub const KEY_SCROLLLOCK: u16 = 70
+pub const KEY_F11: u16 = 87
+pub const KEY_F12: u16 = 88
+pub const KEY_RIGHTCTRL: u16 = 97
+pub const KEY_SYSRQ: u16 = 99
+pub const KEY_RIGHTALT: u16 = 100
+pub const KEY_HOME: u16 = 102
+pub const KEY_UP: u16 = 103
+pub const KEY_PAGEUP: u16 = 104
+pub const KEY_LEFT: u16 = 105
+pub const KEY_RIGHT: u16 = 106
+pub const KEY_END: u16 = 107
+pub const KEY_DOWN: u16 = 108
+pub const KEY_PAGEDOWN: u16 = 109
+pub const KEY_INSERT: u16 = 110
+pub const KEY_DELETE: u16 = 111
+pub const KEY_PAUSE: u16 = 119
+pub const KEY_LEFTMETA: u16 = 125
+pub const KEY_RIGHTMETA: u16 = 126
+pub const KEY_KPASTERISK: u16 = 55
+pub const KEY_KPMINUS: u16 = 74
+pub const KEY_KPPLUS: u16 = 78
+pub const KEY_KPENTER: u16 = 96
+pub const KEY_KPSLASH: u16 = 98
+pub const KEY_KPEQUAL: u16 = 117
+pub const KEY_MUTE: u16 = 113
+pub const KEY_VOLUMEDOWN: u16 = 114
+pub const KEY_VOLUMEUP: u16 = 115
+pub const KEY_NEXTSONG: u16 = 163
+pub const KEY_PLAYPAUSE: u16 = 164
+pub const KEY_PREVIOUSSONG: u16 = 165
+pub const KEY_BRIGHTNESSDOWN: u16 = 224
+pub const KEY_BRIGHTNESSUP: u16 = 225
+
+/// How a click on an injectable key behaves.
+@derive(Copy, Eq)
+pub enum Click {
+    Tap
+    Momentary
+    Latch
+    Caps
+}
+
+/// Whether a key injects and how, or is an inert spacing gap.
+@derive(Copy, Eq)
+pub enum KeyKind {
+    Inject { code: u16, click: Click }
+    Gap
+}
+
+/// A key that can be tapped: proof that the key is an injectable tap key.
+@derive(Copy, Eq)
+pub struct TapKey {
+    code: u16
+    letter: bool
+}
+
+pub fn TapKey.code(me: TapKey) -> u16 { me.code }
+pub fn TapKey.is_letter(me: TapKey) -> bool { me.letter }
+
+/// One key. Injectable keys carry their KEY_* code in KeyKind.
+pub struct Key {
+    pub label: Option<str>
+    pub kind: KeyKind
+    pub letter: bool
+    pub width: u16
+    pub repeat: bool
+    pub shift_label: Option<str>
+}
+
+pub fn Key.is_gap(me: Key) -> bool {
+    me.kind is .Gap
+}
+pub fn Key.code(me: Key) -> Option<u16> {
+    match me.kind {
+        .Inject { code, .. } => .Some(code)
+        .Gap => .None
+    }
+}
+pub fn Key.code_u16(me: Key) -> u16 {
+    match me.kind {
+        .Inject { code, .. } => code
+        .Gap => 0
+    }
+}
+pub fn Key.click(me: Key) -> Option<Click> {
+    match me.kind {
+        .Inject { click, .. } => .Some(click)
+        .Gap => .None
+    }
+}
+pub fn Key.tap(me: Key) -> Option<TapKey> {
+    match me.kind {
+        .Inject { code, click: .Tap } => .Some(TapKey { code, letter: me.letter })
+        _ => .None
+    }
+}
+
+pub fn Key.plain(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: false, width, repeat: false, shift_label: .None,
+    }
+}
+pub fn Key.letter(label: str, code: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: true, width: 20, repeat: true, shift_label: .None,
+    }
+}
+pub fn Key.sym(label: str, code: u16, shift_label: str) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: false, width: 20, repeat: true, shift_label: .Some(shift_label.clone()),
+    }
+}
+pub fn Key.sym_wide(label: str, code: u16, shift_label: str, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: false, width, repeat: true, shift_label: .Some(shift_label.clone()),
+    }
+}
+pub fn Key.wide(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: false, width, repeat: false, shift_label: .None,
+    }
+}
+pub fn Key.latch(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Latch },
+        letter: false, width, repeat: false, shift_label: .None,
+    }
+}
+pub fn Key.caps(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Caps },
+        letter: false, width, repeat: false, shift_label: .None,
+    }
+}
+pub fn Key.momentary(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Momentary },
+        letter: false, width, repeat: false, shift_label: .None,
+    }
+}
+pub fn Key.wide_repeat(label: str, code: u16, width: u16) -> Key {
+    Key {
+        label: .Some(label.clone()), kind: .Inject { code, click: .Tap },
+        letter: false, width, repeat: true, shift_label: .None,
+    }
+}
+pub fn Key.space(width: u16) -> Key {
+    Key {
+        label: .None, kind: .Inject { code: KEY_SPACE, click: .Tap },
+        letter: false, width, repeat: true, shift_label: .None,
+    }
+}
+pub fn Key.inert(label: Option<str>, width: u16) -> Key {
+    Key { label: label.clone(), kind: .Gap, letter: false, width, repeat: false, shift_label: .None }
+}
+
+pub struct Row {
+    pub keys: Vec<Key>
+}
+pub fn Row.new(move keys: Vec<Key>) -> Row { Row { keys } }
+pub fn Row.len(me: Row) -> u64 { me.keys.len() }
+pub fn Row.is_empty(me: Row) -> bool { me.keys.is_empty() }
+pub fn Row.width(me: Row) -> u16 {
+    let total: u64 = 0
+    for k in me.keys {
+        total += k.width.to_u64()
+    }
+    total.to_u16()
+}
+
+pub struct Layout {
+    pub name: str
+    pub rows: Vec<Row>
+}
+pub fn Layout.new(move name: str, move rows: Vec<Row>) -> Layout { Layout { name, rows } }
+pub fn Layout.nrows(me: Layout) -> u64 { me.rows.len() }

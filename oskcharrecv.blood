@@ -1,0 +1,381 @@
+namespace osk.tools.charrecv
+
+// Pure-Blood port of `oskcharrecv`: maps an xdg_toplevel window, grabs
+// keyboard focus, decodes incoming key events with libxkbcommon (using
+// the compositor's keymap memfd via SCM_RIGHTS or system default), and
+// prints the resulting symbols + modifier state.
+
+priv const MFD_CLOEXEC: u32 = 1
+priv const SEEK_SET: i32 = 0
+priv const XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1
+priv const XKB_KEY_UP: i32 = 0
+priv const XKB_KEY_DOWN: i32 = 1
+
+priv const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0
+priv const WL_SHM_CREATE_POOL: u16 = 0
+priv const WL_SHM_POOL_CREATE_BUFFER: u16 = 0
+priv const WL_SURFACE_ATTACH: u16 = 1
+priv const WL_SURFACE_DAMAGE: u16 = 2
+priv const WL_SURFACE_COMMIT: u16 = 6
+priv const WL_SEAT_GET_KEYBOARD: u16 = 1
+priv const WL_SEAT_CAP_KEYBOARD: u32 = 2
+
+priv const XDG_WM_BASE_GET_SURFACE: u16 = 2
+priv const XDG_WM_BASE_PONG: u16 = 3
+priv const XDG_SURFACE_GET_TOPLEVEL: u16 = 1
+priv const XDG_SURFACE_ACK_CONFIGURE: u16 = 4
+priv const XDG_TOPLEVEL_SET_TITLE: u16 = 2
+priv const XDG_TOPLEVEL_SET_APP_ID: u16 = 3
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn hex_lower(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_hex(v.to_u64(), 1, .Lower)
+    try { b.into_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn hex_upper_4(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_hex(v.to_u64(), 4, .Upper)
+    try { b.into_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+pub struct KeyDecoder {
+    pub ctx: u64
+    pub state: u64
+}
+
+pub fn KeyDecoder.new() -> KeyDecoder needs { std.sys.Stdio, osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return KeyDecoder { ctx: 0, state: 0 } }
+    let ctx = osk.platform.Native.xkb_context_new(0)
+    let dec = KeyDecoder { ctx, state: 0 }
+    dec.load_default()
+    dec
+}
+
+pub fn KeyDecoder.destroy(mut me: KeyDecoder) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    if me.state != 0 { osk.platform.Native.xkb_state_unref(me.state); me.state = 0 }
+    if me.ctx != 0 { osk.platform.Native.xkb_context_unref(me.ctx); me.ctx = 0 }
+}
+
+pub fn KeyDecoder.load_default(mut me: KeyDecoder) needs { std.sys.Stdio, osk.platform.Native } {
+    if !(std.os.target() is .Linux) || me.ctx == 0 { return }
+    let km = osk.platform.Native.xkb_keymap_new_from_names(me.ctx, 0, 0)
+    if km != 0 {
+        if me.state != 0 { osk.platform.Native.xkb_state_unref(me.state) }
+        me.state = osk.platform.Native.xkb_state_new(km)
+        osk.platform.Native.xkb_keymap_unref(km)
+        print_line("keymap: default (compositor keymap not received)")
+    } else {
+        std.sys.Stdio.eprintln("keymap: failed to compile default keymap")
+    }
+}
+
+pub fn KeyDecoder.load_from_fd(mut me: KeyDecoder, fd: i32, size: u32) needs { std.sys.Stdio, osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    defer { if fd >= 0 { let _ = osk.platform.Native.close_fd(fd) } }
+    if fd < 0 || size == 0 || me.ctx == 0 { return }
+    if osk.platform.Native.lseek(fd, 0, SEEK_SET) < 0 {
+        std.sys.Stdio.eprintln("keymap: failed to seek fd")
+        return
+    }
+    let want = size.to_u64()
+    let data = Vec.with_capacity<u8>(want)
+    for _ in 0..want { data.push(0) }
+    let got: u64 = 0
+    while got < want {
+        let r = osk.platform.Native.read_fd(fd, mut data.slice_mut(got, want - got))
+        if r <= 0 { break }
+        got += r.to_u64()
+    }
+    if got == 0 {
+        std.sys.Stdio.eprintln("keymap: short read from fd")
+        return
+    }
+    // Trim trailing NUL if present
+    let len = got
+    while len > 0 && data[len - 1] == 0 { len -= 1 }
+    let km = osk.platform.Native.xkb_keymap_new_from_buffer(me.ctx, data.view_of(), len, XKB_KEYMAP_FORMAT_TEXT_V1, 0)
+    if km != 0 {
+        if me.state != 0 { osk.platform.Native.xkb_state_unref(me.state) }
+        me.state = osk.platform.Native.xkb_state_new(km)
+        osk.platform.Native.xkb_keymap_unref(km)
+        print_line("keymap loaded")
+    } else {
+        std.sys.Stdio.eprintln("keymap: failed to compile compositor keymap")
+    }
+}
+
+pub fn KeyDecoder.format_key(mut me: KeyDecoder, key: u32, released: bool) -> str needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) || me.state == 0 {
+        return if released { "key $key release (no keymap)" } else { "key $key press (no keymap)" }
+    }
+    let kc = key + 8
+    let dir = if released { XKB_KEY_UP } else { XKB_KEY_DOWN }
+    let _ = osk.platform.Native.xkb_state_update_key(me.state, kc, dir)
+    if released {
+        return "key $key release"
+    }
+    let slot = osk.platform.PtrSlot { ptr: 0 }
+    let n = osk.platform.Native.xkb_state_key_get_syms(me.state, kc, mut slot)
+    let out = "key $key press"
+    if n > 0 && slot.ptr != 0 {
+        let p = std.ffi.Ptr.from_raw<u8>(slot.ptr)
+        for i in 0..n.to_u64() {
+            let off = i * 4
+            let sym = p.read_at(off).to_u32()
+                | (p.read_at(off + 1).to_u32() << 8)
+                | (p.read_at(off + 2).to_u32() << 16)
+                | (p.read_at(off + 3).to_u32() << 24)
+            if sym == 0 {
+                out.push(" <none>")
+            } else {
+                let nbuf = [0u8; 64]
+                let nlen = osk.platform.Native.xkb_keysym_get_name(sym, mut nbuf, 64)
+                if nlen > 0 {
+                    let s = try { std.text.from_utf8_slice(nbuf[0..nlen.to_u64()])? } catch { std.Malformed { .. } => "" }
+                    if !s.is_empty() {
+                        out.push(" ")
+                        out.push(s)
+                    } else {
+                        out.push(" U+")
+                        out.push(hex_upper_4(sym))
+                    }
+                } else {
+                    out.push(" U+")
+                    out.push(hex_upper_4(sym))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn KeyDecoder.on_mods(mut me: KeyDecoder, dep: u32, lat: u32, loc: u32, group: u32) needs { std.sys.Stdio, osk.platform.Native } {
+    if std.os.target() is .Linux && me.state != 0 {
+        let _ = osk.platform.Native.xkb_state_update_mask(me.state, dep, lat, loc, group, 0, 0)
+    }
+    print_line("modifiers depressed=0x${hex_lower(dep)}")
+}
+
+priv fn make_1x1_buffer(mut conn: osk.wayland.WlConn, shm_id: u32) -> Option<(u32, i32)> needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return .None }
+    let fd = osk.platform.Native.memfd_create(c"oskcharrecv", MFD_CLOEXEC)
+    if fd < 0 { return .None }
+    if osk.platform.Native.ftruncate(fd, 4) < 0 {
+        let _ = osk.platform.Native.close_fd(fd)
+        return .None
+    }
+    let px: [u8; 4] = [0x00, 0x00, 0x00, 0xFF]
+    if osk.platform.Native.write_fd(fd, px) != 4 {
+        let _ = osk.platform.Native.close_fd(fd)
+        return .None
+    }
+    let pool_id = conn.alloc_id()
+    let pb = std.bytes.Bytes.with_capacity(8)
+    pb.push_u32_le(pool_id)
+    pb.push_u32_le(4)
+    if !conn.send_msg(shm_id, WL_SHM_CREATE_POOL, pb.view_of(), .Some(fd)) {
+        let _ = osk.platform.Native.close_fd(fd)
+        return .None
+    }
+    let buf_id = conn.alloc_id()
+    let bb = std.bytes.Bytes.with_capacity(24)
+    bb.push_u32_le(buf_id)
+    bb.push_u32_le(0)
+    bb.push_u32_le(1)
+    bb.push_u32_le(1)
+    bb.push_u32_le(4)
+    bb.push_u32_le(0)
+    let _ = conn.send_msg(pool_id, WL_SHM_POOL_CREATE_BUFFER, bb.view_of(), .None)
+    .Some((buf_id, fd))
+}
+
+priv fn send_wl_str_req(mut conn: osk.wayland.WlConn, obj_id: u32, op: u16, s: str) needs { osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(32)
+    osk.wayland.push_wl_str(mut b, s)
+    let _ = conn.send_msg(obj_id, op, b.view_of(), .None)
+}
+
+priv fn pop_front_fd(mut fds: Vec<i32>) -> Option<i32> {
+    if fds.is_empty() { return .None }
+    let first = fds[0]
+    let next = Vec.with_capacity<i32>(fds.len() - 1)
+    for i in 1..fds.len() { next.push(fds[i]) }
+    fds = next
+    .Some(first)
+}
+
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let conn = match osk.wayland.WlConn.connect() {
+        .Some(c) => c
+        .None => { std.sys.Stdio.eprintln("oskcharrecv: no wayland display"); return 1 }
+    }
+    defer { conn.close() }
+
+    let reg_id = conn.alloc_id()
+    let _ = conn.send_u32(osk.wayland.WL_DISPLAY_ID, osk.wayland.WL_DISPLAY_GET_REGISTRY, reg_id)
+    let sync_cb = conn.alloc_id()
+    let _ = conn.send_u32(osk.wayland.WL_DISPLAY_ID, osk.wayland.WL_DISPLAY_SYNC, sync_cb)
+    let _ = conn.flush()
+
+    let comp_id: u32 = 0
+    let wm_id: u32 = 0
+    let seat_id: u32 = 0
+    let shm_id: u32 = 0
+    let done = false
+    while !done && !conn.dead {
+        if conn.wait_readable(3000) <= 0 { break }
+        if !conn.read_nonblocking() { break }
+        loop {
+            match conn.pop_event() {
+                .Some(ev) => {
+                    if ev.obj_id == sync_cb && ev.opcode == 0 {
+                        done = true
+                    } else if ev.obj_id == reg_id && ev.opcode == 0 && ev.payload.len() >= 12 {
+                        let name = std.bytes.load_u32_le(ev.payload.view_of(), 0)
+                        let off: u64 = 4
+                        if osk.wayland.read_wl_str(ev.payload.view_of(), mut off) is .Some(iface) {
+                            if off + 4 <= ev.payload.len() {
+                                let ver = std.bytes.load_u32_le(ev.payload.view_of(), off)
+                                if iface == "wl_compositor" && comp_id == 0 {
+                                    comp_id = conn.bind_global(reg_id, name, iface, if ver < 4 { ver } else { 4u32 })
+                                } else if iface == "xdg_wm_base" && wm_id == 0 {
+                                    wm_id = conn.bind_global(reg_id, name, iface, if ver < 4 { ver } else { 4u32 })
+                                } else if iface == "wl_seat" && seat_id == 0 {
+                                    seat_id = conn.bind_global(reg_id, name, iface, if ver < 7 { ver } else { 7u32 })
+                                } else if iface == "wl_shm" && shm_id == 0 {
+                                    shm_id = conn.bind_global(reg_id, name, iface, 1u32)
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    if comp_id == 0 || wm_id == 0 || seat_id == 0 || shm_id == 0 {
+        std.sys.Stdio.eprintln("oskcharrecv: missing required Wayland globals")
+        return 1
+    }
+
+    let surf_id = conn.alloc_id()
+    let _ = conn.send_u32(comp_id, WL_COMPOSITOR_CREATE_SURFACE, surf_id)
+    let xdg_surf_id = conn.alloc_id()
+    let _ = conn.send_u32x2(wm_id, XDG_WM_BASE_GET_SURFACE, xdg_surf_id, surf_id)
+    let toplevel_id = conn.alloc_id()
+    let _ = conn.send_u32(xdg_surf_id, XDG_SURFACE_GET_TOPLEVEL, toplevel_id)
+    send_wl_str_req(mut conn, toplevel_id, XDG_TOPLEVEL_SET_TITLE, "oskcharrecv")
+    send_wl_str_req(mut conn, toplevel_id, XDG_TOPLEVEL_SET_APP_ID, "oskcharrecv")
+    let _ = conn.send_empty(surf_id, WL_SURFACE_COMMIT)
+    let _ = conn.flush()
+
+    let decoder = KeyDecoder.new()
+    defer { decoder.destroy() }
+    let kbd_id: u32 = 0
+    let buf_id: u32 = 0
+    let buf_fd: i32 = -1
+    defer { if std.os.target() is .Linux && buf_fd >= 0 { let _ = osk.platform.Native.close_fd(buf_fd) } }
+    let rx_fds = Vec.new<i32>()
+    let mapped = false
+    let quit = false
+
+    while !quit && !conn.dead {
+        let _ = conn.flush()
+        let pr = conn.wait_readable(-1)
+        if pr < 0 { break }
+        if !conn.read_nonblocking_with_fds(mut rx_fds) { break }
+        loop {
+            match conn.pop_event() {
+                .Some(ev) => {
+                    let pl = ev.payload.view_of()
+                    if ev.obj_id == wm_id && ev.opcode == 0 && pl.len() >= 4 {
+                        let serial = std.bytes.load_u32_le(pl, 0)
+                        let _ = conn.send_u32(wm_id, XDG_WM_BASE_PONG, serial)
+                    } else if ev.obj_id == seat_id && ev.opcode == 0 && pl.len() >= 4 {
+                        let caps = std.bytes.load_u32_le(pl, 0)
+                        if (caps & WL_SEAT_CAP_KEYBOARD) != 0 && kbd_id == 0 {
+                            kbd_id = conn.alloc_id()
+                            let _ = conn.send_u32(seat_id, WL_SEAT_GET_KEYBOARD, kbd_id)
+                        }
+                    } else if ev.obj_id == xdg_surf_id && ev.opcode == 0 && pl.len() >= 4 {
+                        let serial = std.bytes.load_u32_le(pl, 0)
+                        let _ = conn.send_u32(xdg_surf_id, XDG_SURFACE_ACK_CONFIGURE, serial)
+                        if buf_id == 0 {
+                            match make_1x1_buffer(mut conn, shm_id) {
+                                .Some(bf) => { buf_id = bf.0; buf_fd = bf.1 }
+                                .None => {
+                                    std.sys.Stdio.eprintln("failed to create shm buffer")
+                                    return 1
+                                }
+                            }
+                        }
+                        let _ = conn.send_u32x3(surf_id, WL_SURFACE_ATTACH, buf_id, 0, 0)
+                        let _ = conn.send_u32x4(surf_id, WL_SURFACE_DAMAGE, 0, 0, 1, 1)
+                        let _ = conn.send_empty(surf_id, WL_SURFACE_COMMIT)
+                        if !mapped {
+                            mapped = true
+                            print_line("ready: oskcharrecv mapped, waiting for keyboard focus")
+                        }
+                    } else if ev.obj_id == toplevel_id && ev.opcode == 1 {
+                        quit = true
+                    } else if kbd_id != 0 && ev.obj_id == kbd_id {
+                        if ev.opcode == 0 && pl.len() >= 8 {
+                            let fmt = std.bytes.load_u32_le(pl, 0)
+                            let sz = std.bytes.load_u32_le(pl, 4)
+                            if pop_front_fd(mut rx_fds) is .Some(km_fd) {
+                                if fmt == 1 {
+                                    decoder.load_from_fd(km_fd, sz)
+                                } else {
+                                    if std.os.target() is .Linux { let _ = osk.platform.Native.close_fd(km_fd) }
+                                    std.sys.Stdio.eprintln("keymap: unsupported format")
+                                }
+                            }
+                        } else if ev.opcode == 1 {
+                            print_line("focused: keyboard input active")
+                        } else if ev.opcode == 2 {
+                            print_line("unfocused: keyboard input lost")
+                        } else if ev.opcode == 3 && pl.len() >= 16 {
+                            let key = std.bytes.load_u32_le(pl, 8)
+                            let st = std.bytes.load_u32_le(pl, 12)
+                            print_line(decoder.format_key(key, st == 0))
+                        } else if ev.opcode == 4 && pl.len() >= 20 {
+                            let dep = std.bytes.load_u32_le(pl, 4)
+                            let lat = std.bytes.load_u32_le(pl, 8)
+                            let loc = std.bytes.load_u32_le(pl, 12)
+                            let grp = std.bytes.load_u32_le(pl, 16)
+                            decoder.on_mods(dep, lat, loc, grp)
+                        }
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    for i in 0..rx_fds.len() {
+        let fd = rx_fds[i]
+        if std.os.target() is .Linux && fd >= 0 { let _ = osk.platform.Native.close_fd(fd) }
+    }
+    0
+}
+
+test "charrecv xkb key decoder resolves letters and shift" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let dec = KeyDecoder.new()
+        defer { dec.destroy() }
+        if dec.state != 0 {
+            // KEY_A = 30
+            assert dec.format_key(30, false) == "key 30 press a"
+            assert dec.format_key(30, true) == "key 30 release"
+        }
+    }
+}

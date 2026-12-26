@@ -1,0 +1,289 @@
+namespace osk.selftest
+
+pub struct Report {
+    pub passed: u64
+    pub failures: Vec<str>
+}
+pub fn Report.total(me: Report) -> u64 { me.passed + me.failures.len() }
+pub fn Report.ok(me: Report) -> bool { me.failures.is_empty() }
+pub fn Report.format(me: Report) -> str {
+    let out = ""
+    for f in me.failures {
+        out.push("FAIL ")
+        out.push(f)
+        out.push("\n")
+    }
+    out.push("selftest: ")
+    out.push_u64(me.passed)
+    out.push(" of ")
+    out.push_u64(me.total())
+    out.push(" cases pass")
+    out
+}
+
+struct T {
+    passed: u64
+    failures: Vec<str>
+}
+priv fn T.check(mut t: T, name: str, cond: bool) {
+    if cond { t.passed += 1 } else { t.failures.push(name.clone()) }
+}
+priv fn report(move t: T) -> Report { Report { passed: t.passed, failures: t.failures } }
+
+pub fn run(lang: osk.language.Language) -> Report {
+    let t = T { passed: 0, failures: Vec.new<str>() }
+    map_cases(mut t)
+    seq_cases(mut t)
+    input_cases(mut t)
+    layout_cases(mut t)
+    predict_cases(mut t, lang)
+    mod_cases(mut t)
+    report(move t)
+}
+
+priv fn map_cases(mut t: T) {
+    let map = osk.typekey.CharMap.new()
+    let checks: Vec<(u32, u16, bool)> = [
+        ('a', osk.key.KEY_A, false), ('A', osk.key.KEY_A, true),
+        ('b', osk.key.KEY_B, false), ('B', osk.key.KEY_B, true),
+        ('c', osk.key.KEY_C, false), ('C', osk.key.KEY_C, true),
+        ('q', osk.key.KEY_Q, false), ('Q', osk.key.KEY_Q, true),
+        ('z', osk.key.KEY_Z, false), ('Z', osk.key.KEY_Z, true),
+        ('0', osk.key.KEY_0, false), ('1', osk.key.KEY_1, false),
+        ('9', osk.key.KEY_9, false), ('-', osk.key.KEY_MINUS, false),
+        ('_', osk.key.KEY_MINUS, true), ('=', osk.key.KEY_EQUAL, false),
+        ('+', osk.key.KEY_EQUAL, true), ('~', osk.key.KEY_GRAVE, true),
+        ('[', osk.key.KEY_LEFTBRACE, false), ('{', osk.key.KEY_LEFTBRACE, true),
+        (';', osk.key.KEY_SEMICOLON, false), (':', osk.key.KEY_SEMICOLON, true),
+        ('?', osk.key.KEY_SLASH, true), ('!', osk.key.KEY_1, true),
+    ]
+    for c in checks {
+        t.check("map", map.char_to_key(c.0) == .Some((c.1, c.2)))
+    }
+}
+
+priv fn seq_cases(mut t: T) {
+    let map = osk.typekey.CharMap.new()
+    let r = osk.typekey.KeyRec.new()
+    let ok = osk.typekey.type_string(mut r, map, "a")
+    t.check("seq a", ok is .Ok(_) && r.events.len() == 2 && r.events[0].code == osk.key.KEY_A && r.events[0].press)
+    let r2 = osk.typekey.KeyRec.new()
+    let ok2 = osk.typekey.type_string(mut r2, map, "A")
+    t.check("seq A", ok2 is .Ok(_) && r2.events.len() == 4 && r2.events[0].code == osk.key.KEY_LEFTSHIFT && r2.events[1].code == osk.key.KEY_A && r2.events[3].code == osk.key.KEY_LEFTSHIFT && !r2.events[3].press)
+    let r3 = osk.typekey.KeyRec.new()
+    let ok3 = osk.typekey.type_string(mut r3, map, "a1!")
+    t.check("seq a1!", ok3 is .Ok(_) && r3.events.len() == 8 && r3.events[4].code == osk.key.KEY_LEFTSHIFT && r3.events[5].code == osk.key.KEY_1)
+    let r4 = osk.typekey.KeyRec.new()
+    let ok4 = osk.typekey.type_string(mut r4, map, " ")
+    t.check("seq space", ok4 is .Ok(_) && r4.events.len() == 2 && r4.events[0].code == osk.key.KEY_SPACE)
+}
+
+priv fn input_cases(mut t: T) {
+    let plain = osk.mods.Casing { shift: false, caps: false }
+    let shift = osk.mods.Casing { shift: true, caps: false }
+    let caps = osk.mods.Casing { shift: false, caps: true }
+    let both = osk.mods.Casing { shift: true, caps: true }
+    let buf = [0u32; 8]
+    let n = osk.events.complete_word("and", "a", plain, mut buf)
+    t.check("cw and/a", n == .Some(3) && buf[0] == 'n' && buf[1] == 'd' && buf[2] == ' ')
+    let buf2 = [0u32; 8]
+    let n2 = osk.events.complete_word("and", "a", shift, mut buf2)
+    t.check("cw and/a shift", n2 == .Some(3) && buf2[0] == 'N' && buf2[1] == 'd')
+    let buf3 = [0u32; 8]
+    let n3 = osk.events.complete_word("and", "a", caps, mut buf3)
+    t.check("cw and/a caps", n3 == .Some(3) && buf3[0] == 'N' && buf3[1] == 'D')
+    let buf4 = [0u32; 8]
+    let n4 = osk.events.complete_word("and", "a", both, mut buf4)
+    t.check("cw and/a both", n4 == .Some(3) && buf4[0] == 'n' && buf4[1] == 'D')
+    let buf5 = [0u32; 8]
+    t.check("cw no prefix", osk.events.complete_word("and", "b", plain, mut buf5) is .None)
+    let small = [0u32; 2]
+    t.check("cw small buffer", osk.events.complete_word("and", "a", plain, mut small) is .None)
+    let k_a = osk.key.Key.letter("A", osk.key.KEY_A)
+    let empty = osk.mods.StickyMods.new()
+    let ev = [osk.events.OskEvent { code: 0, press: false }; 10]
+    let te = osk.events.tap_events(k_a.tap() ?? k_a.tap() ?? osk.key.TapKey { code: osk.key.KEY_A, letter: true }, plain, empty, mut ev)
+    t.check("tap a plain", te is .Ok(2) && ev[0].code == osk.key.KEY_A && ev[0].press && ev[1].code == osk.key.KEY_A && !ev[1].press)
+    let ev2 = [osk.events.OskEvent { code: 0, press: false }; 10]
+    let te2 = osk.events.tap_events(k_a.tap() ?? k_a.tap() ?? osk.key.TapKey { code: osk.key.KEY_A, letter: true }, shift, empty, mut ev2)
+    t.check("tap a shift", te2 is .Ok(4) && ev2[0].code == osk.key.KEY_LEFTSHIFT && ev2[0].press && ev2[3].code == osk.key.KEY_LEFTSHIFT && !ev2[3].press)
+    let all = osk.mods.StickyMods { ctrl: .Some(osk.key.KEY_LEFTCTRL), alt: .Some(osk.key.KEY_LEFTALT), meta: .Some(osk.key.KEY_LEFTMETA) }
+    let k_c = osk.key.Key.letter("C", osk.key.KEY_C)
+    let ev3 = [osk.events.OskEvent { code: 0, press: false }; 10]
+    let te3 = osk.events.tap_events(k_c.tap() ?? osk.key.TapKey { code: osk.key.KEY_C, letter: true }, plain, all, mut ev3)
+    t.check("tap c 3 mods", te3 is .Ok(8) && ev3[0].code == osk.key.KEY_LEFTCTRL && ev3[2].code == osk.key.KEY_LEFTMETA && ev3[3].code == osk.key.KEY_C)
+    t.check("sticky all", all.count() == 3 && osk.events.sticky_presses(all)[0] == osk.key.KEY_LEFTCTRL)
+}
+
+priv fn layout_cases(mut t: T) {
+    let l65 = osk.layout.layout_65()
+    t.check("l65 shape", l65.nrows() == 5 && l65.rows[4].len() == 10)
+    let sums_equal = true
+    let sum0: u16 = 0
+    for r in l65.rows {
+        if sum0 == 0 { sum0 = r.width() }
+        if r.width() != sum0 { sums_equal = false }
+    }
+    t.check("l65 widths", sums_equal && sum0 == 320)
+    t.check("l65 row0", l65.rows[0].len() == 15 && l65.rows[0].keys[13].width == 40 && l65.rows[0].keys[13].code_u16() == osk.key.KEY_BACKSPACE)
+    let r4 = l65.rows[4]
+    t.check("l65 row4", r4.len() == 10 && r4.keys[3].code_u16() == osk.key.KEY_SPACE && r4.keys[3].width == 115 && r4.keys[9].code_u16() == osk.key.KEY_PAGEDOWN)
+    t.check("l65 wide widths", l65.rows[1].keys[0].width == 30 && l65.rows[2].keys[0].width == 35 && l65.rows[2].keys[12].width == 45 && l65.rows[3].keys[11].width == 20)
+}
+
+priv fn no_dups(row: Vec<str>) -> bool {
+    for i in 0..row.len() {
+        for j in 0..i {
+            if row[i] == row[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn predict_cases(mut t: T, lang: osk.language.Language) {
+    let none = Vec.new<str>()
+    let p = osk.predict.Predictor.new()
+    let start = p.suggestions(lang, none)
+    t.check("p1 start", !start.is_empty() && start.len() <= osk.predict.MAX_SUGG && no_dups(start.clone()) && p.partial().is_empty())
+    p.reset()
+    p.char('t')
+    let s = p.suggestions(lang, none)
+    let all_t = true
+    for w in s { if !w.starts_with("t") { all_t = false } }
+    t.check("p2 t prefix", !s.is_empty() && all_t && no_dups(s.clone()))
+    p.reset()
+    for c in "the".chars() { p.char(c) }
+    p.space()
+    let s = p.suggestions(lang, none)
+    t.check("p3 the context", p.partial().is_empty() && !s.is_empty() && s.len() <= 5 && no_dups(s.clone()))
+    p.reset()
+    for c in "the".chars() { p.char(c) }
+    p.space()
+    p.char('f')
+    let s = p.suggestions(lang, none)
+    let all_f = true
+    for w in s { if !w.starts_with("f") { all_f = false } }
+    t.check("p4 the f", !s.is_empty() && s.len() <= 5 && all_f && no_dups(s.clone()))
+    p.commit("You!")
+    t.check("p5 you context", !p.suggestions(lang, none).is_empty())
+    p.commit("you")
+    p.char('a')
+    let s = p.suggestions(lang, none)
+    let all_a = true
+    for w in s { if !w.starts_with("a") { all_a = false } }
+    t.check("p6 you a", !s.is_empty() && all_a && no_dups(s.clone()))
+    p.commit("zygote")
+    let s = p.suggestions(lang, none)
+    t.check("p7 unknown word learned", s.contains("zygote"))
+    p.commit("the")
+    p.space()
+    let s = p.suggestions(lang, none)
+    t.check("p8 bare space drops", p.partial().is_empty() && !s.is_empty() && s.len() <= 5 && s.contains("zygote"))
+    p.commit("the")
+    p.char('f')
+    p.backspace()
+    let s = p.suggestions(lang, none)
+    t.check("p9 backspace", p.partial().is_empty() && !s.is_empty() && no_dups(s.clone()))
+    p.commit("")
+    let s = p.suggestions(lang, none)
+    t.check("p11 empty commit", !s.is_empty() && s.len() <= 5 && s.contains("zygote"))
+    p.reset()
+    p.commit("the")
+    let a = p.suggestions(lang, none)
+    p.reset()
+    p.commit("THE")
+    t.check("p13 case fold", p.suggestions(lang, none) == a)
+    p.commit("the")
+    p.break_word()
+    let s = p.suggestions(lang, none)
+    t.check("p14 break", p.partial().is_empty() && !s.is_empty() && no_dups(s.clone()))
+    p.commit("the")
+    p.char(' ')
+    let s = p.suggestions(lang, none)
+    t.check("p15 space char breaks", p.partial().is_empty() && !s.is_empty())
+    p.reset()
+    p.commit("i")
+    p.commit("want")
+    let s = p.suggestions(lang, none)
+    t.check("p16 trigram context", !s.is_empty() && s.len() <= 5 && no_dups(s.clone()))
+    let again = p.suggestions(lang, none)
+    t.check("p17 stable", s == again)
+    p.reset()
+    for c in "don".chars() { p.char(c) }
+    p.char('\'')
+    t.check("p18 contraction partial", p.partial() == "don'")
+    p.char('\'')
+    t.check("p19 double apostrophe breaks", p.partial().is_empty())
+    p.char('.')
+    let s = p.suggestions(lang, none)
+    t.check("p20 sentence start", p.partial().is_empty() && s.contains("i"))
+    p.reset()
+    p.commit("zygote")
+    p.learn_word("quixotic", 4)
+    let learned = p.learned_words()
+    let has_q = false
+    let has_z = false
+    for l in learned {
+        if l.word == "quixotic" && l.count == 4 && l.links == 0 { has_q = true }
+        if l.word == "zygote" && l.links >= 1 { has_z = true }
+    }
+    t.check("p21 learned words listed", has_q && has_z)
+    t.check("p22 is_learned", p.is_learned("quixotic") && !p.is_learned("quasar"))
+    t.check("p23 forget word", p.forget_word("quixotic") && !p.is_learned("quixotic"))
+    t.check("p24 forget unknown", !p.forget_word("quixotic"))
+    p.clear_learned()
+    t.check("p25 clear learned", p.learned_words().is_empty())
+    let f = osk.predict.Predictor.new()
+    f.commit("the")
+    f.commit("want")
+    f.end_message()
+    let s = f.suggestions(lang, none)
+    let all_ok = true
+    for w in s {
+        if !(w == "i" || w == "the" || w == "we" || w == "how" || w == "what" || w == "yes" || w == "thanks" || w == "want") {
+            all_ok = false
+        }
+    }
+    t.check("p26 end message", f.partial().is_empty() && !s.is_empty() && no_dups(s.clone()) && all_ok)
+    let g = osk.predict.Predictor.new()
+    g.end_message()
+    let s = g.suggestions(lang, none)
+    let all_ok2 = true
+    for w in s {
+        if !(w == "i" || w == "the" || w == "we" || w == "how" || w == "what" || w == "yes" || w == "thanks") {
+            all_ok2 = false
+        }
+    }
+    t.check("p27 fresh openers", !s.is_empty() && all_ok2)
+}
+
+priv fn mod_cases(mut t: T) {
+    t.check("m1 shift slots", osk.mods.mod_index(osk.key.KEY_LEFTSHIFT) == .Some(osk.mods.MOD_SHIFT) && osk.mods.mod_index(osk.key.KEY_RIGHTSHIFT) == .Some(osk.mods.MOD_SHIFT))
+    t.check("m2 ctrl slots", osk.mods.mod_index(osk.key.KEY_LEFTCTRL) == .Some(osk.mods.MOD_CTRL) && osk.mods.mod_index(osk.key.KEY_RIGHTCTRL) == .Some(osk.mods.MOD_CTRL))
+    t.check("m5 non-mods", osk.mods.mod_index(osk.key.KEY_CAPSLOCK) is .None && osk.mods.mod_index(osk.key.KEY_A) is .None)
+    t.check("m7 off->locked", osk.mods.next_state(.Off) is .Locked)
+    t.check("m8 locked->off", osk.mods.next_state(.Locked) is .Off)
+    let m = osk.mods.ModifierEngine.new()
+    m.click(osk.key.KEY_LEFTSHIFT)
+    t.check("m9 click locks", m.state(osk.mods.MOD_SHIFT) is .Locked)
+    m.click(osk.key.KEY_LEFTSHIFT)
+    t.check("m10 click unlocks", m.state(osk.mods.MOD_SHIFT) is .Off)
+    m.click(osk.key.KEY_LEFTSHIFT)
+    m.click(osk.key.KEY_LEFTCTRL)
+    m.click(osk.key.KEY_LEFTCTRL)
+    m.click(osk.key.KEY_LEFTALT)
+    m.click(osk.key.KEY_LEFTALT)
+    m.click(osk.key.KEY_LEFTMETA)
+    t.check("m11 modifiers hold", m.state(osk.mods.MOD_SHIFT) is .Locked && m.state(osk.mods.MOD_CTRL) is .Off && m.state(osk.mods.MOD_ALT) is .Off && m.state(osk.mods.MOD_META) is .Locked)
+    let m2 = osk.mods.ModifierEngine.new()
+    t.check("m12 shift off", !m2.shift_active())
+    m2.click(osk.key.KEY_LEFTSHIFT)
+    t.check("m13 shift locked", m2.shift_active())
+    let lshift = osk.key.Key.latch("⇧", osk.key.KEY_LEFTSHIFT, 27)
+    let rshift = osk.key.Key.latch("⇧", osk.key.KEY_RIGHTSHIFT, 27)
+    let m3 = osk.mods.ModifierEngine.new()
+    t.check("m15 fresh off", m3.key_visual(lshift) is .Off)
+    m3.click(osk.key.KEY_LEFTSHIFT)
+    t.check("m16 locked lights", m3.key_visual(lshift) is .Locked)
+    t.check("m17 twin dark", m3.key_visual(rshift) is .Off)
+}

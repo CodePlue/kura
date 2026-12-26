@@ -1,0 +1,92 @@
+namespace osk.interaction
+
+pub const REPEAT_DELAY_MS: u64 = 500
+pub const HOLD_MS: u64 = 200
+
+@derive(Eq)
+pub enum Interaction {
+    Idle
+    Press { key: u64, press_time: u64, hold_fired: bool, rep_next: Option<u64> }
+    Move { grab_x: i32, grab_y: i32, fx: f64, fy: f64 }
+    Resize { grab_x: i32, grab_y: i32, w: i32, h: i32 }
+}
+
+@derive(Eq)
+pub enum Event {
+    Press { key: u64, repeat: bool, now: u64 }
+    StartMove { x: i32, y: i32 }
+    StartResize { x: i32, y: i32, w: i32, h: i32 }
+    Motion
+    Leave
+    Release
+}
+
+@derive(Eq)
+pub struct Step {
+    pub next: Interaction
+    pub release_key: bool
+    pub flash: Option<u64>
+    pub apply_geometry: bool
+    pub save_config: bool
+}
+pub fn Step.to(move next: Interaction) -> Step {
+    Step { next, release_key: false, flash: .None, apply_geometry: false, save_config: false }
+}
+
+pub fn step(cur: Interaction, ev: Event) -> Step {
+    let was_press = cur is .Press
+    match ev {
+        .Press { key, repeat, now } => Step.to(.Press {
+            key, press_time: now, hold_fired: false,
+            rep_next: if repeat { .Some(now + REPEAT_DELAY_MS) } else { .None },
+        })
+        .StartMove { x, y } => Step {
+            next: .Move { grab_x: x, grab_y: y, fx: 0.0, fy: 0.0 },
+            release_key: was_press, flash: .None, apply_geometry: false, save_config: false,
+        }
+        .StartResize { x, y, w, h } => Step {
+            next: .Resize { grab_x: x, grab_y: y, w, h },
+            release_key: was_press, flash: .None, apply_geometry: false, save_config: false,
+        }
+        .Motion => Step.to(cur.clone())
+        .Leave => match cur {
+            .Press { key, .. } => Step {
+                next: .Idle, release_key: true, flash: .Some(key),
+                apply_geometry: false, save_config: false,
+            }
+            .Move | .Resize => Step {
+                next: .Idle, release_key: false, flash: .None,
+                apply_geometry: false, save_config: true,
+            }
+            .Idle => Step.to(.Idle),
+        }
+        .Release => match cur {
+            .Press { key, .. } => Step {
+                next: .Idle, release_key: true, flash: .Some(key),
+                apply_geometry: false, save_config: false,
+            }
+            .Move | .Resize => Step {
+                next: .Idle, release_key: false, flash: .None,
+                apply_geometry: true, save_config: true,
+            }
+            .Idle => Step.to(.Idle),
+        }
+    }
+}
+
+test "press leave release" {
+    let s = step(.Idle, .Press { key: 7, repeat: true, now: 100 })
+    assert s.next is .Press { rep_next: .Some(600), .. }
+    let s2 = step(s.next, .Leave)
+    assert s2.next is .Idle
+    assert s2.release_key && s2.flash == .Some(7)
+    let s3 = step(s2.next, .Release)
+    assert s3.next is .Idle && !s3.release_key && s3.flash is .None
+}
+
+test "drag release applies geometry" {
+    let s = step(.Idle, .StartMove { x: 10, y: 20 })
+    let s = step(s.next, .Motion)
+    let s = step(s.next, .Release)
+    assert s.next is .Idle && s.apply_geometry && s.save_config
+}

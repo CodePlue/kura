@@ -1,0 +1,1300 @@
+namespace osk.render
+
+// Cairo/Pango 2D renderer for osk (shared by headless PNG/PPM & live Wayland)
+// with Rune motion curves, spring hover/press/theme/popover transitions,
+// launch summon scale/cipher/glows, and crisp Adwaita/DejaVu icon glyphs.
+
+priv fn rgb(v: u32) -> u32 { osk.platform.rgb_opaque(v) }
+priv fn rgba(v: u32, a: f64) -> u32 { osk.platform.rgba(v, a) }
+priv fn mix(a: u32, b: u32, t: f64) -> u32 { osk.theme.mix_rgb(a, b, t) }
+
+priv fn draw_text(g: osk.gfx.Canvas, r: osk.geometry.Rect, s: str, size: f64, weight: i32, color: u32, align: i32) needs { osk.platform.Native } {
+    g.text(r.x, r.y, r.w, r.h, s, size, weight, color, align)
+}
+
+priv fn measure_text(g: osk.gfx.Canvas, s: str, size: f64, weight: i32) -> f64 needs { osk.platform.Native } {
+    g.measure_text(s, size, weight)
+}
+
+priv fn mod_state_for_key(s: osk.state.OskState, key: osk.key.Key) -> (bool, bool) {
+    let code = key.code_u16()
+    let mods = s.ctl.mods
+    if code == osk.key.KEY_CAPSLOCK {
+        let on = mods.caps_lock()
+        return (on, on)
+    }
+    let slot_opt: Option<u64> = if code == osk.key.KEY_LEFTSHIFT || code == osk.key.KEY_RIGHTSHIFT {
+        .Some(osk.mods.MOD_SHIFT)
+    } else if code == osk.key.KEY_LEFTCTRL || code == osk.key.KEY_RIGHTCTRL {
+        .Some(osk.mods.MOD_CTRL)
+    } else if code == osk.key.KEY_LEFTALT || code == osk.key.KEY_RIGHTALT {
+        .Some(osk.mods.MOD_ALT)
+    } else if code == osk.key.KEY_LEFTMETA || code == osk.key.KEY_RIGHTMETA {
+        .Some(osk.mods.MOD_META)
+    } else {
+        .None
+    }
+    if slot_opt is .Some(slot) {
+        let vis = mods.slot_visual(slot)
+        if !(vis.0 is .Off) && vis.1 == code {
+            return (true, vis.0 is .Locked)
+        }
+    }
+    (false, false)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32) } else { out.push_byte(b) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn display_label(s: osk.state.OskState, key: osk.key.Key) -> str {
+    let casing = s.ctl.mods.casing()
+    if key.letter {
+        let base = key.label ?? " "
+        return if casing.letter_upper() { ascii_upper(base) } else { ascii_lower(base) }
+    }
+    if casing.symbol_shift() {
+        if key.shift_label is .Some(sl) { return sl.clone() }
+    }
+    (key.label ?? "").clone()
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn is_kp_operator(code: u16) -> bool {
+    code == osk.key.KEY_KPSLASH || code == osk.key.KEY_KPASTERISK
+        || code == osk.key.KEY_KPMINUS || code == osk.key.KEY_KPPLUS
+        || code == osk.key.KEY_KPEQUAL
+}
+
+// Modifier/function/navigation keys use the calmer secondary keycap tier so
+// the core typing block (letters, digits, punctuation, space) reads clearly.
+priv fn is_mod_key(cell: osk.geometry.KeyCell, is_enter: bool) -> bool {
+    if is_enter { return false }
+    if cell.is_chord || cell.is_blank || cell.nav_slot.is_some() { return true }
+    let code = cell.key.code_u16()
+    if cell.key.letter || code == osk.key.KEY_SPACE { return false }
+    if cell.key.shift_label.is_some() && !is_kp_operator(code) { return false }
+    true
+}
+
+priv fn key_font_size(g: osk.gfx.Canvas, kr: osk.geometry.Rect, label: str, m: osk.metrics.Metrics) -> f64 needs { osk.platform.Native } {
+    let cc = char_count(label)
+    if cc <= 1 { return m.font_char }
+    let base = m.font_label
+    let avail = (kr.w - 0.16 * m.s).max(8.0)
+    let tw = measure_text(g, label, base, 500)
+    if tw > avail {
+        return base * (avail / tw).clamp(0.76, 1.0)
+    }
+    base
+}
+
+priv fn dim(color: u32, alpha: f64) -> u32 {
+    if alpha >= 1.0 { return color }
+    (color & 0xffffff00) | ((color & 255).to_f64() * alpha).round().to_u32()
+}
+
+// Equal travel in pixels on a letter and on Space. Only paint moves.
+priv fn compress(g: osk.gfx.Canvas, r: osk.geometry.Rect, depth: f64, lift: f64) needs { osk.platform.Native } {
+    let d = r.h.min(r.w) * 0.055 * depth
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    g.translate(cx, cy + d * 0.6 - lift)
+    g.scale_xy(1.0 - 2.0 * d / r.w.max(1.0), 1.0 - 2.4 * d / r.h.max(1.0))
+    g.translate(-cx, -cy)
+}
+
+priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometry.Geometry, t: osk.theme.Theme) needs { osk.platform.Native } {
+    let m = geom.metrics
+    let pill_y = m.pill_y()
+    // Subtle left grip cue matching Rune's 2x3 vertical dots, aligned to the
+    // left keycap edge and top-bar button centerline.
+    let gx = m.margin + 0.5 * m.g + m.pill_h * 0.5
+    let gy = pill_y + m.pill_h * 0.5
+    let dot_col = rgba(t.mod_txt, 0.42)
+    let dr = (m.s * 0.028).max(1.1)
+    let dx = (m.s * 0.095).max(3.8)
+    let dy = (m.s * 0.095).max(3.8)
+    for r in 0..3u64 {
+        let cy = gy + (r.to_f64() - 1.0) * dy
+        g.circle(gx - dx * 0.5, cy, dr, dot_col)
+        g.circle(gx + dx * 0.5, cy, dr, dot_col)
+    }
+
+    if s.nav_edit_mode {
+        let eb = osk.state.compute_nav_edit_bar_rects(geom)
+        let chip_sz = m.font_chip()
+        let can_add = s.nav_slots.len() < osk.nav.MAX_NAV_SLOTS
+        let can_rev = s.has_nav_edit_changes()
+        draw_chip_btn(g, eb.add_btn, "+ Add", m.pill_r, chip_sz, t, false, !can_add, false)
+        draw_chip_btn(g, eb.flip_btn, "Left ↔ Right", m.pill_r, chip_sz, t, false, false, false)
+        draw_chip_btn(g, eb.revert_btn, "Revert", m.pill_r, chip_sz, t, false, !can_rev, false)
+        let def_lbl = if s.nav_confirm_reset { "Confirm?" } else { "Defaults" }
+        draw_chip_btn(g, eb.defaults_btn, def_lbl, m.pill_r, chip_sz, t, false, false, s.nav_confirm_reset)
+        draw_chip_btn(g, eb.done_btn, "Done", m.pill_r, chip_sz, t, true, false, false)
+    } else if s.toast_msg is .Some(msg) {
+        let tw = (geom.bar.w * 0.42).max(140.0)
+        let tx = ((geom.bar.w - tw) * 0.5).max(m.margin + 0.5 * m.g + m.pill_h + m.pill_gap)
+        let tr = osk.geometry.Rect { x: tx, y: pill_y, w: tw, h: m.pill_h }
+        g.round_rect(tr.x, tr.y, tr.w, tr.h, m.pill_r, rgb(t.on_bg), rgba(t.accent, 0.6), 1.0)
+        draw_text(g, tr, msg, m.font_sug(), 500, rgb(t.on_txt), 0)
+    } else {
+        if s.ctl.prediction() || s.has_visible_suggs() {
+            let tab_accept = s.ctl.tab_accepts_prediction()
+            for idx in 0..5u64 {
+                let sa = s.sugg_anims[idx]
+                let op = sa.opacity
+                if op <= 0.005 || sa.word.is_empty() { continue }
+                let word = sa.word
+                let r = geom.sugg[idx]
+                let primary = idx == 0
+                let hov_t = sa.hover
+                let pose = osk.motion.pose(sa.stroke, s.anim_last_ms)
+                g.save()
+                if !s.reduced_motion {
+                    let lift = r.h * (0.055 * hov_t - 0.14 * (1.0 - op))
+                    compress(g, r, pose.depth, lift)
+                }
+                let bg_rgb = if primary { mix(t.accent, 0xffffff, 0.22 * pose.accent + 0.09 * hov_t) }
+                    else { mix(mix(t.key, t.key_hov, hov_t), t.accent, pose.accent) }
+                let fg_rgb = if primary { t.ink } else { mix(t.key_txt, t.ink, pose.accent) }
+                let bd_rgb = if primary { t.accent } else { mix(t.edge, t.accent, hov_t * 0.7 + pose.accent) }
+                g.round_rect(r.x, r.y, r.w, r.h, m.pill_r, rgba(bg_rgb, op), rgba(bd_rgb, op), 1.0)
+
+                let avail = (r.w - 2.0 * m.g).max(8.0)
+                // The old word leaves upwards as the new word rises into its fixed slot.
+                if sa.text_t < 1.0 { g.clip_round_rect(r.x, r.y, r.w, r.h, m.pill_r) }
+                if !sa.prev_word.is_empty() && sa.text_t < 0.99 {
+                    let old_a = op * (1.0 - 2.5 * sa.text_t).max(0.0)
+                    if old_a > 0.01 {
+                        let otw = measure_text(g, sa.prev_word, m.font_sug(), 500)
+                        let ofit = (avail / otw.max(1.0)).clamp(0.78, 1.0)
+                        let oinner = osk.geometry.Rect { x: r.x + m.g, y: r.y - r.h * sa.text_t, w: avail, h: r.h }
+                        draw_text(g, oinner, sa.prev_word, m.font_sug() * ofit, 500, rgba(fg_rgb, old_a), 0)
+                    }
+                }
+
+                let cur_a = op * (if sa.prev_word.is_empty() { 0.52 + 0.48 * sa.text_t } else { (1.5 * sa.text_t).min(1.0) })
+                g.translate(0.0, r.h * 0.32 * (1.0 - sa.text_t))
+                let tw = measure_text(g, word, m.font_sug(), 500)
+                let show_hint = primary && tab_accept && (tw + m.font_sug() + 5.0 <= avail)
+                let fit = (avail / tw.max(1.0)).clamp(0.78, 1.0)
+                let word_sz = m.font_sug() * fit
+                if show_hint {
+                    let hint_sz = m.font_sug() * 0.78
+                    let ww = measure_text(g, word, word_sz, 500)
+                    let hw = measure_text(g, "⇥", hint_sz, 500)
+                    let gap = 5.0
+                    let total_w = ww + gap + hw
+                    let sx = r.x + (r.w - total_w) * 0.5
+                    let wr = osk.geometry.Rect { x: sx, y: r.y, w: ww + 1.0, h: r.h }
+                    let hr = osk.geometry.Rect { x: sx + ww + gap, y: r.y, w: hw + 1.0, h: r.h }
+                    let hint_fg = rgba(fg_rgb, 0.65 * cur_a)
+                    draw_text(g, wr, word, word_sz, 500, rgba(fg_rgb, cur_a), 1)
+                    draw_text(g, hr, "⇥", hint_sz, 500, hint_fg, 1)
+                } else {
+                    let inner = osk.geometry.Rect { x: r.x + m.g, y: r.y, w: avail, h: r.h }
+                    draw_text(g, inner, word, word_sz, 500, rgba(fg_rgb, cur_a), 0)
+                }
+                if sa.text_t < 1.0 { g.reset_clip() }
+                g.restore()
+            }
+        }
+        if s.voice_pill_visible && s.voice_pill_portal > 0.004 {
+            let left_bound = m.margin + 0.5 * m.g + m.pill_h + m.pill_gap * 2.0
+            let right_bound = (geom.mic_btn.x - m.pill_gap * 2.0).max(left_bound + m.pill_h * 5.5)
+            let avail_w = (right_bound - left_bound).max(m.pill_h * 5.5)
+            let target_w = (m.pill_h * 7.2).min(avail_w * 0.78).max(m.pill_h * 5.5)
+            let cx = (geom.bar.w * 0.5).clamp(left_bound + target_w * 0.5, right_bound - target_w * 0.5)
+            osk.voice.draw_voice_pill(
+                g, cx, pill_y + m.pill_h * 0.5, m.pill_h, target_w,
+                s.voice_pill, s.voice_pill_now, s.voice_pill_portal, s.voice_pill_closing, s.reduced_motion, t,
+            )
+        }
+    }
+
+    // One-click update download button beside the left drag grip (appears when a newer release exists)
+    if !s.nav_edit_mode && (s.update_available.is_some() || s.update_downloading) {
+        let ub = geom.update_btn
+        let ucx = ub.x + ub.w * 0.5
+        let ucy = ub.y + ub.h * 0.5
+        let ur = ub.h * 0.5
+        if !s.reduced_motion {
+            g.radial_glow(ucx, ucy, ur * 0.6, ur * 1.45, rgba(t.accent, 0.22 + 0.14 * s.update_hover), rgba(t.accent, 0.0), 0.55, 0)
+        }
+        let ubg = rgb(mix(t.on_bg, mix(t.on_bg, t.accent, 0.28), s.update_hover))
+        let ubd = rgb(mix(t.accent, 0xffffff, 0.22 * s.update_hover))
+        let ufg = rgb(mix(t.accent, 0xffffff, 0.25 * s.update_hover))
+        g.round_rect(ub.x, ub.y, ub.w, ub.h, m.pill_r, ubg, ubd, 1.1)
+        if s.update_downloading && !s.reduced_motion {
+            let orbit_pos = ((s.voice_pill_now % 900).to_f64() / 900.0)
+            let cols = hold_comet_colors(t)
+            let ins = 0.35
+            draw_comet_arc(
+                g,
+                ub.x + ins, ub.y + ins,
+                ub.w - 2.0 * ins, ub.h - 2.0 * ins,
+                m.pill_r - ins,
+                orbit_pos, 0.45, 18, cols.1, 0.9, 1.2, 0.65,
+            )
+        }
+        // Crisp vector download icon: vertical stem + downward chevron + bottom tray
+        let sz = ub.h * 0.54
+        let sw = (sz * 0.13).clamp(1.25, 2.0)
+        g.line(ucx, ucy - sz * 0.42, ucx, ucy + sz * 0.16, sw, ufg)
+        let chev: [f64; 6] = [
+            ucx - sz * 0.28, ucy - sz * 0.08,
+            ucx, ucy + sz * 0.20,
+            ucx + sz * 0.28, ucy - sz * 0.08,
+        ]
+        g.polyline(chev, sw, ufg, 0, false)
+        let tray: [f64; 8] = [
+            ucx - sz * 0.38, ucy + sz * 0.22,
+            ucx - sz * 0.38, ucy + sz * 0.40,
+            ucx + sz * 0.38, ucy + sz * 0.40,
+            ucx + sz * 0.38, ucy + sz * 0.22,
+        ]
+        g.polyline(tray, sw, ufg, 0, false)
+    }
+
+    // Mic button (smooth armed transition + sound-reactive listening halo + processing orbit)
+    let armed_t = s.mic_armed_anim
+    let mic_cx = geom.mic_btn.x + geom.mic_btn.w * 0.5
+    let mic_cy = geom.mic_btn.y + geom.mic_btn.h * 0.5
+    let mic_r = geom.mic_btn.h * 0.5
+    let live_energy = if s.dict_state is .Recording {
+        (s.voice_pill.energy_level() * 0.45 + s.voice_pill.speech_level() * 0.55).clamp(0.0, 1.0)
+    } else { 0.0 }
+    if armed_t > 0.01 && !s.reduced_motion {
+        let breath = 0.5 + 0.5 * std.f32.sin(((s.voice_pill_now % 1600).to_f64() / 1600.0 * 6.283185307179586).to_f32()).to_f64()
+        let aura_str = (0.14 + 0.10 * breath + 0.28 * live_energy) * armed_t
+        let aura_r = mic_r * (1.35 + 0.28 * live_energy + 0.08 * breath)
+        g.radial_glow(mic_cx, mic_cy, mic_r * 0.72, aura_r, rgba(t.accent, aura_str), rgba(t.accent, 0.0), 0.5, 0)
+    }
+    let mic_base = mix(t.key_mod, t.on_bg, armed_t)
+    let mic_bg = rgb(mix(mic_base, t.key_hov, s.mic_hover))
+    let mic_bd_col = mix(t.edge, mix(t.accent, 0xffffff, 0.25 * live_energy), armed_t)
+    let mic_fg = rgb(mix(t.mod_txt, mix(t.accent, 0xffffff, 0.22 * live_energy), armed_t))
+    g.round_rect(geom.mic_btn.x, geom.mic_btn.y, geom.mic_btn.w, geom.mic_btn.h, m.pill_r, mic_bg, rgb(mic_bd_col), 1.0 + 0.35 * live_energy * armed_t)
+    if (s.dict_state is .Transcribing) && !s.reduced_motion {
+        let orbit_pos = ((s.voice_pill_now % 920).to_f64() / 920.0)
+        let cols = hold_comet_colors(t)
+        let ins = 0.35
+        draw_comet_arc(
+            g,
+            geom.mic_btn.x + ins, geom.mic_btn.y + ins,
+            geom.mic_btn.w - 2.0 * ins, geom.mic_btn.h - 2.0 * ins,
+            m.pill_r - ins,
+            orbit_pos, 0.42, 18, cols.1, 0.85 * armed_t, 1.15, 0.65,
+        )
+    }
+    osk.voice.draw_mic_icon(
+        g,
+        mic_cx,
+        mic_cy,
+        geom.mic_btn.h,
+        mic_fg,
+    )
+
+    // Settings button (smooth hover & active transition)
+    let menu_base = mix(t.key_mod, t.on_bg, s.menu_anim)
+    let menu_bg = rgb(mix(menu_base, t.key_hov, s.menu_hover))
+    let menu_bd = rgb(mix(t.edge, t.accent, s.menu_anim))
+    let menu_fg = rgb(mix(t.mod_txt, t.on_txt, s.menu_anim))
+    g.round_rect(geom.menu_btn.x, geom.menu_btn.y, geom.menu_btn.w, geom.menu_btn.h, m.pill_r, menu_bg, menu_bd, 1.0)
+    draw_text(g, geom.menu_btn, "⚙", m.pill_h * 0.58, 500, menu_fg, 0)
+
+    // Close button (smooth red-tint hover)
+    if s.exit_t >= 0.09 { return }
+    let close_bg = rgb(mix(t.key_mod, mix(t.key_mod, t.close, 0.25), s.close_hover))
+    g.round_rect(geom.close_btn.x, geom.close_btn.y, geom.close_btn.w, geom.close_btn.h, m.pill_r, close_bg, rgb(t.edge), 1.0)
+    draw_text(g, geom.close_btn, "×", m.pill_h * 0.58, 500, rgb(t.close), 0)
+}
+
+priv fn draw_chip_btn(
+    g: osk.gfx.Canvas,
+    r: osk.geometry.Rect,
+    label: str,
+    rad: f64,
+    font_sz: f64,
+    t: osk.theme.Theme,
+    accent: bool,
+    disabled: bool,
+    danger: bool,
+) needs { osk.platform.Native } {
+    let bg = if danger { rgba(t.close, 0.28) } else if accent { rgb(t.accent) } else { rgb(t.key) }
+    let bd = if danger { rgb(t.close) } else if accent { rgb(t.accent) } else { rgb(t.edge) }
+    let fg = if danger { rgb(t.close) }
+        else if accent { rgb(t.ink) }
+        else if disabled { rgba(t.key_txt, 0.42) }
+        else { rgb(t.key_txt) }
+    g.round_rect(r.x, r.y, r.w, r.h, rad, bg, bd, 1.0)
+    draw_text(g, r, label, font_sz, 600, fg, 0)
+}
+
+priv fn draw_toggle(g: osk.gfx.Canvas, r: osk.geometry.Rect, label: str, on_t: f64, scale: f64, t: osk.theme.Theme) needs { osk.platform.Native } {
+    g.round_rect(r.x, r.y, r.w, r.h, 6.0 * scale, rgb(t.key_mod), rgba(t.edge, 0.75), 1.0)
+    let track_w = 29.0 * scale
+    let track_h = 16.0 * scale
+    let pad_x = 8.0 * scale
+    let tx = r.x + r.w - pad_x - track_w
+    let ty = r.y + (r.h - track_h) * 0.5
+    let track_bg = rgb(mix(t.edge, t.accent, on_t))
+    g.round_rect(tx, ty, track_w, track_h, 8.0 * scale, track_bg, 0, 0.0)
+    let knob_r = 6.0 * scale
+    let kx = tx + (2.0 + 13.0 * on_t) * scale + knob_r
+    let ky = ty + track_h * 0.5
+    let knob_col = rgb(mix(t.key_txt, t.ink, on_t))
+    g.circle(kx, ky, knob_r, knob_col)
+    let lbl_r = osk.geometry.Rect { x: r.x + pad_x, y: r.y, w: (tx - r.x - pad_x - 4.0 * scale).max(0.0), h: r.h }
+    draw_text(g, lbl_r, label, 12.0 * scale, 500, rgb(t.key_txt), 1)
+}
+
+priv fn draw_menu(g: osk.gfx.Canvas, s: osk.state.OskState, geom: osk.geometry.Geometry, t: osk.theme.Theme) needs { osk.platform.Native } {
+    let alpha = s.menu_anim
+    if alpha <= 0.01 { return }
+    let m = geom.metrics
+    let mr = osk.state.compute_menu_rects(geom, s.size_w, s.size_h)
+    let k = mr.scale * osk.metrics.U0 / m.s
+
+    // Scrim below top bar
+    g.round_rect(0.0, mr.top_y, s.size_w, (s.size_h - mr.top_y).max(0.0), 0.0, rgba(0x000000, 0.49 * alpha), 0, 0.0)
+
+    let animating = alpha < 0.995
+    if animating {
+        g.push_group()
+        let sc = 0.95 + 0.05 * alpha
+        let pcx = mr.panel.x + mr.panel.w * 0.5
+        let pcy = mr.panel.y + mr.panel.h * 0.25
+        g.save()
+        g.translate(pcx, pcy)
+        g.scale_xy(sc, sc)
+        g.translate(-pcx, -pcy)
+    }
+
+    // Panel
+    g.round_rect(mr.panel.x, mr.panel.y, mr.panel.w, mr.panel.h, m.menu_r() * k, rgb(t.case_bg), rgba(t.accent, 0.45), 1.0)
+
+    draw_toggle(g, mr.sw_prediction, "Suggestions", s.tog_pred, mr.scale, t)
+    draw_toggle(g, mr.sw_tab_accept, "Tab accepts suggestions", s.tog_tab, mr.scale, t)
+    draw_toggle(g, mr.sw_numpad, "Number pad", s.tog_num, mr.scale, t)
+    draw_toggle(g, mr.sw_always_on_top, "Always on top", s.tog_top, mr.scale, t)
+    draw_toggle(g, mr.sw_stream_dictation, "Stream voice", s.tog_stream, mr.scale, t)
+    draw_toggle(g, mr.sw_remove_fillers, "Remove filler words", s.tog_fillers, mr.scale, t)
+
+    // Navigation row with smooth sliding Left/Right thumb
+    let nav_lbl = osk.geometry.Rect { x: mr.opening_heading_x, y: mr.nav_left.y, w: (mr.nav_left.x - mr.opening_heading_x - 4.0).max(0.0), h: mr.nav_left.h }
+    draw_text(g, nav_lbl, "Navigation keys", 12.0 * mr.scale, 500, rgb(t.key_txt), 1)
+    let seg_x = mr.nav_left.x - 2.0 * mr.scale
+    let seg_w = mr.nav_left.w + mr.nav_right.w + 4.0 * mr.scale
+    g.round_rect(seg_x, mr.nav_left.y - 2.0 * mr.scale, seg_w, mr.nav_left.h + 4.0 * mr.scale, 7.0 * mr.scale, rgb(t.key_mod), 0, 0.0)
+
+    let pill_x = mr.nav_left.x + (mr.nav_right.x - mr.nav_left.x) * s.nav_side_anim
+    g.round_rect(pill_x, mr.nav_left.y, mr.nav_left.w, mr.nav_left.h, 5.0 * mr.scale, rgb(t.accent), 0, 0.0)
+    draw_text(g, mr.nav_left, "Left", 12.0 * mr.scale, 500, rgb(mix(t.ink, t.key_txt, s.nav_side_anim)), 0)
+    draw_text(g, mr.nav_right, "Right", 12.0 * mr.scale, 500, rgb(mix(t.key_txt, t.ink, s.nav_side_anim)), 0)
+
+    let edit_lbl = if s.nav_edit_mode { "Done editing" } else { "Edit keys" }
+    g.round_rect(mr.nav_edit_btn.x, mr.nav_edit_btn.y, mr.nav_edit_btn.w, mr.nav_edit_btn.h, 6.0 * mr.scale, rgb(t.key), rgb(t.edge), 1.0)
+    draw_text(g, mr.nav_edit_btn, edit_lbl, 12.0 * mr.scale, 500, rgb(t.key_txt), 0)
+
+    // Opening animation heading & 5x2 one-word pill grid
+    let op_hdr = osk.geometry.Rect { x: mr.opening_heading_x, y: mr.opening_heading_y, w: mr.opening_heading_w, h: mr.opening_heading_h }
+    draw_text(g, op_hdr, "Opening", 12.0 * mr.scale, 700, rgb(t.key_txt), 1)
+    let font_sz = m.font_menu() * k
+    let item_r = m.menu_item_r() * k
+    for idx in 0..mr.opening_cards.len() {
+        let cr = mr.opening_cards[idx]
+        let sp = osk.openings.spec_at(idx)
+        let selected = s.opening_idx == idx
+        let hovered = s.hover_opening_idx == .Some(idx)
+        let cbg = if selected { rgb(t.accent) } else if hovered { rgb(t.key_hov) } else { rgb(t.key) }
+        let cbd = if selected || hovered { rgb(t.accent) } else { rgb(t.edge) }
+        let cfg = if selected { rgb(t.ink) } else { rgb(t.key_txt) }
+        g.round_rect(cr.x, cr.y, cr.w, cr.h, item_r, cbg, cbd, 1.0)
+        draw_text(g, cr, sp.label, font_sz * 0.92, if selected { 700 } else { 500 }, cfg, 0)
+    }
+
+    // Subtle vertical divider between left controls/openings and right themes
+    g.line(mr.divider_x, mr.panel.y + mr.pad, mr.divider_x, mr.panel.y + mr.panel.h - mr.pad, 1.0, rgba(t.edge, 0.55))
+
+    // Theme heading (right column)
+    let th_r = osk.geometry.Rect { x: mr.theme_heading_x, y: mr.theme_heading_y, w: mr.theme_heading_w, h: mr.theme_heading_h }
+    draw_text(g, th_r, "Theme", 12.0 * mr.scale, 700, rgb(t.key_txt), 1)
+
+    // 12 Theme cards (2 columns x 6 rows)
+    let all = osk.theme.themes()
+    let dot_r = m.menu_dot_r() * k
+    let text_pad = m.menu_text_pad() * k
+    for idx in 0..mr.theme_cards.len() {
+        let cr = mr.theme_cards[idx]
+        let th = all[idx]
+        let selected = s.theme_idx == idx
+        let preview = s.preview_theme_idx == .Some(idx)
+        let cbg = if selected { rgb(th.on_bg) } else if preview { rgb(th.key_hov) } else { rgb(th.key) }
+        let cbd = if selected || preview { rgb(th.accent) } else { rgb(th.edge) }
+        g.round_rect(cr.x, cr.y, cr.w, cr.h, item_r, cbg, cbd, 1.0)
+        let dcx = cr.x + text_pad + dot_r
+        let dcy = cr.y + cr.h * 0.5
+        g.circle(dcx, dcy, dot_r, rgb(th.accent))
+        if selected {
+            let chk = osk.geometry.Rect { x: dcx - dot_r, y: dcy - dot_r, w: 2.0 * dot_r, h: 2.0 * dot_r }
+            draw_text(g, chk, "✓", font_sz * 0.9, 700, rgb(th.ink), 0)
+        }
+        let lx = dcx + dot_r + 0.14 * m.s * k
+        let lr = osk.geometry.Rect { x: lx, y: cr.y, w: (cr.x + cr.w - lx - 4.0).max(0.0), h: cr.h }
+        draw_text(g, lr, th.name, font_sz, 500, rgb(th.key_txt), 1)
+    }
+
+    if animating {
+        g.restore()
+        g.pop_group_alpha(alpha)
+    }
+}
+
+priv fn draw_nav_picker(g: osk.gfx.Canvas, s: osk.state.OskState, geom: osk.geometry.Geometry, slot: u64, t: osk.theme.Theme) needs { osk.platform.Native } {
+    let alpha = s.picker_anim
+    if alpha <= 0.01 { return }
+    let pr = osk.state.compute_nav_picker_rects(geom, s.size_w, s.size_h, s.nav_side, s.nav_slots.len(), s.nav_picker_scroll)
+    let k = pr.k
+    let rad = 10.0 * k
+
+    // Scrim
+    g.round_rect(0.0, pr.top_y, s.size_w, (s.size_h - pr.top_y).max(0.0), 0.0, rgba(0x000000, 0.39 * alpha), 0, 0.0)
+
+    let animating = alpha < 0.995
+    if animating {
+        g.push_group()
+        let sc = 0.95 + 0.05 * alpha
+        let pcx = pr.panel.x + pr.panel.w * 0.5
+        let pcy = pr.panel.y + pr.panel.h * 0.25
+        g.save()
+        g.translate(pcx, pcy)
+        g.scale_xy(sc, sc)
+        g.translate(-pcx, -pcy)
+    }
+
+    // Panel
+    g.round_rect(pr.panel.x, pr.panel.y, pr.panel.w, pr.panel.h, rad, rgb(t.case_bg), rgba(t.accent, 0.65), 1.0)
+
+    let cur_idx = if slot < s.nav_slots.len() { s.nav_slots[slot] } else { 0 }
+    let cur_label = osk.nav.spec_at(cur_idx).label
+    let hdr_r = osk.geometry.Rect { x: pr.panel.x + pr.pad, y: pr.panel.y, w: pr.panel.w * 0.45, h: pr.header_h }
+    draw_text(g, hdr_r, "Slot ${slot + 1} · $cur_label", 10.5 * k, 600, rgb(t.on_txt), 1)
+    let scr_r = osk.geometry.Rect { x: pr.panel.x + pr.panel.w * 0.44, y: pr.panel.y, w: pr.panel.w * 0.25, h: pr.header_h }
+    draw_text(g, scr_r, "↕ Scroll", 9.5 * k, 600, rgba(t.mod_txt, 0.7), 0)
+
+    if s.nav_slots.len() > osk.nav.MIN_NAV_SLOTS {
+        g.round_rect(pr.remove_btn.x, pr.remove_btn.y, pr.remove_btn.w, pr.remove_btn.h, 5.0 * k, rgb(t.key), rgb(t.edge), 1.0)
+        draw_text(g, pr.remove_btn, "Remove", 9.5 * k, 600, rgb(t.close), 0)
+    }
+    g.round_rect(pr.close_btn.x, pr.close_btn.y, pr.close_btn.w, pr.close_btn.h, 5.0 * k, rgb(t.key), rgb(t.edge), 1.0)
+    draw_text(g, pr.close_btn, "×", 10.5 * k, 600, rgb(t.mod_txt), 0)
+
+    // Divider
+    g.line(pr.panel.x, pr.panel.y + pr.header_h, pr.panel.x + pr.panel.w, pr.panel.y + pr.header_h, 1.0, rgba(t.edge, 0.6))
+
+    // Clipped scrollable items (inset bottom by rad*0.35 to preserve panel corners)
+    g.clip_round_rect(pr.scroll_area.x + 1.0, pr.scroll_area.y, (pr.scroll_area.w - 2.0).max(0.0), (pr.scroll_area.h - rad * 0.35).max(0.0), rad * 0.6)
+    let cat = osk.nav.catalog()
+    let prev_cat_idx: u64 = 999
+    let prev_cat = osk.nav.NavCategory.Fn
+    for item in pr.items {
+        let spec = cat[item.cat_idx]
+        if prev_cat_idx == 999 || spec.category != prev_cat {
+            let hdr_y = item.rect.y - 18.0 * k
+            let sr = osk.geometry.Rect { x: pr.panel.x + pr.pad, y: hdr_y, w: pr.panel.w - 2.0 * pr.pad, h: 14.0 * k }
+            draw_text(g, sr, spec.category.title(), 9.5 * k, 600, rgb(t.mod_txt), 1)
+            prev_cat = spec.category
+            prev_cat_idx = item.cat_idx
+        }
+        let sel = item.cat_idx == cur_idx
+        let bg = if sel { rgb(t.accent) } else { rgb(t.key) }
+        let bd = if sel { rgb(t.accent) } else { rgb(t.edge) }
+        let fg = if sel { rgb(t.ink) } else { rgb(t.key_txt) }
+        g.round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, 5.0 * k, bg, bd, 1.0)
+        draw_text(g, item.rect, spec.label, 10.0 * k, 500, fg, 0)
+    }
+    g.reset_clip()
+
+    if animating {
+        g.restore()
+        g.pop_group_alpha(alpha)
+    }
+}
+
+priv struct KeyCache {
+    surface: u64
+    scale: f64
+    theme: u64
+    casing: osk.mods.Casing
+    preview_key: u64
+    ready: Vec<bool>
+    bar_words: Vec<str>
+    bar_tab: bool
+    restore: Vec<osk.geometry.Rect>
+    capture: Vec<osk.geometry.Rect>
+    deferred: Vec<u64>
+}
+
+priv fn KeyCache.prepare(mut me: KeyCache, g: osk.gfx.Canvas, s: osk.state.OskState, count: u64) -> bool needs { osk.platform.Native } {
+    // A compositor resize can temporarily leave the buffer behind the layout.
+    if g.buf_w != (s.size_w * g.scale).round().to_i32() || g.buf_h != (s.size_h * g.scale).round().to_i32() {
+        return false
+    }
+    if me.surface == 0 {
+        let layer = match osk.gfx.Canvas.begin_sprite(g.buf_w, g.buf_h, 120) {
+            .Some(c) => c
+            .None => return false
+        }
+        me.surface = osk.gfx.Canvas.into_surface(move layer)
+        me.scale = g.scale
+    }
+    let casing = s.ctl.mods.casing()
+    let pkey = s.preview.cache_key()
+    if me.ready.len() != count || me.theme != s.theme_to_idx || me.casing != casing || me.preview_key != pkey {
+        me.ready = Vec.filled<bool>(count, false)
+        me.bar_words.clear()
+        me.theme = s.theme_to_idx
+        me.casing = casing
+        me.preview_key = pkey
+    }
+    me.restore.clear()
+    me.capture.clear()
+    me.deferred.clear()
+    true
+}
+
+// Pills can cross into the number row while moving. Cache the two together
+// only in their resting pose, before the grip or popovers are composited.
+// Returns 0 (dynamic), 1 (capture), or 2 (restore).
+priv fn KeyCache.reuse_header(mut me: KeyCache, s: osk.state.OskState, geom: osk.geometry.Geometry) -> i32 {
+    if s.toast_msg.is_some() || !(s.dict_state is .Idle) || s.voice_pill_visible || s.mic_armed_anim > 0.003 || s.menu_anim != 0.0
+        || s.mic_hover != 0.0 || s.menu_hover != 0.0 || s.close_hover != 0.0
+        || s.update_available.is_some() || s.update_downloading || s.update_hover != 0.0 {
+        return 0
+    }
+    let tab = s.ctl.tab_accepts_prediction()
+    let hit = me.bar_words.len() == s.sugg_anims.len() && me.bar_tab == tab
+    for i in 0..s.sugg_anims.len() {
+        let sa = s.sugg_anims[i]
+        if sa.stroke.is_some() || sa.hover != 0.0 || sa.text_t != 1.0
+            || (!sa.word.is_empty() && sa.opacity != 1.0) { return 0 }
+        if hit && sa.word != me.bar_words[i] { hit = false }
+    }
+    for cell in geom.keys.view_of() {
+        if cell.row != 0 { continue }
+        if !cell.is_chord && !cell.is_blank && mod_state_for_key(s, cell.key).0 { return 0 }
+        for ka in s.key_anims.view_of() {
+            if ka.id == cell.id { return 0 }
+        }
+    }
+    let m = geom.metrics
+    let strip = osk.geometry.Rect { x: 0.0, y: 0.0, w: s.size_w, h: m.bar_h + m.margin + m.row_h }
+    if hit {
+        me.restore.push(strip)
+        return 2
+    }
+    me.bar_words.clear()
+    for sa in s.sugg_anims.view_of() { me.bar_words.push(sa.word.clone()) }
+    me.bar_tab = tab
+    me.capture.push(strip)
+    1
+}
+
+pub struct RenderCache {
+    keys: KeyCache
+    layout: osk.state.GeometryCache
+}
+
+pub fn RenderCache.new() -> RenderCache {
+    RenderCache {
+        keys: KeyCache {
+            surface: 0, scale: 0.0, theme: 0, casing: osk.mods.Casing.new(), preview_key: 0,
+            ready: [], bar_words: [], bar_tab: false, restore: [], capture: [], deferred: [],
+        },
+        layout: osk.state.GeometryCache.new(),
+    }
+}
+
+pub fn RenderCache.clear(mut me: RenderCache) needs { osk.platform.Native } {
+    osk.gfx.destroy_surface(me.keys.surface)
+    me.keys.surface = 0
+    me.keys.ready.clear()
+    me.keys.bar_words.clear()
+}
+
+
+pub fn draw(g: osk.gfx.Canvas, mut s: osk.state.OskState, mut art: osk.summon.Artwork, mut cache: RenderCache) needs { osk.platform.Native } {
+    let changed = cache.layout.refresh(s.size_w, s.size_h, s.numpad, s.nav_side, s.nav_slots)
+    if changed || (cache.keys.surface != 0 && cache.keys.scale != g.scale) { cache.clear() }
+    // Wait for stable geometry before allocating a backing image during resize.
+    draw_frame(g, mut s, mut art, cache.layout.geom, mut cache.keys, !changed)
+}
+
+priv fn hold_comet_colors(t: osk.theme.Theme) -> (u32, u32) {
+    // Stay native to the active theme rather than flashing harsh white.
+    if t.key_press == 0xffffff {
+        return (t.mod_txt, t.ink)
+    }
+    let glow = t.accent
+    let core = mix(t.on_txt, t.key_txt, 0.22)
+    (glow, core)
+}
+
+// Clockwise perimeter parameterization starting at exact top-center (u = 0.0).
+priv fn round_rect_pt(x: f64, y: f64, w: f64, h: f64, r_in: f64, u_in: f64) -> (f64, f64) {
+    let pi: f64 = 3.14159265358979323846
+    let r = r_in.min(w * 0.5).min(h * 0.5).max(0.5)
+    let sx = (w - 2.0 * r).max(0.0)
+    let half_sx = sx * 0.5
+    let sy = (h - 2.0 * r).max(0.0)
+    let arc = 0.5 * pi * r
+    let perim = (2.0 * sx + 2.0 * sy + 4.0 * arc).max(1.0)
+    let u = u_in - u_in.floor()
+    let d = u * perim
+    if d < half_sx { return (x + w * 0.5 + d, y) }
+    d -= half_sx
+    if d < arc {
+        let a = -0.5 * pi + (d / arc) * 0.5 * pi
+        return (x + w - r + r * std.f32.cos(a.to_f32()).to_f64(), y + r + r * std.f32.sin(a.to_f32()).to_f64())
+    }
+    d -= arc
+    if d < sy { return (x + w, y + r + d) }
+    d -= sy
+    if d < arc {
+        let a = (d / arc) * 0.5 * pi
+        return (x + w - r + r * std.f32.cos(a.to_f32()).to_f64(), y + h - r + r * std.f32.sin(a.to_f32()).to_f64())
+    }
+    d -= arc
+    if d < sx { return (x + w - r - d, y + h) }
+    d -= sx
+    if d < arc {
+        let a = 0.5 * pi + (d / arc) * 0.5 * pi
+        return (x + r + r * std.f32.cos(a.to_f32()).to_f64(), y + h - r + r * std.f32.sin(a.to_f32()).to_f64())
+    }
+    d -= arc
+    if d < sy { return (x, y + h - r - d) }
+    d -= sy
+    if d < arc {
+        let a = pi + (d / arc) * 0.5 * pi
+        return (x + r + r * std.f32.cos(a.to_f32()).to_f64(), y + r + r * std.f32.sin(a.to_f32()).to_f64())
+    }
+    d -= arc
+    (x + r + d.min(half_sx), y)
+}
+
+priv fn draw_comet_arc(
+    g: osk.gfx.Canvas,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    rr: f64,
+    head: f64,
+    tail: f64,
+    segs: u64,
+    col_rgb: u32,
+    max_alpha: f64,
+    base_w: f64,
+    tip_w: f64,
+) needs { osk.platform.Native } {
+    if max_alpha <= 0.01 || tail <= 0.001 || segs == 0 { return }
+    for i in 0..segs {
+        let f0 = i.to_f64() / segs.to_f64()
+        let f1 = (i + 1).to_f64() / segs.to_f64()
+        let p0 = round_rect_pt(rx, ry, rw, rh, rr, head - tail * f0)
+        let p1 = round_rect_pt(rx, ry, rw, rh, rr, head - tail * f1)
+        let inv = 1.0 - f0
+        let wgt = inv * inv * inv
+        let a = max_alpha * wgt
+        if a > 0.015 {
+            g.line(p0.0, p0.1, p1.0, p1.1, base_w + tip_w * wgt, rgba(col_rgb, a))
+        }
+    }
+}
+
+priv fn exp_f64(x: f64) -> f64 {
+    std.f32.exp(x.to_f32()).to_f64()
+}
+
+// Subtle beat-kicked perimeter comet with theme-native tint and soft cubic tail.
+priv fn draw_hold_comet(
+    g: osk.gfx.Canvas,
+    kr: osk.geometry.Rect,
+    key_r: f64,
+    pose: osk.motion.Pose,
+    t: osk.theme.Theme,
+) needs { osk.platform.Native } {
+    if pose.held_ms == 0 { return }
+    let ms = pose.held_ms.to_f64()
+    let intro = (ms / 180.0).clamp(0.0, 1.0)
+    let spool = (1.0 - exp_f64(-ms / 200.0)).clamp(0.0, 1.0)
+    let beat_ms = 720.0
+    let lap = (ms / beat_ms).floor()
+    let p = (ms - lap * beat_ms) / beat_ms
+    let decay = exp_f64(-2.8 * p)
+    let norm = 1.0 - exp_f64(-2.8)
+    let eased = (1.0 - decay) / norm
+    let pos = 0.66 * (lap + 0.44 * p + 0.56 * eased) * spool.max(0.35)
+    let kick = decay * spool
+
+    let ins = 0.4
+    let rx = kr.x + ins
+    let ry = kr.y + ins
+    let rw = (kr.w - 2.0 * ins).max(2.0)
+    let rh = (kr.h - 2.0 * ins).max(2.0)
+    let rr = (key_r - ins).max(1.0)
+
+    let cols = hold_comet_colors(t)
+    let glow = cols.0
+    let core = cols.1
+    let tail = 0.36 + 0.18 * kick
+    let inten = (0.68 + 0.22 * kick) * intro
+    let aura_w = 2.8 + 1.6 * kick
+
+    // Restrained theme-tinted outer bloom + crisp feathered rim core
+    draw_comet_arc(g, rx, ry, rw, rh, rr, pos, tail, 22, glow, 0.24 * inten, aura_w, aura_w * 0.45)
+    draw_comet_arc(g, rx, ry, rw, rh, rr, pos, tail * 0.84, 20, core, 0.34 * inten, 1.8 + 0.7 * kick, 0.9)
+    draw_comet_arc(g, rx, ry, rw, rh, rr, pos, tail * 0.66, 18, core, 0.76 * inten, 1.05, 0.65)
+    let hp = round_rect_pt(rx, ry, rw, rh, rr, pos)
+    let hr = 1.15 + 0.40 * kick
+    g.circle(hp.0, hp.1, hr * 2.1, rgba(glow, 0.20 * inten))
+    g.circle(hp.0, hp.1, hr, rgba(core, 0.82 * inten))
+}
+
+priv fn draw_key_cell(
+    g: osk.gfx.Canvas,
+    s: osk.state.OskState,
+    mut art: osk.summon.Artwork,
+    cell: osk.geometry.KeyCell,
+    m: osk.metrics.Metrics,
+    t: osk.theme.Theme,
+    summoning: bool,
+    opening: bool,
+    custom_opening: bool,
+    well: Option<osk.openings.GravityWell>,
+    st_t: f64,
+) needs { osk.platform.Native } {
+    let id = cell.id
+    let editing_slot: Option<u64> = if s.nav_edit_mode { cell.nav_slot } else { .None }
+    if cell.is_blank && editing_slot.is_none() { return }
+
+    let is_picker = editing_slot.is_some() && editing_slot == s.nav_picker_slot
+    let is_drag = editing_slot.is_some() && editing_slot == s.nav_drag_slot
+    let ms = if cell.is_chord || cell.is_blank { (false, false) } else { mod_state_for_key(s, cell.key) }
+    let mod_active = ms.0
+    let mod_locked = ms.1
+    let code = cell.key.code_u16()
+    let is_enter = !cell.is_chord && !cell.is_blank && (code == osk.key.KEY_ENTER || code == osk.key.KEY_KPENTER)
+    let is_mod_style = is_mod_key(cell, is_enter)
+
+    let ka = s.key_anim(id)
+    let hov_t = ka.0
+    let press_t = ka.1.accent
+    let mod_t = if mod_active && ka.2 < 0.01 { 1.0 } else { ka.2 }
+
+    let rest_bg_rgb = if is_drag || is_picker { t.on_bg }
+        else if is_enter { t.accent }
+        else if is_mod_style { mix(t.key_mod, t.edge, 0.05) }
+        else { mix(t.key, t.edge, 0.14) }
+    let base_bg_rgb = if is_drag || is_picker || is_enter { rest_bg_rgb }
+        else { mix(rest_bg_rgb, t.on_bg, mod_t) }
+
+    let hov_target_rgb = if is_enter { mix(t.accent, t.case_bg, 0.12) } else { t.key_hov }
+    let cur_bg_rgb = if is_drag || is_picker { base_bg_rgb }
+        else { mix(mix(base_bg_rgb, hov_target_rgb, hov_t), t.key_press, press_t) }
+
+    let bg = if editing_slot.is_some() && !is_drag && !is_picker && !mod_active && press_t < 0.01 {
+        rgba(t.on_bg, 0.55)
+    } else {
+        rgb(cur_bg_rgb)
+    }
+
+    let rest_fg_rgb = if is_enter { t.ink }
+        else if is_drag || is_picker || editing_slot.is_some() { t.on_txt }
+        else if is_mod_style { t.mod_txt }
+        else { t.key_txt }
+    let base_fg_rgb = if is_enter || is_drag || is_picker || editing_slot.is_some() { rest_fg_rgb }
+        else { mix(rest_fg_rgb, t.on_txt, mod_t) }
+    let fg = if cell.is_blank && press_t < 0.01 {
+        rgba(t.mod_txt, 0.6)
+    } else {
+        rgb(mix(base_fg_rgb, t.ink, press_t))
+    }
+
+    let rest_bd_rgb = if is_enter || editing_slot.is_some() { t.accent } else { t.edge }
+    let base_bd_rgb = if is_enter || editing_slot.is_some() { rest_bd_rgb }
+        else { mix(rest_bd_rgb, t.accent, mod_t) }
+    let bd_rgb_final = mix(base_bd_rgb, t.accent, press_t)
+    let bw = if is_drag || is_picker { 1.5 } else { 1.0 }
+    let key_active = is_drag || is_picker || editing_slot.is_some() || mod_active || press_t >= 0.01
+    let pv = osk.preview.keycap_style(s.preview, is_mod_style, is_enter, key_active, cur_bg_rgb, bd_rgb_final, bw, t)
+    if !(editing_slot.is_some() && !is_drag && !is_picker && !mod_active && press_t < 0.01) {
+        bg = rgb(pv.bg_rgb)
+    }
+    let bd = rgba(pv.bd_rgb, pv.bd_alpha)
+    bw = pv.bw
+
+    // Inset each keycap by half gap so adjacent keys show crisp spacing
+    let pad = m.g * 0.5
+    let kr = osk.geometry.Rect {
+        x: cell.rect.x + pad,
+        y: cell.rect.y + pad,
+        w: (cell.rect.w - 2.0 * pad).max(1.0),
+        h: (cell.rect.h - 2.0 * pad).max(1.0),
+    }
+
+    let moving = !s.reduced_motion && ka.1.depth != 0.0 && well.is_none()
+    if moving {
+        g.save()
+        compress(g, kr, ka.1.depth, 0.0)
+    }
+    if summoning {
+        let ks = osk.summon.key_summon_state(s.size_w, s.size_h, cell.rect, st_t)
+        let kcx = kr.x + kr.w * 0.5
+        let kcy = kr.y + kr.h * 0.5
+        if ks.key_a > 0.01 {
+            let sbg = ((bg & 0xFFFFFF00) | (((bg & 0xFF).to_f64() * ks.key_a + 0.5).floor().to_u32() & 0xFF))
+            let sbd = ((bd & 0xFFFFFF00) | (((bd & 0xFF).to_f64() * ks.key_a + 0.5).floor().to_u32() & 0xFF))
+            g.save()
+            g.translate(kcx, kcy)
+            g.scale_xy(ks.key_scale, ks.key_scale)
+            g.translate(-kcx, -kcy)
+            g.round_rect(kr.x, kr.y, kr.w, kr.h, m.key_r, sbg, sbd, bw)
+            g.restore()
+        }
+        if ks.leg_a > 0.02 {
+            let label = if cell.nav_slot.is_some() { cell.label.clone() } else { display_label(s, cell.key) }
+            let fsz = key_font_size(g, kr, label, m)
+            if ks.leg_scale == 1.0 {
+                draw_text(g, kr, label, fsz, 500, dim(fg, ks.leg_a), 0)
+            } else if !label.is_empty() {
+                art.paint_legend(g, id, kr, label, fsz, fg, ks.leg_scale, ks.leg_a)
+            }
+        }
+        osk.summon.draw_key_fx(g, mut art, cell, kr, m.key_r, ks, t)
+    } else if custom_opening || well.is_some() {
+        let kp = match well {
+            .Some(hole) => hole.key_pose(cell.rect)
+            .None => osk.openings.opening_key_pose(s.opening_idx, s.size_w, s.size_h, cell, st_t)
+        }
+        if kp.alpha > 0.01 {
+            let orig_cx = kr.x + kr.w * 0.5
+            let orig_cy = kr.y + kr.h * 0.5
+            let kcx = orig_cx + kp.dx
+            let kcy = orig_cy + kp.dy
+            let cbg = dim(bg, kp.alpha * kp.fill_alpha)
+            let flash_col = if kp.flash_rgb != 0 { kp.flash_rgb } else { t.accent }
+            let cbd_rgb = mix(pv.bd_rgb, flash_col, kp.accent_flash)
+            let cbd = rgba(cbd_rgb, pv.bd_alpha * kp.alpha)
+            let cbw = bw + 1.0 * kp.accent_flash
+            let xformed = kp.rot != 0.0 || (kp.scale_x - 1.0).abs() >= 0.004 || (kp.scale_y - 1.0).abs() >= 0.004
+            g.save()
+            g.translate(kcx, kcy)
+            if kp.rot != 0.0 { g.rotate(kp.rot) }
+            if xformed { g.scale_xy(kp.scale_x, kp.scale_y) }
+            g.translate(-orig_cx, -orig_cy)
+            if kp.accent_flash > 0.04 {
+                g.round_rect_glow(kr.x, kr.y, kr.w, kr.h, m.key_r, flash_col, 0.52 * kp.accent_flash * kp.alpha, 6.5)
+            }
+            g.round_rect(kr.x, kr.y, kr.w, kr.h, m.key_r, cbg, cbd, cbw)
+            let la = kp.alpha * kp.leg_alpha
+            if la > 0.02 {
+                let label = if cell.nav_slot.is_some() { cell.label.clone() } else { display_label(s, cell.key) }
+                let fsz = key_font_size(g, kr, label, m)
+                if !xformed {
+                    draw_text(g, kr, label, fsz, 500, dim(fg, la), 0)
+                } else if !label.is_empty() {
+                    art.paint_legend(g, id, kr, label, fsz, fg, 1.0, la)
+                }
+            }
+            g.restore()
+        }
+    } else {
+        let inset = if opening {
+            osk.motion.opening_inset(s.size_w, s.size_h, cell.rect, s.summon_elapsed_ms)
+        } else { 0.0 }
+        let holding = moving && ka.1.held_ms > 0
+        g.round_rect(kr.x + inset, kr.y + inset, kr.w - 2.0 * inset, kr.h - 2.0 * inset,
+            m.key_r, bg, bd, bw)
+        osk.preview.draw_keycap_overlay(g, s.preview, kr, m.key_r, is_mod_style, is_enter, key_active, 1.0, t)
+        if holding {
+            draw_hold_comet(g, kr, m.key_r, ka.1, t)
+        }
+
+        if editing_slot.is_some() {
+            let gw = 14.0
+            g.round_rect(kr.x + (kr.w - gw) * 0.5, kr.y + 3.5, gw, 2.5, 1.25, rgba(t.accent, 0.7), 0, 0.0)
+        }
+
+        let label = if cell.nav_slot.is_some() { cell.label.clone() } else { display_label(s, cell.key) }
+        let fsz = key_font_size(g, kr, label, m)
+        draw_text(g, kr, label, fsz, 500, fg, 0)
+
+        if mod_locked {
+            g.circle(kr.x + kr.w - 6.0, kr.y + 6.0, 2.2, rgb(t.accent))
+        }
+    }
+    if moving { g.restore() }
+}
+
+// Warp the bezel with the same field as the keycaps, then let it
+// dissolve before the perimeter winds over itself.
+priv fn draw_gravity_case(g: osk.gfx.Canvas, hole: osk.openings.GravityWell, w: f64, h: f64,
+    r: f64, theme: osk.theme.Theme) needs { osk.platform.Native } {
+    let a = 1.0 - osk.motion.sample(osk.curves.EXIT, hole.t / 0.44)
+    if a <= 0.01 { return }
+    if hole.t < 0.04 {
+        g.round_rect(0.0, 0.0, w, h, r, rgba(theme.case_bg, a), rgba(theme.edge, a), 1.0)
+        return
+    }
+    let pts: [f64; 384] = [0.0; 384]
+    for i in 0..192u64 {
+        let p = round_rect_pt(0.0, 0.0, w, h, r, i.to_f64() / 192.0)
+        let pose = hole.pose_at(p.0, p.1)
+        pts[2 * i] = p.0 + pose.dx
+        pts[2 * i + 1] = p.1 + pose.dy
+    }
+    g.polyline(pts, 1.0, rgba(theme.edge, a), rgba(theme.case_bg, a), true)
+}
+
+// Sample the preceding 30 ms, independent of the display refresh rate.
+// Draw behind the keycaps so only the exposed tail of each orbit shows.
+priv fn draw_gravity_trails(g: osk.gfx.Canvas, hole: osk.openings.GravityWell,
+    geom: osk.geometry.Geometry, h: f64, theme: osk.theme.Theme) needs { osk.platform.Native } {
+    if hole.t < 0.15 || hole.t > 0.89 { return }
+    let dt = 10.0 / osk.motion.EXIT_MS.to_f64()
+    let past = [osk.openings.gravity_well(geom.close_btn, h, hole.t - dt),
+        osk.openings.gravity_well(geom.close_btn, h, hole.t - 2.0 * dt),
+        osk.openings.gravity_well(geom.close_btn, h, hole.t - 3.0 * dt)]
+    for cell in geom.keys.view_of() {
+        if cell.is_blank { continue }
+        let r = cell.rect
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        let head = hole.key_pose(r)
+        let heat = head.accent_flash
+        if heat < 0.15 || (head.alpha == 0.0 && past[2].key_pose(r).alpha == 0.0) { continue }
+        let color = mix(theme.accent, 0xffce83, heat * heat)
+        let px = x + head.dx
+        let py = y + head.dy
+        for i in 0..3u64 {
+            let prev = past[i].key_pose(r)
+            let tx = x + prev.dx
+            let ty = y + prev.dy
+            let taper = 1.0 - i.to_f64() / 3.0
+            let a = heat * heat * taper * prev.alpha
+            let width = geom.metrics.s * 0.055 * taper
+            g.line(px, py, tx, ty, width * 3.4, rgba(color, 0.18 * a))
+            g.line(px, py, tx, ty, width, rgba(color, 0.84 * a))
+            px = tx
+            py = ty
+        }
+    }
+}
+
+priv fn draw_frame(g: osk.gfx.Canvas, mut s: osk.state.OskState, mut art: osk.summon.Artwork,
+    geom: osk.geometry.Geometry, mut keys: KeyCache, stable: bool) needs { osk.platform.Native } {
+    let m = geom.metrics
+    let t = s.blended_theme()
+    let active_open = s.summon_start_ms.is_some()
+    let custom_opening = active_open && s.arcane_summon && osk.openings.is_custom(s.opening_idx)
+    let summoning = active_open && s.arcane_summon && !custom_opening
+    let opening = active_open && !s.arcane_summon
+    let st_t = osk.openings.progress(s.opening_idx, s.summon_elapsed_ms)
+
+    g.clear()
+    // Case background (fades/transforms in during launch opening)
+    let closing = s.exit_start_ms.is_some()
+    if closing && (s.reduced_motion || s.exit_t >= 1.0) { return }
+    let well: Option<osk.openings.GravityWell> = if closing {
+        .Some(osk.openings.gravity_well(geom.close_btn, s.size_h, s.exit_t))
+    } else { .None }
+    let oc = osk.openings.opening_case(s.opening_idx, s.size_w, s.size_h, st_t)
+    let clip_open = custom_opening && !closing && oc.use_clip
+    let board_recoil = custom_opening && !closing && (oc.board_dx != 0.0 || oc.board_dy != 0.0)
+    if board_recoil {
+        g.save()
+        g.translate(oc.board_dx, oc.board_dy)
+    }
+    if well is .Some(hole) {
+        draw_gravity_case(g, hole, s.size_w, s.size_h, m.case_r, t)
+        draw_gravity_trails(g, hole, geom, s.size_h, t)
+    } else if custom_opening {
+        if oc.alpha > 0.01 {
+            if clip_open { g.clip_round_rect(oc.clip_x, oc.clip_y, oc.clip_w, oc.clip_h, m.case_r) }
+            g.round_rect(oc.x, oc.y, oc.w, oc.h, m.case_r, rgba(t.case_bg, oc.alpha), rgba(t.edge, oc.alpha), 1.0)
+            if clip_open { g.reset_clip() }
+        }
+        osk.openings.draw_opening_underlay(g, s.opening_idx, s.size_w, s.size_h, m.case_r, st_t, t)
+    } else {
+        let case_a = if summoning { osk.summon.case_opacity(st_t) } else { 1.0 }
+        if case_a > 0.01 {
+            g.round_rect(0.0, 0.0, s.size_w, s.size_h, m.case_r, rgba(t.case_bg, case_a), rgba(t.edge, case_a), 1.0)
+        }
+    }
+
+    // Narrow gaps can share device pixels with rebounding neighbours.
+    let reuse = stable && std.os.target() is .Linux && !closing && !summoning && !opening && !custom_opening
+        && !s.nav_edit_mode && s.theme_blend >= 0.999 && m.g * g.scale >= 2.0
+        && keys.prepare(g, s, geom.keys.len())
+
+    // Top bar (smooth group fade-in during opening)
+    let controls = 1.0 - osk.motion.sample(osk.curves.EXIT, s.exit_t / 0.30)
+    let ctrl_a = (if summoning { osk.summon.controls_opacity(st_t) }
+        else if custom_opening { osk.openings.opening_controls_alpha(s.opening_idx, st_t) }
+        else { 1.0 }) * controls
+
+    if reuse {
+        // Pass 1: restore cached resting cells and paint/capture newly resting
+        // cells before any animated or rebounding key is drawn so SOURCE blits
+        // never clip rebounding edges and animated fringes never pollute cache.
+        let header_mode = keys.reuse_header(s, geom)
+        if header_mode == 1 {
+            draw_bar(g, mut s, geom, t)
+        }
+        for i in 0..geom.keys.len() {
+            let cell = geom.keys[i]
+            if cell.is_blank { continue }
+            if cell.row == 0 {
+                if header_mode == 1 {
+                    draw_key_cell(g, s, mut art, cell, m, t, false, false, false, .None, st_t)
+                } else if header_mode == 0 {
+                    keys.deferred.push(i)
+                }
+                continue
+            }
+            let mod_active = !cell.is_chord && mod_state_for_key(s, cell.key).0
+            let ka = s.key_anim(cell.id)
+            if !mod_active && ka.0 == 0.0 && ka.1.depth == 0.0 && ka.1.accent == 0.0 && ka.2 == 0.0 {
+                if keys.ready[i] {
+                    keys.restore.push(cell.rect)
+                } else {
+                    draw_key_cell(g, s, mut art, cell, m, t, false, false, false, .None, st_t)
+                    keys.capture.push(cell.rect)
+                    keys.ready[i] = true
+                }
+            } else {
+                keys.deferred.push(i)
+            }
+        }
+        g.copy_cells(keys.surface, keys.restore.view_of(), false)
+        g.copy_cells(keys.surface, keys.capture.view_of(), true)
+
+        // Pass 2: paint dynamic bar and active/rebounding keys cleanly on top.
+        if header_mode == 0 {
+            draw_bar(g, mut s, geom, t)
+        }
+        for idx in keys.deferred.view_of() {
+            draw_key_cell(g, s, mut art, geom.keys[idx], m, t, false, false, false, .None, st_t)
+        }
+    } else {
+        if clip_open { g.clip_round_rect(oc.clip_x, oc.clip_y, oc.clip_w, oc.clip_h, m.case_r) }
+        if ctrl_a >= 0.995 {
+            draw_bar(g, mut s, geom, t)
+        } else if ctrl_a > 0.01 {
+            if !clip_open { g.clip_round_rect(0.0, 0.0, s.size_w, m.bar_h + m.margin, 0.0) }
+            g.push_group()
+            if well is .Some(hole) {
+                g.save()
+                g.translate(hole.x * (1.0 - controls), geom.close_btn.h * (1.0 - controls))
+                g.scale_xy(controls, controls)
+            }
+            draw_bar(g, mut s, geom, t)
+            if closing { g.restore() }
+            g.pop_group_alpha(ctrl_a)
+            if !clip_open { g.reset_clip() }
+        }
+        for i in 0..geom.keys.len() {
+            draw_key_cell(g, s, mut art, geom.keys[i], m, t, summoning, opening, custom_opening, well, st_t)
+        }
+        if clip_open { g.reset_clip() }
+    }
+
+    // Bottom-right corner resize grip hugging the outer bezel channel (never overlaps pgdn)
+    if ctrl_a > 0.01 {
+        if clip_open { g.clip_round_rect(oc.clip_x, oc.clip_y, oc.clip_w, oc.clip_h, m.case_r) }
+        let pi: f64 = 3.14159265358979323846
+        let rh_rgb = mix(t.mod_txt, t.accent, s.resize_hover)
+        let rh_a = (0.32 + 0.56 * s.resize_hover) * ctrl_a
+        let cx = s.size_w - m.case_r
+        let cy = s.size_h - m.case_r
+        let arc_r = (m.case_r - 1.25 * m.g).max(2.0)
+        let lw = (1.6 + 0.7 * s.resize_hover).max(1.2)
+        g.arc(cx, cy, arc_r, 0.09 * pi, 0.41 * pi, lw, rgba(rh_rgb, rh_a))
+        if clip_open { g.reset_clip() }
+    }
+
+    // A close during launch cancels the opening before the first exit frame.
+    let fade_layers = closing && (s.menu_anim > 0.01 || s.picker_anim > 0.01)
+    if fade_layers { g.push_group() }
+
+    // Popovers (smooth open/close fade & scale)
+    if s.menu_anim > 0.01 {
+        draw_menu(g, s, geom, t)
+    } else if s.picker_anim > 0.01 {
+        let slot = s.nav_picker_slot ?? s.last_picker_slot
+        if slot < s.nav_slots.len() {
+            draw_nav_picker(g, s, geom, slot, t)
+        }
+    }
+
+    // Launch opening overlay
+    if summoning {
+        osk.summon.draw_summon_overlay(g, mut art, s.size_w, s.size_h, st_t, t)
+    } else if custom_opening {
+        osk.openings.draw_opening_overlay(g, s.opening_idx, s.size_w, s.size_h, m.case_r, st_t, t)
+    }
+    if board_recoil { g.restore() }
+    if fade_layers { g.pop_group_alpha(controls) }
+    if well is .Some(hole) { hole.draw(g, t) }
+}
+
+pub fn render_headless_png(mut s: osk.state.OskState, out_path: str, scale_120: i32) -> bool needs { osk.platform.Native } {
+    let w = s.size_w.round().to_i32()
+    let h = s.size_h.round().to_i32()
+    let g = match osk.gfx.Canvas.begin_headless(w, h, scale_120) {
+        .Some(c) => c
+        .None => return false
+    }
+    let art = osk.summon.Artwork.new()
+    let cache = RenderCache.new()
+    defer { cache.clear(); art.clear(); osk.gfx.Canvas.close(move g) }
+    draw(g, mut s, mut art, mut cache)
+    g.save_png(out_path)
+}
+
+pub fn bench_headless_frames(mut s: osk.state.OskState, frames: u64) -> (f64, f64) needs { std.sys.Clock, osk.platform.Native } {
+    let w = s.size_w.round().to_i32()
+    let h = s.size_h.round().to_i32()
+    let g = match osk.gfx.Canvas.begin_headless(w, h, 120) {
+        .Some(c) => c
+        .None => return (0.0, 0.0)
+    }
+    let art = osk.summon.Artwork.new()
+    let cache = RenderCache.new()
+    defer { cache.clear(); art.clear(); osk.gfx.Canvas.close(move g) }
+    let n = if frames < 1 { 1u64 } else { frames }
+    // Warmup both geometry refresh and KeyCache population before timing.
+    draw(g, mut s, mut art, mut cache)
+    draw(g, mut s, mut art, mut cache)
+    let t0 = osk.platform.now_ms()
+    for _ in 0..n {
+        draw(g, mut s, mut art, mut cache)
+    }
+    let t1 = osk.platform.now_ms()
+    let avg = (t1 - t0).to_f64() / n.to_f64()
+    (avg, avg)
+}
+
+test "render geometry cache refreshes after resize" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let st = osk.state.OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        let cache = RenderCache.new()
+        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        let before = cache.layout.geom.bar.w
+        st.size_w = st.size_w + 100.0
+        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        let after = cache.layout.geom.bar.w
+        assert after != before
+    }
+}
+
+test "cached keys match fresh frames through motion, casing and layout changes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, osk.platform.Native } {
+        let st = osk.state.OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        let dir = std.r#test.TempDir.with_prefix("osk-keys-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let cached = std.path.join(dir.path(), "cached.png")
+        let fresh = std.path.join(dir.path(), "fresh.png")
+        let art = osk.summon.Artwork.new()
+        let cache = RenderCache.new()
+        defer { cache.clear(); art.clear() }
+        for scale in [120i32, 150] {
+            let g = match osk.gfx.Canvas.begin_headless(st.size_w.round().to_i32(), st.size_h.round().to_i32(), scale) {
+                .Some(c) => c
+                .None => { assert false; return }
+            }
+            defer { osk.gfx.Canvas.close(move g) }
+            draw(g, mut st, mut art, mut cache)
+            draw(g, mut st, mut art, mut cache)
+            assert cache.keys.surface != 0
+            for step in 0..14u64 {
+                if step == 1 {
+                    st.key_anims.push(osk.state.KeyAnim {
+                        id: 201, hover: 0.5, hov_vel: 0.0, mod_t: 0.0, mod_vel: 0.0,
+                        stroke: .Some(osk.motion.down(.None, 0)),
+                    })
+                }
+                if step == 2 { st.key_anims.clear(); st.ctl.mods.toggle_caps() }
+                if step == 3 { st.theme_to_idx = (st.theme_to_idx + 1) % osk.theme.THEME_COUNT }
+                if step == 4 { st.nav_side = if st.nav_side is .Right { .Left } else { .Right } }
+                if step == 6 { st.sugg_anims[0].word = "test"; st.sugg_anims[0].opacity = 1.0 }
+                if step == 7 { st.ctl.set_tab_accepts_prediction(!st.ctl.tab_accepts_prediction()) }
+                if step == 8 { st.sugg_anims[0].hover = 0.5 }
+                if step == 9 { st.sugg_anims[0].hover = 0.0; st.sugg_anims[0].word = "next" }
+                if step == 10 {
+                    st.key_anims.push(osk.state.KeyAnim {
+                        id: 1, hover: 1.0, hov_vel: 0.0, mod_t: 0.0, mod_vel: 0.0, stroke: .None,
+                    })
+                }
+                if step == 11 { st.key_anims.clear() }
+                if step == 12 {
+                    // Peak upward rebound (depth < 0) on row 1 right below header capture.
+                    st.sugg_anims[0].word = "rebound"
+                    st.anim_last_ms = 90
+                    st.key_anims.push(osk.state.KeyAnim {
+                        id: 101, hover: 0.0, hov_vel: 0.0, mod_t: 0.0, mod_vel: 0.0,
+                        stroke: .Some(osk.motion.Stroke { start: 0, released: true, initial: 1.0 }),
+                    })
+                }
+                if step == 13 {
+                    // Settled frame after rebound verifies header/cells were not polluted.
+                    st.key_anims.clear()
+                    st.anim_last_ms = 0
+                }
+                draw(g, mut st, mut art, mut cache)
+                assert g.save_png(cached)
+                assert render_headless_png(mut st, fresh, scale)
+                assert std.sys.Fs.read(cached)? == std.sys.Fs.read(fresh)?
+            }
+        }
+    }
+}
+
+test "headless png render writes valid png" {
+    provide { std.sys.Host, osk.platform.Native } {
+        let lang = osk.language.load("data")?
+        let st = osk.state.OskState.new_ephemeral(move lang, .None, .Some("hel"), .Some("Carbon Mint"), false)
+        let dir = std.r#test.TempDir.with_prefix("osk-png-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let out = std.path.join(dir.path(), "osk.png")
+        assert render_headless_png(mut st, out, 120)
+        let raw = std.sys.Fs.read(out)?
+        assert raw.len() > 1000
+        // PNG magic signature
+        assert raw[0] == 137 && raw[1] == 80 && raw[2] == 78 && raw[3] == 71
+    }
+}

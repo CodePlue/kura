@@ -1,0 +1,466 @@
+namespace osk.ui_host
+
+// Cross-platform live overlay event loop (0% idle CPU):
+// - Linux: pure-Blood Wayland layer-shell + poll()
+// - Windows: Win32 non-activating layered overlay + MsgWaitForMultipleObjects()
+
+priv fn maybe_dump_ppm(g: osk.gfx.Canvas, frame_no: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    if std.sys.Env.var("OSK_DEBUG_PPM") is .Some(dir) {
+        let t = dir.trim()
+        if !t.is_empty() {
+            let path = std.path.join(t, "frame-${frame_no}.ppm")
+            let _ = g.save_ppm(path)
+        }
+    }
+}
+
+priv struct OverlayHost {
+    wl: Vec<osk.wayland.WlHost>
+    win: Vec<osk.win32.WinHost>
+}
+
+priv fn OverlayHost.init(w: i32, h: i32, px: i32, py: i32, on_top: bool) -> Option<OverlayHost> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let wl = Vec.with_capacity<osk.wayland.WlHost>(1)
+    let win = Vec.with_capacity<osk.win32.WinHost>(1)
+    if std.os.target() is .Windows {
+        match osk.win32.WinHost.init(w, h, px, py, on_top) {
+            .Some(wh) => {
+                win.push(move wh)
+                return .Some(OverlayHost { wl, win })
+            }
+            .None => return .None
+        }
+    }
+    match osk.wayland.WlHost.init(w, h, px, py, on_top) {
+        .Some(lh) => {
+            wl.push(move lh)
+            .Some(OverlayHost { wl, win })
+        }
+        .None => .None
+    }
+}
+
+priv fn OverlayHost.frame_pending(me: OverlayHost) -> bool {
+    if me.win.len() > 0 { return me.win[0].frame_pending }
+    if me.wl.len() > 0 { return me.wl[0].frame_pending }
+    false
+}
+
+priv fn OverlayHost.next_event(mut me: OverlayHost) -> Option<osk.wayland.HostEvent> needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { return me.win[0].next_event() }
+    if me.wl.len() > 0 { return me.wl[0].next_event() }
+    .None
+}
+
+priv fn OverlayHost.set_layer(mut me: OverlayHost, on_top: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { me.win[0].set_layer(on_top); return }
+    if me.wl.len() > 0 { me.wl[0].set_layer(on_top) }
+}
+
+priv fn OverlayHost.set_geometry(mut me: OverlayHost, px: i32, py: i32, w: i32, h: i32) needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { me.win[0].set_geometry(px, py, w, h); return }
+    if me.wl.len() > 0 { me.wl[0].set_geometry(px, py, w, h) }
+}
+
+priv fn OverlayHost.begin_frame(mut me: OverlayHost) -> Option<osk.gfx.Canvas> needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { return me.win[0].begin_frame() }
+    if me.wl.len() > 0 { return me.wl[0].begin_frame() }
+    .None
+}
+
+priv fn OverlayHost.end_frame(mut me: OverlayHost, anim: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { me.win[0].end_frame(anim); return }
+    if me.wl.len() > 0 { me.wl[0].end_frame(anim) }
+}
+
+priv fn OverlayHost.poll(mut me: OverlayHost, timeout: i32, vk_fd: i32, ime_fd: i32, win_wake: u64) -> (bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 {
+        let ok = me.win[0].poll(timeout, win_wake)
+        return (ok, false, false)
+    }
+    if me.wl.len() > 0 {
+        return me.wl[0].poll(timeout, vk_fd, ime_fd)
+    }
+    (false, false, false)
+}
+
+priv fn OverlayHost.destroy(mut me: OverlayHost) needs { osk.platform.Native, std.Unsafe } {
+    while me.win.len() > 0 {
+        let _ = try {
+            let h = me.win.pop()?
+            h.destroy()
+        } catch { std.NotFound { .. } => break }
+    }
+    while me.wl.len() > 0 {
+        let _ = try {
+            let h = me.wl.pop()?
+            h.destroy()
+        } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn OverlayHost.take_dpi_dirty(mut me: OverlayHost) -> bool needs { std.Unsafe } {
+    if me.win.len() > 0 { return me.win[0].take_dpi_dirty() }
+    false
+}
+
+priv fn OverlayHost.initial_logical_pos(me: OverlayHost) -> Option<(f64, f64)> {
+    if me.win.len() > 0 {
+        let sc = me.win[0].scale_120.to_f64() / 120.0
+        return .Some((me.win[0].pos_x.to_f64() / sc, me.win[0].pos_y.to_f64() / sc))
+    }
+    .None
+}
+
+pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        osk.win32.hide_owned_console()
+    }
+    let ime = osk.wayland.WlIme.none()
+    if std.os.target() is .Linux && std.sys.Env.var("OSK_INPUT_METHOD") == .Some("1") {
+        match osk.wayland.WlIme.start() {
+            .Ok(im) => {
+                state.ime_active = true
+                ime = move im
+            }
+            .Err(err) => { state.disable_learning(err) }
+        }
+    }
+    let w = state.size_w.round().to_i32()
+    let h = state.size_h.round().to_i32()
+    let px = state.pos_x.round().to_i32()
+    let py = state.pos_y.round().to_i32()
+
+    let host = match OverlayHost.init(w, h, px, py, state.always_on_top) {
+        .Some(h_val) => h_val
+        .None => {
+            if std.os.target() is .Windows {
+                std.sys.Stdio.eprintln("osk: failed to create Windows overlay window")
+                osk.win32.show_error_dialog("Failed to create the on-screen keyboard overlay window.")
+            } else {
+                std.sys.Stdio.eprintln("osk: failed to connect to Wayland layer-shell")
+            }
+            ime.destroy()
+            state.shutdown()
+            return 1
+        }
+    }
+    if host.initial_logical_pos() is .Some(lp) {
+        state.pos_x = lp.0
+        state.pos_y = lp.1
+    }
+    let win_wake: u64 = if std.os.target() is .Windows { osk.win32.wake_create() } else { 0u64 }
+    defer {
+        if win_wake != 0 { osk.win32.wake_close(win_wake) }
+        ime.destroy()
+        state.shutdown()
+        host.destroy()
+    }
+
+    let cmd_ch = std.sync.Channel.unbounded<osk.dictate.DictCmd>()
+    let evt_ch = std.sync.Channel.unbounded<osk.dictate.DictEvent>()
+    let upd_cmd_ch = std.sync.Channel.unbounded<osk.update.UpdateCmd>()
+    let upd_evt_ch = std.sync.Channel.unbounded<osk.update.UpdateEvent>()
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    let levels_mu = std.sync.Shared.new_mutex<osk.voice.OscState>(osk.voice.OscState.empty())
+    defer {
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move evt_ch)
+        std.sync.Channel.release(move upd_cmd_ch)
+        std.sync.Channel.release(move upd_evt_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+        std.sync.Shared.release_atomic(move cancel_flag)
+        std.sync.Shared.release_atomic(move abort_flag)
+        std.sync.Shared.release_mutex(move levels_mu)
+    }
+
+    let delivery = osk.voice.Delivery.empty()
+    let preview = osk.platform.env_var_compat("KURA_VOICE_COMPACT", "OSK_VOICE_COMPACT") != .Some("1")
+    let model_path = osk.dictate.model_path()
+    let auto_dl = osk.dictate.auto_download_enabled()
+    let env_stream_ok = osk.platform.env_var_compat("KURA_DICTATE_STREAM", "OSK_DICTATE_STREAM") != .Some("0")
+    let env_fillers_ok = osk.platform.env_var_compat("KURA_REMOVE_FILLERS", "OSK_REMOVE_FILLERS") != .Some("0")
+    let _ = cmd_ch.send(.Preload { path: model_path.clone(), auto_download: auto_dl })
+    let wake = osk.dictate.WakeHandle { fd: -1, win: win_wake }
+    let upd_env = osk.update.current_env()
+    if osk.update.update_check_enabled(state.auto_check_updates) {
+        state.update_check_pending = true
+        let _ = upd_cmd_ch.send(.Check { env: upd_env.clone() })
+    }
+
+    scope {
+        let dict_worker = fork {
+            osk.dictate.worker_loop(cmd_ch, evt_ch, stop_flag, cancel_flag, abort_flag, levels_mu, wake)
+        }
+        let update_worker = fork {
+            osk.update.worker_loop(upd_cmd_ch, upd_evt_ch, wake)
+        }
+
+        let art = osk.summon.Artwork.new()
+        let cache = osk.render.RenderCache.new()
+        defer { cache.clear(); art.clear() }
+        let opening = true
+        let win_pw_active = false
+        let frame_no: u64 = 0
+        let wake_due: Option<u64> = .None
+
+        while !state.quit_requested {
+            if win_wake != 0 { osk.win32.wake_reset(win_wake) }
+            if host.take_dpi_dirty() {
+                if host.initial_logical_pos() is .Some(lp) {
+                    state.pos_x = lp.0
+                    state.pos_y = lp.1
+                }
+                state.geometry_dirty = true
+                state.redraw_needed = true
+            }
+            if std.os.target() is .Windows {
+                let is_pw = osk.win32.focus_state().2
+                if is_pw != win_pw_active {
+                    win_pw_active = is_pw
+                    state.apply_field_update(osk.ime.FieldUpdate { before: .None, private: is_pw, changed: true })
+                }
+            }
+            let now = osk.platform.now_ms()
+            // Buffer releases and socket traffic aren't presentation ticks.
+            // Input can still draw immediately while a callback is outstanding.
+            let due = match wake_due { .Some(t) => now >= t, .None => false }
+            if !host.frame_pending() || due {
+                let _ = state.poll_timers(now)
+            }
+            if state.quit_requested { break }
+
+            // Pump background update events
+            loop {
+                match upd_evt_ch.try_recv() {
+                    .Ok(.Available { info }) => {
+                        state.update_check_pending = false
+                        state.update_available = .Some(info)
+                        state.redraw_needed = true
+                    }
+                    .Ok(.UpToDate) => {
+                        state.update_check_pending = false
+                    }
+                    .Ok(.Progress { msg }) => {
+                        state.show_toast(msg, now)
+                    }
+                    .Ok(.Installed { version, exe_path }) => {
+                        state.update_downloading = false
+                        state.update_available = .None
+                        state.update_relaunch_path = .Some(exe_path)
+                        state.show_toast("Updated to v$version — restarting...", now)
+                        state.begin_exit(now)
+                    }
+                    .Ok(.Failed { msg }) => {
+                        state.update_downloading = false
+                        state.show_toast("Update failed: $msg", now)
+                    }
+                    .Err(_) => break
+                }
+            }
+
+            // Pump dictation commands & events between UI and Blood worker thread
+            while state.exit_start_ms.is_none() {
+                match evt_ch.try_recv() {
+                    .Ok(.Started { ok }) => {
+                        state.on_dict_started(ok, now)
+                        if !ok && !state.ime_active { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                    }
+                    .Ok(.Delta { text }) => { state.on_dict_text(mut ime, mut delivery, text, now) }
+                    .Ok(.ModelReady { ok, load_ms }) => {}
+                    .Ok(.Processing) => {
+                        if !state.dict_cancelled { state.on_dict_processing(now) }
+                    }
+                    .Ok(.Preview { committed, partial, recognized }) => {
+                        if !state.dict_cancelled {
+                            state.on_dict_preview(now, recognized)
+                            if preview {
+                                state.dict_preview = osk.dictate.preview_line(committed, 40)
+                                state.dict_partial = osk.dictate.preview_line(partial, 32)
+                                state.redraw_needed = true
+                            }
+                        }
+                    }
+                    .Ok(.Finalizing) => {
+                        if !state.dict_cancelled { state.on_dict_finalizing(now) }
+                    }
+                    .Ok(.Done { ok, text }) => {
+                        if ok { state.on_dict_text(mut ime, mut delivery, text, now) }
+                        else if !state.dict_cancelled { state.show_toast("Dictation error", now) }
+                        state.on_dict_done(ok, now)
+                        delivery = osk.voice.Delivery.empty()
+                        if !state.ime_active { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                    }
+                    .Err(_) => break
+                }
+            }
+            if state.exit_start_ms.is_none() && state.dict_state is .Recording && now >= state.dict_frame_due {
+                let meter = std.sync.Shared.with_mutex(levels_mu) { mut slot => slot }
+                state.on_dict_levels(meter, now)
+            }
+
+            // Drain all queued pointer / touch / window events
+            let button_changed = false
+            loop {
+                let ev = match host.next_event() { .Some(v) => v, .None => break }
+                if state.exit_start_ms.is_some() && ev.kind != 7 { continue }
+                let tnow = osk.platform.now_ms()
+                if ev.kind == 1 {
+                    state.on_motion(ev.a, ev.b, tnow)
+                } else if ev.kind == 2 {
+                    state.on_button(ev.a.to_i32(), ev.b > 0.5, ev.c, ev.d, tnow)
+                    button_changed = true
+                } else if ev.kind == 3 {
+                    state.on_leave(tnow)
+                } else if ev.kind == 4 {
+                    state.on_relative_motion(ev.a, ev.b)
+                } else if ev.kind == 5 {
+                    state.on_configure(ev.a, ev.b)
+                } else if ev.kind == 6 {
+                    state.on_scroll(ev.a)
+                } else if ev.kind == 7 {
+                    state.quit_requested = true
+                    break
+                }
+            }
+            if state.quit_requested { break }
+
+            if button_changed && state.exit_start_ms.is_none() {
+                // Present the new suggestion targets on the first press frame.
+                let _ = state.step_animations(osk.platform.now_ms())
+            }
+
+            // Flush one-click update trigger
+            if state.take_update_cmd() == 1 {
+                if state.update_available is .Some(info) {
+                    let _ = upd_cmd_ch.send(.Install {
+                        info: info.clone(),
+                        exe_path: state.exe_path.clone(),
+                        cache_dir: upd_env.cache_dir.clone(),
+                        data_dir: upd_env.data_dir.clone(),
+                    })
+                }
+            }
+
+            // Flush any dictation command triggered by a button/touch click right away
+            let dcmd = state.take_dict_cmd()
+            if dcmd == 1 {
+                if std.os.target() is .Linux && ime.unavailable && !state.ime_active {
+                    ime.destroy()
+                    ime = match osk.wayland.WlIme.start() {
+                        .Ok(im) => im
+                        .Err(_) => osk.wayland.WlIme.none()
+                    }
+                }
+                if !delivery.begin(mut ime) {
+                    state.on_dict_blocked(now)
+                    if !state.ime_active { ime.destroy(); ime = osk.wayland.WlIme.none() }
+                } else {
+                    stop_flag.with { a => a.store(false, .Release) }
+                    cancel_flag.with { a => a.store(false, .Release) }
+                    std.sync.Shared.with_mutex(levels_mu) { mut slot => slot = osk.voice.OscState.empty() }
+                    let profile = match std.sys.Env.var("OSK_VOICE_APP") {
+                        .Some(v) => v.trim().clone()
+                        .None => ""
+                    }
+                    if profile.is_empty() && (std.os.target() is .Windows) {
+                        profile = osk.win32.focused_app_name()
+                    }
+                    let model_ready = try { std.sys.Fs.exists(model_path)? } catch { std.sys.IoError { .. } => false }
+                    if !model_ready {
+                        state.show_toast("Downloading voice model...", now)
+                    }
+                    let _ = cmd_ch.send(.StartRecord {
+                        model_path: model_path.clone(),
+                        auto_download: auto_dl,
+                        draft: osk.voice_text.load(profile),
+                        streaming: state.stream_dictation && env_stream_ok,
+                        remove_fillers: state.remove_fillers && env_fillers_ok,
+                    })
+                }
+            } else if dcmd == 2 {
+                if state.dict_cancelled {
+                    cancel_flag.with { a => a.store(true, .Release) }
+                }
+                stop_flag.with { a => a.store(true, .Release) }
+            }
+
+            if state.layer_dirty {
+                state.layer_dirty = false
+                host.set_layer(state.always_on_top)
+            }
+            if state.geometry_dirty {
+                state.geometry_dirty = false
+                host.set_geometry(
+                    state.pos_x.round().to_i32(),
+                    state.pos_y.round().to_i32(),
+                    state.size_w.round().to_i32(),
+                    state.size_h.round().to_i32(),
+                )
+            }
+            if state.redraw_needed {
+                if host.begin_frame() is .Some(g) {
+                    state.on_first_frame(osk.platform.now_ms())
+                    state.redraw_needed = false
+                    osk.render.draw(g, mut state, mut art, mut cache)
+                    if state.summon_start_ms.is_some() {
+                        opening = true
+                    } else if opening {
+                        art.clear()
+                        opening = false
+                    }
+                    frame_no += 1
+                    maybe_dump_ppm(g, frame_no)
+                    osk.gfx.Canvas.close(move g)
+                    host.end_frame(state.has_active_animations())
+                }
+            }
+
+            // Compute exact poll timeout: -1 when idle -> 0% CPU.
+            let cur = osk.platform.now_ms()
+            wake_due = state.next_wake(cur, host.frame_pending())
+            let timeout: i32 = match wake_due {
+                .Some(due) => {
+                    if due <= cur { 1i32 } else {
+                        let rem = due - cur
+                        (if rem > 60000 { 60000u64 } else { rem }).to_i32()
+                    }
+                }
+                .None => -1i32
+            }
+            let vk_fd = state.backend.fd()
+            let ime_fd: i32 = if !ime.unavailable { ime.conn.fd } else { -1 }
+            let pr = host.poll(timeout, vk_fd, ime_fd, win_wake)
+            if !pr.0 { break }
+            if pr.1 { state.backend.pump() }
+            if pr.2 && !ime.unavailable {
+                let evs = ime.pump()
+                for iev in evs {
+                    match iev {
+                        .None => {}
+                        .Update { update } => {
+                            if state.ime_active && state.exit_start_ms.is_none() { state.apply_field_update(update) }
+                        }
+                        .Unavailable => {
+                            if state.ime_active { state.disable_learning("input method disconnected") }
+                            ime.destroy()
+                        }
+                    }
+                }
+            }
+        }
+
+        abort_flag.with { a => a.store(true, .Release) }
+        stop_flag.with { a => a.store(true, .Release) }
+        let _ = cmd_ch.send(.Shutdown)
+        let _ = upd_cmd_ch.send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move dict_worker)
+        let _ = std.tasks.Task.join_ok(move update_worker)
+    }
+    if state.update_relaunch_path is .Some(relaunch) {
+        let _ = osk.update.relaunch_binary(relaunch)
+    }
+    0
+}

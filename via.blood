@@ -1,0 +1,866 @@
+namespace osk.via
+
+// Pure VIA (QMK keyboard remapping over USB HID) wire protocol & keycode map.
+
+pub const REPORT_LEN: u64 = 33
+
+pub const CMD_GET_PROTOCOL_VERSION: u8 = 0x01
+pub const CMD_GET_KEYBOARD_VALUE: u8 = 0x02
+pub const CMD_GET_KEYCODE: u8 = 0x04
+pub const CMD_SET_KEYCODE: u8 = 0x05
+pub const CMD_DYNAMIC_KEYMAP_RESET: u8 = 0x06
+pub const CMD_GET_LAYER_COUNT: u8 = 0x11
+pub const CMD_GET_BUFFER: u8 = 0x12
+
+pub const VALUE_SWITCH_MATRIX_STATE: u8 = 0x03
+pub const VALUE_FIRMWARE_VERSION: u8 = 0x04
+pub const UNHANDLED: u8 = 0xFF
+
+@derive(Copy, Eq)
+pub enum ProtocolError {
+    BadEcho
+    Unhandled
+}
+
+pub enum ViaResponse {
+    ProtocolVersion { version: u16 }
+    FwVersion { version: u32 }
+    MatrixState { rows: Vec<u8> }
+    Keycode { code: u16 }
+    LayerCount { count: u8 }
+    Buffer { offset: u16, data: Vec<u8> }
+    Ack
+}
+
+pub fn req_protocol_version() -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_PROTOCOL_VERSION
+    r
+}
+
+pub fn req_firmware_version() -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_KEYBOARD_VALUE
+    r[2] = VALUE_FIRMWARE_VERSION
+    r
+}
+
+pub fn req_matrix_state(row_offset: u8) -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_KEYBOARD_VALUE
+    r[2] = VALUE_SWITCH_MATRIX_STATE
+    r[3] = row_offset
+    r
+}
+
+pub fn req_keycode(layer: u8, row: u8, col: u8) -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_KEYCODE
+    r[2] = layer
+    r[3] = row
+    r[4] = col
+    r
+}
+
+pub fn req_set_keycode(layer: u8, row: u8, col: u8, keycode: u16) -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_SET_KEYCODE
+    r[2] = layer
+    r[3] = row
+    r[4] = col
+    r[5] = (keycode >> 8).to_u8()
+    r[6] = (keycode & 0xFF).to_u8()
+    r
+}
+
+pub fn req_keymap_reset() -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_DYNAMIC_KEYMAP_RESET
+    r
+}
+
+pub fn req_layer_count() -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_LAYER_COUNT
+    r
+}
+
+pub fn req_buffer_get(offset: u16, size: u8) -> [u8; 33] {
+    let r = [0u8; 33]
+    r[1] = CMD_GET_BUFFER
+    r[2] = (offset >> 8).to_u8()
+    r[3] = (offset & 0xFF).to_u8()
+    r[4] = size
+    r
+}
+
+pub fn parse_response(cmd: u8, index: u8, resp: [u8; 33]) -> Result<ViaResponse, ProtocolError> {
+    if resp[1] == UNHANDLED { return .Err(.Unhandled) }
+    if resp[1] != cmd { return .Err(.BadEcho) }
+    if cmd == CMD_GET_PROTOCOL_VERSION {
+        let v = (resp[2].to_u16() << 8) | resp[3].to_u16()
+        return .Ok(.ProtocolVersion { version: v })
+    }
+    if cmd == CMD_GET_KEYBOARD_VALUE {
+        if resp[2] != index { return .Err(.BadEcho) }
+        if index == VALUE_SWITCH_MATRIX_STATE {
+            let rows = Vec.with_capacity<u8>(29)
+            for i in 4..33u64 { rows.push(resp[i]) }
+            return .Ok(.MatrixState { rows })
+        }
+        if index == VALUE_FIRMWARE_VERSION {
+            let v = (resp[3].to_u32() << 24) | (resp[4].to_u32() << 16)
+                | (resp[5].to_u32() << 8) | resp[6].to_u32()
+            return .Ok(.FwVersion { version: v })
+        }
+        return .Err(.BadEcho)
+    }
+    if cmd == CMD_GET_KEYCODE {
+        if resp[2] != index { return .Err(.BadEcho) }
+        let code = (resp[5].to_u16() << 8) | resp[6].to_u16()
+        return .Ok(.Keycode { code })
+    }
+    if cmd == CMD_SET_KEYCODE || cmd == CMD_DYNAMIC_KEYMAP_RESET {
+        if resp[2] != index { return .Err(.BadEcho) }
+        return .Ok(.Ack)
+    }
+    if cmd == CMD_GET_LAYER_COUNT {
+        return .Ok(.LayerCount { count: resp[2] })
+    }
+    if cmd == CMD_GET_BUFFER {
+        if resp[2] != index { return .Err(.BadEcho) }
+        let offset = (resp[2].to_u16() << 8) | resp[3].to_u16()
+        let data = Vec.with_capacity<u8>(28)
+        for i in 5..33u64 { data.push(resp[i]) }
+        return .Ok(.Buffer { offset, data })
+    }
+    .Err(.BadEcho)
+}
+
+pub fn parse_response_for_request(req: [u8; 33], resp: [u8; 33]) -> Result<ViaResponse, ProtocolError> {
+    let parsed = match parse_response(req[1], req[2], resp) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cmd = req[1]
+    if cmd == CMD_GET_KEYCODE || cmd == CMD_SET_KEYCODE || cmd == CMD_GET_BUFFER {
+        if resp[2] != req[2] || resp[3] != req[3] || resp[4] != req[4] {
+            return .Err(.BadEcho)
+        }
+    }
+    .Ok(parsed)
+}
+
+pub struct KeyMapEntry {
+    pub linux: u16
+    pub qmk: u16
+    pub name: str
+}
+
+pub fn key_table() -> Vec<KeyMapEntry> {
+    let t = Vec.with_capacity<KeyMapEntry>(92)
+    t.push(KeyMapEntry { linux: osk.key.KEY_A, qmk: 0x04, name: "A" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_B, qmk: 0x05, name: "B" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_C, qmk: 0x06, name: "C" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_D, qmk: 0x07, name: "D" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_E, qmk: 0x08, name: "E" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F, qmk: 0x09, name: "F" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_G, qmk: 0x0A, name: "G" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_H, qmk: 0x0B, name: "H" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_I, qmk: 0x0C, name: "I" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_J, qmk: 0x0D, name: "J" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_K, qmk: 0x0E, name: "K" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_L, qmk: 0x0F, name: "L" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_M, qmk: 0x10, name: "M" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_N, qmk: 0x11, name: "N" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_O, qmk: 0x12, name: "O" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_P, qmk: 0x13, name: "P" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_Q, qmk: 0x14, name: "Q" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_R, qmk: 0x15, name: "R" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_S, qmk: 0x16, name: "S" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_T, qmk: 0x17, name: "T" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_U, qmk: 0x18, name: "U" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_V, qmk: 0x19, name: "V" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_W, qmk: 0x1A, name: "W" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_X, qmk: 0x1B, name: "X" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_Y, qmk: 0x1C, name: "Y" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_Z, qmk: 0x1D, name: "Z" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_1, qmk: 0x1E, name: "1" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_2, qmk: 0x1F, name: "2" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_3, qmk: 0x20, name: "3" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_4, qmk: 0x21, name: "4" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_5, qmk: 0x22, name: "5" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_6, qmk: 0x23, name: "6" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_7, qmk: 0x24, name: "7" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_8, qmk: 0x25, name: "8" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_9, qmk: 0x26, name: "9" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_0, qmk: 0x27, name: "0" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_ENTER, qmk: 0x28, name: "ENTER" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_ESC, qmk: 0x29, name: "ESC" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_BACKSPACE, qmk: 0x2A, name: "BSPACE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_TAB, qmk: 0x2B, name: "TAB" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_SPACE, qmk: 0x2C, name: "SPACE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_MINUS, qmk: 0x2D, name: "MINUS" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_EQUAL, qmk: 0x2E, name: "EQUAL" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFTBRACE, qmk: 0x2F, name: "LBRACE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHTBRACE, qmk: 0x30, name: "RBRACE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_BACKSLASH, qmk: 0x31, name: "BACKSLASH" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_GRAVE, qmk: 0x32, name: "GRAVE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_SEMICOLON, qmk: 0x33, name: "SEMI" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_APOSTROPHE, qmk: 0x34, name: "QUOTE" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_COMMA, qmk: 0x36, name: "COMMA" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_DOT, qmk: 0x37, name: "DOT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_SLASH, qmk: 0x38, name: "SLASH" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_CAPSLOCK, qmk: 0x39, name: "CAPS" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F1, qmk: 0x3A, name: "F1" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F2, qmk: 0x3B, name: "F2" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F3, qmk: 0x3C, name: "F3" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F4, qmk: 0x3D, name: "F4" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F5, qmk: 0x3E, name: "F5" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F6, qmk: 0x3F, name: "F6" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F7, qmk: 0x40, name: "F7" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F8, qmk: 0x41, name: "F8" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F9, qmk: 0x42, name: "F9" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F10, qmk: 0x43, name: "F10" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F11, qmk: 0x44, name: "F11" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_F12, qmk: 0x45, name: "F12" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_SYSRQ, qmk: 0x46, name: "PSCR" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_INSERT, qmk: 0x49, name: "INS" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_HOME, qmk: 0x4A, name: "HOME" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_PAGEUP, qmk: 0x4B, name: "PGUP" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_DELETE, qmk: 0x4C, name: "DEL" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_END, qmk: 0x4D, name: "END" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_PAGEDOWN, qmk: 0x4E, name: "PGDN" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHT, qmk: 0x4F, name: "RIGHT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFT, qmk: 0x50, name: "LEFT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_DOWN, qmk: 0x51, name: "DOWN" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_UP, qmk: 0x52, name: "UP" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPSLASH, qmk: 0x54, name: "KPSLASH" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPASTERISK, qmk: 0x55, name: "KPASTERISK" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPMINUS, qmk: 0x56, name: "KPMINUS" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPPLUS, qmk: 0x57, name: "KPPLUS" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPENTER, qmk: 0x58, name: "KPENTER" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_KPEQUAL, qmk: 0x67, name: "KPEQUAL" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFTCTRL, qmk: 0xE0, name: "LCTRL" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFTSHIFT, qmk: 0xE1, name: "LSHIFT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFTALT, qmk: 0xE2, name: "LALT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_LEFTMETA, qmk: 0xE3, name: "LMETA" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHTCTRL, qmk: 0xE4, name: "RCTRL" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHTSHIFT, qmk: 0xE5, name: "RSHIFT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHTALT, qmk: 0xE6, name: "RALT" })
+    t.push(KeyMapEntry { linux: osk.key.KEY_RIGHTMETA, qmk: 0xE7, name: "RMETA" })
+    t
+}
+
+pub fn to_qmk(linux: u16) -> Option<u16> {
+    for e in key_table() {
+        if e.linux == linux { return .Some(e.qmk) }
+    }
+    .None
+}
+
+pub fn from_qmk(qmk: u16) -> Option<u16> {
+    for e in key_table() {
+        if e.qmk == qmk { return .Some(e.linux) }
+    }
+    .None
+}
+
+pub fn qmk_name(qmk: u16) -> Option<str> {
+    if qmk == 0 { return .Some("NO") }
+    for e in key_table() {
+        if e.qmk == qmk { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+pub fn qmk_name_display(qmk: u16) -> str {
+    if qmk_name(qmk) is .Some(n) { return n }
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_hex(qmk.to_u64(), 4, .Upper)
+    try { b.into_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+priv fn ascii_upper_via(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+    }
+    try { b.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn qmk_from_name(name: str) -> Option<u16> {
+    let up = ascii_upper_via(name.trim())
+    if up == "NO" || up == "KC_NO" { return .Some(0u16) }
+    let bare = if up.starts_with("KC_") { up[3..].clone() } else { up }
+    for e in key_table() {
+        if e.name == bare { return .Some(e.qmk) }
+    }
+    .None
+}
+
+pub fn has_via_signature(desc: [u8]) -> bool {
+    if desc.len() < 7 { return false }
+    let i: u64 = 0
+    while i + 7 <= desc.len() {
+        let old_ok = desc[i] == 0x06 && desc[i + 1] == 0x00 && desc[i + 2] == 0xFF
+            && desc[i + 3] == 0x09 && desc[i + 4] == 0x01 && desc[i + 5] == 0xA1 && desc[i + 6] == 0x01
+        let new_ok = desc[i] == 0x06 && desc[i + 1] == 0x60 && desc[i + 2] == 0xFF
+            && desc[i + 3] == 0x09 && desc[i + 4] == 0x61 && desc[i + 5] == 0xA1 && desc[i + 6] == 0x01
+        if old_ok || new_ok { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn find_new_key(prev: [u8], cur: [u8]) -> Option<(u8, u8)> {
+    let n = if prev.len() < cur.len() { prev.len() } else { cur.len() }
+    for row in 0..n {
+        let edge = cur[row] & (~prev[row])
+        if edge != 0 {
+            for col in 0..8u8 {
+                if ((edge >> col) & 1) != 0 {
+                    return .Some((row.to_u8(), col))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv const O_RDWR_NONBLOCK: i32 = 2050 // Linux O_RDWR (2) | O_NONBLOCK (2048)
+priv const EAGAIN_LINUX: i32 = 11
+priv const EINTR_LINUX: i32 = 4
+
+// Cross-platform USB HID transport (Linux /dev/hidraw + Windows SetupAPI/HID, zero C glue).
+pub struct HidrawDevice {
+    pub fd: i32
+    pub win: osk.win32.WinHidDevice
+    pub path: str
+}
+
+pub fn HidrawDevice.candidates() -> Vec<str> needs { std.sys.Fs, osk.platform.Native } {
+    if std.os.target() is .Windows {
+        return osk.win32.enumerate_via_hid()
+    }
+    let out = Vec.new<str>()
+    let entries = try { std.sys.Fs.list("/dev")? } catch { std.sys.IoError { .. } => return out }
+    for ent in entries {
+        if !ent.name.starts_with("hidraw") { continue }
+        let sys_path = "/sys/class/hidraw/${ent.name}/device/report_descriptor"
+        let desc = try { std.sys.Fs.read(sys_path)? } catch { std.sys.IoError { .. } => continue }
+        if has_via_signature(desc.view_of()) {
+            out.push("/dev/${ent.name}")
+        }
+    }
+    out
+}
+
+pub fn transmit_fd(fd: i32, req: [u8; 33]) -> Result<[u8; 33], str> needs { std.os.Libc, std.sys.Clock } {
+    let deadline = osk.platform.now_ms() + 50
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = req[i + 1] }
+    let written: u64 = 0
+    while written < 32 {
+        let res: Result<i64, i32> = try { .Ok(std.os.Libc.write(fd, out[written..32])?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n > 0 { written += n.to_u64() } else { return .Err("hidraw write failed") }
+            }
+            .Err(code) => {
+                if code == EAGAIN_LINUX || code == EINTR_LINUX {
+                    if osk.platform.now_ms() >= deadline { return .Err("hidraw timeout") }
+                    osk.platform.sleep_ms(1)
+                } else {
+                    return .Err("hidraw disconnected")
+                }
+            }
+        }
+    }
+    let resp = [0u8; 33]
+    let got: u64 = 0
+    while got < 32 {
+        let tmp = [0u8; 32]
+        let rem = 32 - got
+        let res: Result<i64, i32> = try { .Ok(std.os.Libc.read(fd, mut tmp[0..rem])?) } catch { std.os.Errno { code } => .Err(code) }
+        match res {
+            .Ok(n) => {
+                if n == 0 { return .Err("hidraw disconnected") }
+                for i in 0..n.to_u64() { resp[1 + got + i] = tmp[i] }
+                got += n.to_u64()
+            }
+            .Err(code) => {
+                if code == EAGAIN_LINUX || code == EINTR_LINUX {
+                    if osk.platform.now_ms() >= deadline { return .Err("hidraw timeout") }
+                    osk.platform.sleep_ms(1)
+                } else {
+                    return .Err("hidraw disconnected")
+                }
+            }
+        }
+    }
+    .Ok(resp)
+}
+
+pub fn HidrawDevice.open(path: str) -> Result<(HidrawDevice, u16), str> needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let wdev = match osk.win32.WinHidDevice.open(path) {
+            .Ok(d) => d
+            .Err(e) => return .Err(e)
+        }
+        let req = req_protocol_version()
+        match wdev.exchange(req) {
+            .Ok(resp) => {
+                let parsed = parse_response_for_request(req, resp)
+                match move parsed {
+                    .Ok(.ProtocolVersion { version }) => {
+                        if version != 0 {
+                            return .Ok((HidrawDevice { fd: -1, win: wdev, path: path.clone() }, version))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        wdev.close()
+        return .Err("not a VIA device")
+    }
+    if !(std.os.target() is .Linux) { return .Err("HID unavailable on this OS") }
+    let fd = try { std.os.Libc.open(path, O_RDWR_NONBLOCK, 0)? } catch {
+        std.os.Errno { .. } => return .Err("cannot open $path")
+    }
+    let req = req_protocol_version()
+    match transmit_fd(fd, req) {
+        .Ok(resp) => {
+            let parsed = parse_response_for_request(req, resp)
+            match move parsed {
+                .Ok(.ProtocolVersion { version }) => {
+                    if version != 0 {
+                        return .Ok((HidrawDevice { fd, win: osk.win32.WinHidDevice { handle: 0, path: "" }, path: path.clone() }, version))
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let _ = osk.platform.Native.close_fd(fd)
+    .Err("not a VIA device")
+}
+
+pub fn HidrawDevice.transmit(me: HidrawDevice, req: [u8; 33]) -> Result<[u8; 33], str> needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if std.os.target() is .Windows {
+        return me.win.exchange(req)
+    }
+    transmit_fd(me.fd, req)
+}
+
+pub fn HidrawDevice.close(mut me: HidrawDevice) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        me.win.close()
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.fd >= 0 {
+            let _ = osk.platform.Native.close_fd(me.fd)
+            me.fd = -1
+        }
+    }
+}
+
+// Hardware diagnosis only (--via-probe). Never called by tests or --selftest.
+pub fn probe_line() -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    for path in HidrawDevice.candidates() {
+        if HidrawDevice.open(path) is .Ok(pair) {
+            let dev = pair.0
+            let ver = pair.1
+            dev.close()
+            let hb = std.bytes.Bytes.with_capacity(4)
+            hb.push_hex(ver.to_u64(), 4, .Upper)
+            let hex = try { hb.into_str()? } catch { std.Malformed { .. } => "0000" }
+            return "VIA keyboard at $path (protocol 0x$hex)"
+        }
+    }
+    "no VIA keyboard"
+}
+
+// =========================================================================
+// ViaSession state machine (ported from osk-via/src/session.rs)
+// =========================================================================
+
+pub const REMAP_LAYER: u8 = 0
+pub const MATRIX_POLL_MS: u64 = 20
+pub const DISCOVER_RETRY_MS: u64 = 2000
+pub const DONE_MS: u64 = 1000
+
+@derive(Copy, Eq)
+pub struct KeyAddr {
+    pub row: u8
+    pub col: u8
+}
+
+pub enum SessionState {
+    Idle
+    WaitingForKey { baseline: Option<Vec<u8>> }
+    Captured { addr: KeyAddr, current: u16 }
+    Done { until: u64, from: u16, to: u16 }
+    Error { msg: str }
+}
+
+pub struct MockTransport {
+    pub replies: Vec<Result<[u8; 33], str>>
+    pub cursor: u64
+    pub sent: Vec<[u8; 33]>
+}
+
+pub fn MockTransport.new() -> MockTransport {
+    MockTransport { replies: Vec.new(), cursor: 0, sent: Vec.new() }
+}
+
+pub fn MockTransport.push_ok(mut me: MockTransport, resp: [u8; 33]) {
+    me.replies.push(.Ok(resp))
+}
+
+pub fn MockTransport.push_err(mut me: MockTransport, msg: str) {
+    me.replies.push(.Err(msg.clone()))
+}
+
+pub struct ViaSession {
+    pub hidraw: Option<HidrawDevice>
+    pub mock: Option<MockTransport>
+    pub allow_hardware_scan: bool
+    pub state: SessionState
+    pub note: Option<str>
+    pub last_poll: u64
+    pub last_discover: u64
+}
+
+pub fn ViaSession.with_mock(move mock: Option<MockTransport>) -> ViaSession {
+    ViaSession {
+        hidraw: .None,
+        mock,
+        allow_hardware_scan: false,
+        state: .Idle,
+        note: .None,
+        last_poll: 0,
+        last_discover: 0,
+    }
+}
+
+pub fn ViaSession.discover() -> ViaSession needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let s = ViaSession {
+        hidraw: .None,
+        mock: .None,
+        allow_hardware_scan: true,
+        state: .Idle,
+        note: .None,
+        last_poll: 0,
+        last_discover: 0,
+    }
+    s.try_discover(0)
+    s
+}
+
+pub fn ViaSession.is_idle(me: ViaSession) -> bool {
+    me.state is .Idle
+}
+
+pub fn ViaSession.attached(me: ViaSession) -> bool {
+    me.hidraw.is_some() || me.mock.is_some()
+}
+
+pub fn ViaSession.active(me: ViaSession) -> bool {
+    (me.state is .WaitingForKey) || (me.state is .Captured)
+}
+
+pub fn ViaSession.wake_after_ms(me: ViaSession, now_ms: u64) -> Option<u64> {
+    let wake: u64 = match me.state {
+        .WaitingForKey => {
+            if !me.attached() {
+                me.last_discover + DISCOVER_RETRY_MS
+            } else {
+                me.last_poll + MATRIX_POLL_MS
+            }
+        }
+        .Done { until, .. } => until
+        _ => return .None
+    }
+    let rem = if wake > now_ms { wake - now_ms } else { 1 }
+    .Some(if rem < 1 { 1 } else { rem })
+}
+
+pub fn ViaSession.status_text(me: ViaSession) -> Option<str> {
+    match me.state {
+        .Idle => .None
+        .WaitingForKey => {
+            if me.attached() {
+                .Some("VIA: press and hold a key on the macropad (it will also type)")
+            } else {
+                .Some("VIA: no VIA keyboard found, plug one in")
+            }
+        }
+        .Captured { current, .. } => {
+            if me.note is .Some(n) {
+                return .Some("VIA: $n")
+            }
+            let name = qmk_name_display(current)
+            .Some("VIA: $name captured, click a key to remap")
+        }
+        .Done { from, to, .. } => {
+            let fnm = qmk_name_display(from)
+            let tnm = qmk_name_display(to)
+            .Some("VIA: $fnm -> $tnm")
+        }
+        .Error { msg } => .Some("VIA: $msg")
+    }
+}
+
+priv fn ViaSession.try_discover(mut me: ViaSession, now_ms: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if me.attached() { return }
+    me.last_discover = now_ms
+    if !me.allow_hardware_scan { return }
+    for path in HidrawDevice.candidates() {
+        if HidrawDevice.open(path) is .Ok(pair) {
+            me.hidraw = .Some(pair.0)
+            return
+        }
+    }
+}
+
+priv fn ViaSession.transact(mut me: ViaSession, req: [u8; 33]) -> Result<ViaResponse, str> needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let raw_res: Result<[u8; 33], str> = if me.hidraw is .Some(dev) {
+        dev.transmit(req)
+    } else if me.mock is .Some(m_ref) {
+        let m = MockTransport {
+            replies: m_ref.replies.clone(),
+            cursor: m_ref.cursor,
+            sent: m_ref.sent.clone(),
+        }
+        m.sent.push(req)
+        let r: Result<[u8; 33], str> = if m.cursor >= m.replies.len() {
+            .Err("mock queue empty")
+        } else {
+            let idx = m.cursor
+            m.cursor += 1
+            match m.replies[idx] {
+                .Ok(ok_r) => .Ok(ok_r)
+                .Err(e) => .Err(e.clone())
+            }
+        }
+        me.mock = .Some(move m)
+        r
+    } else {
+        return .Err("no VIA keyboard")
+    }
+    let resp = match raw_res {
+        .Ok(r) => r
+        .Err(e) => {
+            if me.hidraw is .Some(dev) {
+                if std.os.target() is .Windows {
+                    if dev.win.handle != 0 { let _ = osk.platform.Native.win_close_handle(dev.win.handle) }
+                } else if std.os.target() is .Linux {
+                    if dev.fd >= 0 { let _ = osk.platform.Native.close_fd(dev.fd) }
+                }
+            }
+            me.hidraw = .None
+            me.mock = .None
+            return .Err(e)
+        }
+    }
+    match parse_response_for_request(req, resp) {
+        .Ok(.ProtocolVersion { version }) => .Ok(.ProtocolVersion { version })
+        .Ok(.FwVersion { version }) => .Ok(.FwVersion { version })
+        .Ok(.MatrixState { rows }) => .Ok(.MatrixState { rows: rows.clone() })
+        .Ok(.Keycode { code }) => .Ok(.Keycode { code })
+        .Ok(.LayerCount { count }) => .Ok(.LayerCount { count })
+        .Ok(.Buffer { offset, data }) => .Ok(.Buffer { offset, data: data.clone() })
+        .Ok(.Ack) => .Ok(.Ack)
+        .Err(.BadEcho) => .Err("bad echo")
+        .Err(.Unhandled) => .Err("unhandled command")
+    }
+}
+
+pub fn ViaSession.chip_clicked(mut me: ViaSession, now_ms: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    match me.state {
+        .WaitingForKey => { me.state = .Idle; me.note = .None }
+        .Captured => { me.state = .Idle; me.note = .None }
+        _ => {
+            me.note = .None
+            if !me.attached() { me.try_discover(now_ms) }
+            me.state = .WaitingForKey { baseline: .None }
+            me.last_poll = 0
+            if me.attached() {
+                let req = req_matrix_state(0)
+                match me.transact(req) {
+                    .Ok(.MatrixState { rows }) => {
+                        me.state = .WaitingForKey { baseline: .Some(rows.clone()) }
+                        me.last_poll = now_ms
+                    }
+                    .Ok(_) => {}
+                    .Err(msg) => { me.state = .Error { msg: msg.clone() } }
+                }
+            }
+        }
+    }
+}
+
+pub fn ViaSession.tick(mut me: ViaSession, now_ms: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if me.state is .Done { until, .. } {
+        if now_ms >= until {
+            me.state = .Idle
+            return
+        }
+    }
+    if !(me.state is .WaitingForKey) { return }
+    if !me.attached() {
+        if now_ms.saturating_sub(me.last_discover) >= DISCOVER_RETRY_MS {
+            me.try_discover(now_ms)
+        }
+        return
+    }
+    if now_ms.saturating_sub(me.last_poll) < MATRIX_POLL_MS { return }
+    me.last_poll = now_ms
+    let req = req_matrix_state(0)
+    match me.transact(req) {
+        .Ok(.MatrixState { rows }) => {
+            let prev: Option<Vec<u8>> = match me.state {
+                .WaitingForKey { baseline } => match baseline { .Some(b) => .Some(b.clone()), .None => .None }
+                _ => .None
+            }
+            if prev is .Some(p) {
+                if find_new_key(p.view_of(), rows.view_of()) is .Some(rc) {
+                    let addr = KeyAddr { row: rc.0, col: rc.1 }
+                    let g_req = req_keycode(REMAP_LAYER, addr.row, addr.col)
+                    match me.transact(g_req) {
+                        .Ok(.Keycode { code }) => {
+                            me.state = .Captured { addr, current: code }
+                        }
+                        .Ok(_) => { me.state = .Error { msg: "unexpected response to GET_KEYCODE" } }
+                        .Err(msg) => { me.state = .Error { msg: msg.clone() } }
+                    }
+                    return
+                }
+            }
+            me.state = .WaitingForKey { baseline: .Some(rows.clone()) }
+        }
+        .Ok(_) => {}
+        .Err(msg) => { me.state = .Error { msg: msg.clone() } }
+    }
+}
+
+pub fn ViaSession.keycap_clicked(mut me: ViaSession, linux_code: u16, now_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let addr = KeyAddr { row: 0, col: 0 }
+    let current: u16 = 0
+    match me.state {
+        .Captured { addr: a, current: c } => { addr = a; current = c }
+        _ => return false
+    }
+    let qmk = match to_qmk(linux_code) {
+        .Some(q) => q
+        .None => {
+            me.note = .Some("that key is not a valid remap target")
+            return true
+        }
+    }
+    let req = req_set_keycode(REMAP_LAYER, addr.row, addr.col, qmk)
+    match me.transact(req) {
+        .Ok(_) => {
+            me.state = .Done { until: now_ms + DONE_MS, from: current, to: qmk }
+            true
+        }
+        .Err(msg) => {
+            me.state = .Error { msg: msg.clone() }
+            true
+        }
+    }
+}
+
+test "via session full remap flow with mock transport" {
+    provide { std.sys.Host, std.os.Libc, osk.platform.Native } {
+        let m = MockTransport.new()
+        // 1) baseline matrix (all zero)
+        let r_base = [0u8; 33]
+        r_base[1] = CMD_GET_KEYBOARD_VALUE; r_base[2] = VALUE_SWITCH_MATRIX_STATE
+        m.push_ok(r_base)
+        // 2) pressed key at row 1, col 2 (bit 2 = 0x04 -> byte index 4 + 1 = 5)
+        let r_press = [0u8; 33]
+        r_press[1] = CMD_GET_KEYBOARD_VALUE; r_press[2] = VALUE_SWITCH_MATRIX_STATE; r_press[5] = 0x04
+        m.push_ok(r_press)
+        // 3) GET_KEYCODE(0, 1, 2) -> KC_A (0x0004)
+        let r_kc = [0u8; 33]
+        r_kc[1] = CMD_GET_KEYCODE; r_kc[2] = 0; r_kc[3] = 1; r_kc[4] = 2; r_kc[5] = 0x00; r_kc[6] = 0x04
+        m.push_ok(r_kc)
+        // 4) SET_KEYCODE(0, 1, 2, KC_B=0x0005) echo
+        let r_set = req_set_keycode(0, 1, 2, 0x0005)
+        m.push_ok(r_set)
+
+        let s = ViaSession.with_mock(move Option<MockTransport>.Some(m))
+        assert s.is_idle() && s.attached() && !s.active()
+        s.chip_clicked(100)
+        assert s.active()
+        s.tick(125)
+        assert s.status_text() == .Some("VIA: A captured, click a key to remap")
+        // Unmappable key consumes click with note
+        assert s.keycap_clicked(999, 130)
+        assert s.status_text() == .Some("VIA: that key is not a valid remap target")
+        // Valid key commits remap
+        assert s.keycap_clicked(osk.key.KEY_B, 140)
+        assert s.status_text() == .Some("VIA: A -> B")
+        // Done expires back to Idle
+        s.tick(140 + DONE_MS)
+        assert s.is_idle() && s.status_text() is .None
+    }
+}
+
+test "via descriptor signatures and matrix edge detection" {
+    let old_d: [u8; 10] = [0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0xC0]
+    let new_d: [u8; 10] = [0x06, 0x60, 0xFF, 0x09, 0x61, 0xA1, 0x01, 0x15, 0x00, 0xC0]
+    let boot_d: [u8; 10] = [0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0]
+    let pad_d: [u8; 10] = [0x06, 0x00, 0xFF, 0x09, 0x01, 0x85, 0x0E, 0x09, 0xC5, 0x00]
+    assert has_via_signature(old_d)
+    assert has_via_signature(new_d)
+    assert !has_via_signature(boot_d)
+    assert !has_via_signature(pad_d)
+
+    let a: [u8; 2] = [0, 0]
+    let b: [u8; 2] = [0, 0x04]
+    assert find_new_key(a, a) is .None
+    assert find_new_key(b, b) is .None
+    assert find_new_key(b, a) is .None
+    assert find_new_key(a, b) == .Some((1, 2))
+    assert qmk_name_display(0x1234) == "1234"
+}
+
+test "via protocol and keycode table" {
+    let req = req_keycode(0, 1, 2)
+    let resp = [0u8; 33]
+    resp[1] = CMD_GET_KEYCODE
+    resp[2] = 0; resp[3] = 9; resp[4] = 2
+    assert parse_response_for_request(req, resp) is .Err(.BadEcho)
+    resp[3] = 1; resp[5] = 0x00; resp[6] = 0x04
+    assert parse_response_for_request(req, resp) is .Ok(.Keycode { code: 0x0004 })
+    let uh = [0u8; 33]
+    uh[1] = UNHANDLED
+    assert parse_response_for_request(req, uh) is .Err(.Unhandled)
+    assert to_qmk(osk.key.KEY_A) == .Some(0x04)
+    assert from_qmk(0x28) == .Some(osk.key.KEY_ENTER)
+    assert qmk_name(0xE0) == .Some("LCTRL")
+    // Every non-gap layout key maps to QMK
+    let layouts: Vec<osk.key.Layout> = [
+        osk.layout.layout_65(),
+        osk.layout.layout_numpad(),
+        osk.layout.layout_compact(),
+        osk.layout.layout_compact_numpad(),
+    ]
+    for lay in layouts {
+        for r in lay.rows {
+            for k in r.keys {
+                if !k.is_gap() {
+                    assert to_qmk(k.code_u16()) is .Some(_)
+                }
+            }
+        }
+    }
+}

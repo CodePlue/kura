@@ -1,0 +1,1635 @@
+namespace osk.gfx
+
+// Cross-platform 2D Canvas implemented directly in Blood (zero C wrapper):
+// - Linux: Cairo + Pango
+// - Windows: GDI+ Flat API (gdiplus.dll)
+
+priv const CAIRO_FORMAT_ARGB32: i32 = 0
+priv const CAIRO_STATUS_SUCCESS: i32 = 0
+priv const CAIRO_OPERATOR_CLEAR: i32 = 0
+priv const CAIRO_OPERATOR_SOURCE: i32 = 1
+priv const CAIRO_ANTIALIAS_NONE: i32 = 1
+priv const CAIRO_FILTER_BILINEAR: i32 = 4
+priv const CAIRO_EXTEND_PAD: i32 = 3
+priv const CAIRO_LINE_CAP_ROUND: i32 = 1
+priv const CAIRO_LINE_JOIN_ROUND: i32 = 1
+
+priv const PANGO_SCALE: f64 = 1024.0
+priv const PANGO_WEIGHT_NORMAL: i32 = 400
+priv const PANGO_WEIGHT_MEDIUM: i32 = 500
+priv const PANGO_WEIGHT_SEMIBOLD: i32 = 600
+priv const PANGO_WEIGHT_BOLD: i32 = 700
+priv const PANGO_ALIGN_LEFT: i32 = 0
+priv const PANGO_ALIGN_CENTER: i32 = 1
+priv const PANGO_ALIGN_RIGHT: i32 = 2
+priv const PANGO_ELLIPSIZE_NONE: i32 = 0
+priv const PANGO_ELLIPSIZE_END: i32 = 3
+
+priv const GDIP_OK: i32 = 0
+priv const GDIP_FMT_32BPP_PARGB: i32 = 0x000E200B
+priv const GDIP_SMOOTHING_NONE: i32 = 3
+priv const GDIP_SMOOTHING_AA: i32 = 4
+priv const GDIP_PIXEL_OFFSET_HALF: i32 = 4
+priv const GDIP_TEXT_HINT_AA: i32 = 4
+priv const GDIP_INTERP_BILINEAR: i32 = 3
+priv const GDIP_COMP_SOURCE_OVER: i32 = 0
+priv const GDIP_UNIT_WORLD: i32 = 0
+priv const GDIP_UNIT_PIXEL: i32 = 2
+priv const GDIP_LINE_CAP_ROUND: i32 = 2
+priv const GDIP_LINE_JOIN_ROUND: i32 = 2
+priv const GDIP_FILL_WINDING: i32 = 1
+priv const GDIP_COMBINE_INTERSECT: i32 = 1
+priv const GDIP_WRAP_CLAMP: i32 = 4
+priv const GDIP_FONT_REGULAR: i32 = 0
+priv const GDIP_FONT_BOLD: i32 = 1
+priv const GDIP_ALIGN_NEAR: i32 = 0
+priv const GDIP_ALIGN_CENTER: i32 = 1
+priv const GDIP_ALIGN_FAR: i32 = 2
+priv const GDIP_TRIM_NONE: i32 = 0
+priv const GDIP_TRIM_ELLIPSIS_CHAR: i32 = 3
+priv const GDIP_FMT_NOWRAP: i32 = 0x1000
+priv const GDIP_FMT_NOCLIP: i32 = 0x4000
+priv const GDIP_LOCK_READ: u32 = 1
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const RAD_TO_DEG: f64 = 57.2957795130823208768
+
+priv struct WinCanvasState {
+    cur_cr: u64
+    gdip_token: u64
+    save_stack: [u32; 32]
+    save_depth: u64
+    group_prev_cr: [u64; 4]
+    group_bmp: [u64; 4]
+    group_gfx: [u64; 4]
+    group_depth: u64
+    font_fam: u64
+    fmt_measure: u64
+    fmt_left: u64
+    fmt_center: u64
+    fmt_right: u64
+}
+
+pub linear struct Canvas {
+    pub surface: u64
+    pub cr: u64
+    pub layout: u64
+    pub buf_w: i32
+    pub buf_h: i32
+    pub stride: i32
+    pub scale: f64
+    pub owns_surface: bool
+    win: Option<std.sync.Shared<std.sync.Mutex<WinCanvasState>>>
+}
+
+priv fn rgba_to_argb(c: u32) -> u32 {
+    ((c & 0xFF) << 24) | (c >> 8)
+}
+
+pub fn startup_gdiplus() -> u64 needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let token = osk.platform.PtrSlot { ptr: 0 }
+        let inp = osk.platform.GdiplusStartupInput {
+            version: 1,
+            pad0: 0,
+            debug_callback: 0,
+            suppress_bg_thread: 0,
+            suppress_ext_codecs: 0,
+        }
+        if osk.platform.Native.gdip_startup(mut token, inp, 0) == GDIP_OK {
+            return token.ptr
+        }
+    }
+    0
+}
+
+pub fn shutdown_gdiplus(token: u64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows && token != 0 {
+        osk.platform.Native.gdip_shutdown(token)
+    }
+}
+
+priv fn win_configure_gfx(gfx: u64, scale: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let _ = osk.platform.Native.gdip_set_smoothing_mode(gfx, GDIP_SMOOTHING_AA)
+        let _ = osk.platform.Native.gdip_set_pixel_offset_mode(gfx, GDIP_PIXEL_OFFSET_HALF)
+        let _ = osk.platform.Native.gdip_set_text_rendering_hint(gfx, GDIP_TEXT_HINT_AA)
+        let _ = osk.platform.Native.gdip_set_interpolation_mode(gfx, GDIP_INTERP_BILINEAR)
+        let _ = osk.platform.Native.gdip_set_compositing_mode(gfx, GDIP_COMP_SOURCE_OVER)
+        let _ = osk.platform.Native.gdip_reset_world_transform(gfx)
+        let sc = scale.to_f32()
+        let _ = osk.platform.Native.gdip_scale_world_transform(gfx, sc, sc, 0)
+    }
+}
+
+priv fn win_make_state(cr: u64, gdip_token: u64) -> WinCanvasState needs { osk.platform.Native } {
+    let fam = osk.platform.PtrSlot { ptr: 0 }
+    let fmt_m = osk.platform.PtrSlot { ptr: 0 }
+    let fmt_l = osk.platform.PtrSlot { ptr: 0 }
+    let fmt_c = osk.platform.PtrSlot { ptr: 0 }
+    let fmt_r = osk.platform.PtrSlot { ptr: 0 }
+    if std.os.target() is .Windows {
+        let wname = osk.platform.to_utf16_nul("Segoe UI")
+        if osk.platform.Native.gdip_create_font_family_from_name(wname.view_of(), 0, mut fam) != GDIP_OK || fam.ptr == 0 {
+            let _ = osk.platform.Native.gdip_get_generic_font_family_sans_serif(mut fam)
+        }
+        let _ = osk.platform.Native.gdip_create_string_format(GDIP_FMT_NOWRAP | GDIP_FMT_NOCLIP, 0, mut fmt_m)
+        if fmt_m.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_string_format_align(fmt_m.ptr, GDIP_ALIGN_NEAR)
+            let _ = osk.platform.Native.gdip_set_string_format_line_align(fmt_m.ptr, GDIP_ALIGN_CENTER)
+            let _ = osk.platform.Native.gdip_set_string_format_trimming(fmt_m.ptr, GDIP_TRIM_NONE)
+        }
+        let _ = osk.platform.Native.gdip_create_string_format(GDIP_FMT_NOWRAP, 0, mut fmt_l)
+        if fmt_l.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_string_format_align(fmt_l.ptr, GDIP_ALIGN_NEAR)
+            let _ = osk.platform.Native.gdip_set_string_format_line_align(fmt_l.ptr, GDIP_ALIGN_CENTER)
+            let _ = osk.platform.Native.gdip_set_string_format_trimming(fmt_l.ptr, GDIP_TRIM_ELLIPSIS_CHAR)
+        }
+        let _ = osk.platform.Native.gdip_create_string_format(GDIP_FMT_NOWRAP, 0, mut fmt_c)
+        if fmt_c.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_string_format_align(fmt_c.ptr, GDIP_ALIGN_CENTER)
+            let _ = osk.platform.Native.gdip_set_string_format_line_align(fmt_c.ptr, GDIP_ALIGN_CENTER)
+            let _ = osk.platform.Native.gdip_set_string_format_trimming(fmt_c.ptr, GDIP_TRIM_ELLIPSIS_CHAR)
+        }
+        let _ = osk.platform.Native.gdip_create_string_format(GDIP_FMT_NOWRAP, 0, mut fmt_r)
+        if fmt_r.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_string_format_align(fmt_r.ptr, GDIP_ALIGN_FAR)
+            let _ = osk.platform.Native.gdip_set_string_format_line_align(fmt_r.ptr, GDIP_ALIGN_CENTER)
+            let _ = osk.platform.Native.gdip_set_string_format_trimming(fmt_r.ptr, GDIP_TRIM_ELLIPSIS_CHAR)
+        }
+    }
+    WinCanvasState {
+        cur_cr: cr,
+        gdip_token,
+        save_stack: [0u32; 32],
+        save_depth: 0,
+        group_prev_cr: [0u64; 4],
+        group_bmp: [0u64; 4],
+        group_gfx: [0u64; 4],
+        group_depth: 0,
+        font_fam: fam.ptr,
+        fmt_measure: fmt_m.ptr,
+        fmt_left: fmt_l.ptr,
+        fmt_center: fmt_c.ptr,
+        fmt_right: fmt_r.ptr,
+    }
+}
+
+priv fn win_cur_cr(me: Canvas) -> u64 {
+    if me.win is .Some(sh) {
+        return std.sync.Shared.with_mutex(sh) { mut st => st.cur_cr }
+    }
+    me.cr
+}
+
+priv fn win_round_path(x: f64, y: f64, w: f64, h: f64, r_in: f64) -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let p = osk.platform.PtrSlot { ptr: 0 }
+    if osk.platform.Native.gdip_create_path(GDIP_FILL_WINDING, mut p) != GDIP_OK || p.ptr == 0 {
+        return 0
+    }
+    let max_r = (if w < h { w } else { h }) * 0.5
+    let r = if r_in > max_r { max_r } else { r_in }
+    if r <= 0.05 {
+        let _ = osk.platform.Native.gdip_add_path_rectangle(p.ptr, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+        return p.ptr
+    }
+    let d = (r * 2.0).to_f32()
+    let xf = x.to_f32()
+    let yf = y.to_f32()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let _ = osk.platform.Native.gdip_add_path_arc(p.ptr, xf + wf - d, yf, d, d, 270.0f32, 90.0f32)
+    let _ = osk.platform.Native.gdip_add_path_arc(p.ptr, xf + wf - d, yf + hf - d, d, d, 0.0f32, 90.0f32)
+    let _ = osk.platform.Native.gdip_add_path_arc(p.ptr, xf, yf + hf - d, d, d, 90.0f32, 90.0f32)
+    let _ = osk.platform.Native.gdip_add_path_arc(p.ptr, xf, yf, d, d, 180.0f32, 90.0f32)
+    let _ = osk.platform.Native.gdip_close_path_figure(p.ptr)
+    p.ptr
+}
+
+pub fn destroy_surface(surface: u64) needs { osk.platform.Native } {
+    if surface == 0 { return }
+    if std.os.target() is .Windows {
+        let _ = osk.platform.Native.gdip_dispose_image(surface)
+    } else if std.os.target() is .Linux {
+        osk.platform.Native.cairo_surface_destroy(surface)
+    }
+}
+
+pub fn Canvas.attach_borrowed(
+    surface: u64,
+    cr: u64,
+    buf_w: i32,
+    buf_h: i32,
+    stride: i32,
+    scale: f64,
+) -> Canvas needs { osk.platform.Native } {
+    let layout: u64 = 0
+    if std.os.target() is .Linux {
+        osk.platform.Native.cairo_identity_matrix(cr)
+        osk.platform.Native.cairo_scale(cr, scale, scale)
+        layout = osk.platform.Native.pango_cairo_create_layout(cr)
+    }
+    Canvas { surface, cr, layout, buf_w, buf_h, stride, scale, owns_surface: false, win: .None }
+}
+
+pub fn Canvas.attach_win32_dib(
+    bits: u64,
+    buf_w: i32,
+    buf_h: i32,
+    stride: i32,
+    scale: f64,
+) -> Option<Canvas> needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if bits == 0 || buf_w <= 0 || buf_h <= 0 { return .None }
+        let bmp = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_bitmap_from_scan0(buf_w, buf_h, stride, GDIP_FMT_32BPP_PARGB, bits, mut bmp) != GDIP_OK || bmp.ptr == 0 {
+            return .None
+        }
+        let gfx = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_get_image_graphics_context(bmp.ptr, mut gfx) != GDIP_OK || gfx.ptr == 0 {
+            let _ = osk.platform.Native.gdip_dispose_image(bmp.ptr)
+            return .None
+        }
+        win_configure_gfx(gfx.ptr, scale)
+        let sh = std.sync.Shared.new_mutex<WinCanvasState>(win_make_state(gfx.ptr, 0))
+        return .Some(Canvas {
+            surface: bmp.ptr,
+            cr: gfx.ptr,
+            layout: 0,
+            buf_w,
+            buf_h,
+            stride,
+            scale,
+            owns_surface: true,
+            win: .Some(move sh),
+        })
+    }
+    .None
+}
+
+priv fn begin_headless_inner(w: i32, h: i32, scale_120: i32, init_gdip: bool) -> Option<Canvas> needs { osk.platform.Native } {
+    if w <= 0 || h <= 0 { return .None }
+    let sc120 = if scale_120 < 60 { 120i32 } else { scale_120 }
+    let scale = sc120.to_f64() / 120.0
+    let bw_raw = (w.to_f64() * scale).round().to_i32()
+    let bh_raw = (h.to_f64() * scale).round().to_i32()
+    let bw = if bw_raw < 1 { 1i32 } else { bw_raw }
+    let bh = if bh_raw < 1 { 1i32 } else { bh_raw }
+    if std.os.target() is .Windows {
+        let tok: u64 = if init_gdip { startup_gdiplus() } else { 0u64 }
+        let bmp = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_bitmap_from_scan0(bw, bh, 0, GDIP_FMT_32BPP_PARGB, 0, mut bmp) != GDIP_OK || bmp.ptr == 0 {
+            shutdown_gdiplus(tok)
+            return .None
+        }
+        let gfx = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_get_image_graphics_context(bmp.ptr, mut gfx) != GDIP_OK || gfx.ptr == 0 {
+            let _ = osk.platform.Native.gdip_dispose_image(bmp.ptr)
+            shutdown_gdiplus(tok)
+            return .None
+        }
+        win_configure_gfx(gfx.ptr, scale)
+        let sh = std.sync.Shared.new_mutex<WinCanvasState>(win_make_state(gfx.ptr, tok))
+        return .Some(Canvas {
+            surface: bmp.ptr,
+            cr: gfx.ptr,
+            layout: 0,
+            buf_w: bw,
+            buf_h: bh,
+            stride: bw * 4,
+            scale,
+            owns_surface: true,
+            win: .Some(move sh),
+        })
+    }
+    if std.os.target() is .Linux {
+        let surf = osk.platform.Native.cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bw, bh)
+        if osk.platform.Native.cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS {
+            osk.platform.Native.cairo_surface_destroy(surf)
+            return .None
+        }
+        let cr = osk.platform.Native.cairo_create(surf)
+        let stride = osk.platform.Native.cairo_image_surface_get_stride(surf)
+        osk.platform.Native.cairo_identity_matrix(cr)
+        osk.platform.Native.cairo_scale(cr, scale, scale)
+        let layout = osk.platform.Native.pango_cairo_create_layout(cr)
+        return .Some(Canvas { surface: surf, cr, layout, buf_w: bw, buf_h: bh, stride, scale, owns_surface: true, win: .None })
+    }
+    .None
+}
+
+pub fn Canvas.begin_headless(w: i32, h: i32, scale_120: i32) -> Option<Canvas> needs { osk.platform.Native } {
+    begin_headless_inner(w, h, scale_120, true)
+}
+
+// Offscreen sprite surface when caller already holds an active GDI+ session (avoids GdiplusStartup per sprite).
+pub fn Canvas.begin_sprite(w: i32, h: i32, scale_120: i32) -> Option<Canvas> needs { osk.platform.Native } {
+    begin_headless_inner(w, h, scale_120, false)
+}
+
+priv fn cleanup_win_state(move win: Option<std.sync.Shared<std.sync.Mutex<WinCanvasState>>>) -> u64 needs { osk.platform.Native } {
+    let tok: u64 = 0
+    if move win is .Some(sh) {
+        if std.os.target() is .Windows {
+            tok = std.sync.Shared.with_mutex(sh) { mut st =>
+                for i in 0..st.group_depth {
+                    if st.group_gfx[i] != 0 { let _ = osk.platform.Native.gdip_delete_graphics(st.group_gfx[i]) }
+                    if st.group_bmp[i] != 0 { let _ = osk.platform.Native.gdip_dispose_image(st.group_bmp[i]) }
+                }
+                if st.font_fam != 0 { let _ = osk.platform.Native.gdip_delete_font_family(st.font_fam) }
+                if st.fmt_measure != 0 { let _ = osk.platform.Native.gdip_delete_string_format(st.fmt_measure) }
+                if st.fmt_left != 0 { let _ = osk.platform.Native.gdip_delete_string_format(st.fmt_left) }
+                if st.fmt_center != 0 { let _ = osk.platform.Native.gdip_delete_string_format(st.fmt_center) }
+                if st.fmt_right != 0 { let _ = osk.platform.Native.gdip_delete_string_format(st.fmt_right) }
+                let t = st.gdip_token
+                st.gdip_token = 0
+                t
+            }
+        }
+        std.sync.Shared.release_mutex(move sh)
+    }
+    tok
+}
+
+// Release the drawing context and keep the underlying surface handle for sprite caching.
+pub fn Canvas.into_surface(move me: Canvas) -> u64 needs { osk.platform.Native } {
+    let Canvas { surface, cr, layout, buf_w: _, buf_h: _, stride: _, scale: _, owns_surface: _, win } = move me
+    let _ = cleanup_win_state(move win)
+    if std.os.target() is .Windows {
+        if cr != 0 { let _ = osk.platform.Native.gdip_delete_graphics(cr) }
+        return surface
+    }
+    if std.os.target() is .Linux {
+        if layout != 0 { osk.platform.Native.g_object_unref(layout) }
+        if cr != 0 { osk.platform.Native.cairo_destroy(cr) }
+        return surface
+    }
+    0
+}
+
+pub fn Canvas.close(move me: Canvas) needs { osk.platform.Native } {
+    let Canvas { surface, cr, layout, buf_w: _, buf_h: _, stride: _, scale: _, owns_surface, win } = move me
+    let tok = cleanup_win_state(move win)
+    if std.os.target() is .Windows {
+        if cr != 0 { let _ = osk.platform.Native.gdip_delete_graphics(cr) }
+        if owns_surface && surface != 0 { let _ = osk.platform.Native.gdip_dispose_image(surface) }
+        shutdown_gdiplus(tok)
+        return
+    }
+    if std.os.target() is .Linux {
+        if layout != 0 { osk.platform.Native.g_object_unref(layout) }
+        if owns_surface {
+            if cr != 0 { osk.platform.Native.cairo_destroy(cr) }
+            if surface != 0 { osk.platform.Native.cairo_surface_destroy(surface) }
+        }
+    }
+}
+
+priv fn win_make_alpha_attr(alpha: f64, clamp: bool) -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let attr = osk.platform.PtrSlot { ptr: 0 }
+    if osk.platform.Native.gdip_create_image_attributes(mut attr) != GDIP_OK || attr.ptr == 0 { return 0 }
+    let m = [0.0f32; 25]
+    m[0] = 1.0f32
+    m[6] = 1.0f32
+    m[12] = 1.0f32
+    m[18] = alpha.clamp(0.0, 1.0).to_f32()
+    m[24] = 1.0f32
+    let cm = osk.platform.GpColorMatrix { m }
+    let _ = osk.platform.Native.gdip_set_image_attributes_color_matrix(attr.ptr, 1, 1, cm, 0, 0)
+    if clamp {
+        let _ = osk.platform.Native.gdip_set_image_attributes_wrap_mode(attr.ptr, GDIP_WRAP_CLAMP, 0, 0)
+    }
+    attr.ptr
+}
+
+// Keep the compositing work local to the sprite, even for translucent layers.
+pub fn Canvas.paint_sprite(me: Canvas, surface: u64, x: f64, y: f64, w: f64, h: f64, alpha: f64) needs { osk.platform.Native } {
+    if surface == 0 || alpha <= 0.0 || w == 0.0 || h == 0.0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let sw = osk.platform.U32Slot { val: 0 }
+        let sh = osk.platform.U32Slot { val: 0 }
+        let _ = osk.platform.Native.gdip_get_image_width(surface, mut sw)
+        let _ = osk.platform.Native.gdip_get_image_height(surface, mut sh)
+        if sw.val == 0 || sh.val == 0 { return }
+        let attr = win_make_alpha_attr(alpha, true)
+        let _ = osk.platform.Native.gdip_draw_image_rect_rect(
+            cr, surface,
+            x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(),
+            0.0f32, 0.0f32, sw.val.to_f32(), sh.val.to_f32(),
+            GDIP_UNIT_PIXEL, attr, 0, 0,
+        )
+        if attr != 0 { let _ = osk.platform.Native.gdip_dispose_image_attributes(attr) }
+        return
+    }
+    if std.os.target() is .Linux {
+        let sw = osk.platform.Native.cairo_image_surface_get_width(surface).to_f64()
+        let sh = osk.platform.Native.cairo_image_surface_get_height(surface).to_f64()
+        me.save()
+        me.translate(x, y)
+        me.scale_xy(w / sw, h / sh)
+        osk.platform.Native.cairo_set_antialias(me.cr, CAIRO_ANTIALIAS_NONE)
+        osk.platform.Native.cairo_rectangle(me.cr, 0.0, 0.0, sw, sh)
+        osk.platform.Native.cairo_clip(me.cr)
+        osk.platform.Native.cairo_set_source_surface(me.cr, surface, 0.0, 0.0)
+        osk.platform.Native.cairo_pattern_set_filter(osk.platform.Native.cairo_get_source(me.cr), CAIRO_FILTER_BILINEAR)
+        osk.platform.Native.cairo_paint_with_alpha(me.cr, alpha)
+        me.restore()
+    }
+}
+
+// Mirror the pulse quadrant about the centre. Once the transparent hole
+// spans the keyboard height, only two strips can still contain the wave.
+pub fn Canvas.paint_wave(me: Canvas, surface: u64, cx: f64, cy: f64, radius: f64, inner: f64, alpha: f64) needs { osk.platform.Native } {
+    if surface == 0 || radius <= 0.0 || alpha <= 0.0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let side_u = osk.platform.U32Slot { val: 0 }
+        let _ = osk.platform.Native.gdip_get_image_width(surface, mut side_u)
+        if side_u.val == 0 { return }
+        let side = side_u.val.to_f64()
+        let k = radius / side
+        let hole = (inner - k).max(0.0)
+        let skip = (hole * hole - cy * cy).max(0.0).sqrt()
+        if skip >= cx { return }
+        let attr = win_make_alpha_attr(alpha, true)
+        me.save()
+        me.translate(cx, cy)
+        for i in 0..4u64 {
+            me.save()
+            me.scale_xy(if i % 2 == 0 { k } else { -k }, if i < 2 { k } else { -k })
+            let _ = osk.platform.Native.gdip_set_clip_rect(
+                cr, (skip / k).to_f32(), 0.0f32, (side - skip / k).to_f32(), side.to_f32(), GDIP_COMBINE_INTERSECT
+            )
+            let _ = osk.platform.Native.gdip_draw_image_rect_rect(
+                cr, surface,
+                0.0f32, 0.0f32, side.to_f32(), side.to_f32(),
+                0.0f32, 0.0f32, side.to_f32(), side.to_f32(),
+                GDIP_UNIT_PIXEL, attr, 0, 0,
+            )
+            me.restore()
+        }
+        me.restore()
+        if attr != 0 { let _ = osk.platform.Native.gdip_dispose_image_attributes(attr) }
+        return
+    }
+    if std.os.target() is .Linux {
+        let side = osk.platform.Native.cairo_image_surface_get_width(surface).to_f64()
+        let k = radius / side
+        let hole = (inner - k).max(0.0)
+        let skip = (hole * hole - cy * cy).max(0.0).sqrt()
+        if skip >= cx { return }
+        me.save()
+        me.translate(cx, cy)
+        osk.platform.Native.cairo_set_antialias(me.cr, CAIRO_ANTIALIAS_NONE)
+        for i in 0..4u64 {
+            me.save()
+            me.scale_xy(if i % 2 == 0 { k } else { -k }, if i < 2 { k } else { -k })
+            osk.platform.Native.cairo_rectangle(me.cr, skip / k, 0.0, side - skip / k, side)
+            osk.platform.Native.cairo_clip(me.cr)
+            osk.platform.Native.cairo_set_source_surface(me.cr, surface, 0.0, 0.0)
+            let pattern = osk.platform.Native.cairo_get_source(me.cr)
+            osk.platform.Native.cairo_pattern_set_filter(pattern, CAIRO_FILTER_BILINEAR)
+            osk.platform.Native.cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD)
+            osk.platform.Native.cairo_paint_with_alpha(me.cr, alpha)
+            me.restore()
+        }
+        me.restore()
+    }
+}
+
+priv fn set_color(cr: u64, rgba: u32) needs { osk.platform.Native } {
+    if std.os.target() is .Linux {
+        let r = ((rgba >> 24) & 0xFF).to_f64() / 255.0
+        let g = ((rgba >> 16) & 0xFF).to_f64() / 255.0
+        let b = ((rgba >> 8) & 0xFF).to_f64() / 255.0
+        let a = (rgba & 0xFF).to_f64() / 255.0
+        osk.platform.Native.cairo_set_source_rgba(cr, r, g, b, a)
+    }
+}
+
+priv fn round_path(cr: u64, x: f64, y: f64, w: f64, h: f64, r_in: f64) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return }
+    if w <= 0.0 || h <= 0.0 { return }
+    let max_r = (if w < h { w } else { h }) * 0.5
+    let r = if r_in > max_r { max_r } else { r_in }
+    if r <= 0.0 {
+        osk.platform.Native.cairo_rectangle(cr, x, y, w, h)
+        return
+    }
+    osk.platform.Native.cairo_new_sub_path(cr)
+    osk.platform.Native.cairo_arc(cr, x + w - r, y + r, r, -PI * 0.5, 0.0)
+    osk.platform.Native.cairo_arc(cr, x + w - r, y + h - r, r, 0.0, PI * 0.5)
+    osk.platform.Native.cairo_arc(cr, x + r, y + h - r, r, PI * 0.5, PI)
+    osk.platform.Native.cairo_arc(cr, x + r, y + r, r, PI, PI * 1.5)
+    osk.platform.Native.cairo_close_path(cr)
+}
+
+pub fn Canvas.clear(me: Canvas) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr != 0 { let _ = osk.platform.Native.gdip_graphics_clear(cr, 0u32) }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_save(me.cr)
+        osk.platform.Native.cairo_set_operator(me.cr, CAIRO_OPERATOR_CLEAR)
+        osk.platform.Native.cairo_paint(me.cr)
+        osk.platform.Native.cairo_restore(me.cr)
+    }
+}
+
+// Copy whole device pixels between identically sized Cairo surfaces. SOURCE
+// preserves the original antialiasing, including partially transparent edges.
+pub fn Canvas.copy_cells(me: Canvas, surface: u64, cells: [osk.geometry.Rect], capture: bool) needs { osk.platform.Native } {
+    if std.os.target() is .Linux {
+        if cells.len() == 0 { return }
+        let cr = if capture { osk.platform.Native.cairo_create(surface) } else { me.cr }
+        osk.platform.Native.cairo_save(cr)
+        osk.platform.Native.cairo_identity_matrix(cr)
+        osk.platform.Native.cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE)
+        osk.platform.Native.cairo_set_source_surface(cr, if capture { me.surface } else { surface }, 0.0, 0.0)
+        osk.platform.Native.cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE)
+        osk.platform.Native.cairo_new_path(cr)
+        for r in cells {
+            osk.platform.Native.cairo_rectangle(cr, r.x * me.scale, r.y * me.scale, r.w * me.scale, r.h * me.scale)
+        }
+        osk.platform.Native.cairo_fill(cr)
+        osk.platform.Native.cairo_restore(cr)
+        if capture { osk.platform.Native.cairo_destroy(cr) }
+    }
+}
+
+pub fn Canvas.round_rect(
+    me: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    fill_rgba: u32,
+    stroke_rgba: u32,
+    stroke_w: f64,
+) needs { osk.platform.Native } {
+    if w <= 0.0 || h <= 0.0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        if (fill_rgba & 0xFF) != 0 {
+            let path = win_round_path(x, y, w, h, r)
+            if path != 0 {
+                let brush = osk.platform.PtrSlot { ptr: 0 }
+                if osk.platform.Native.gdip_create_solid_fill(rgba_to_argb(fill_rgba), mut brush) == GDIP_OK && brush.ptr != 0 {
+                    let _ = osk.platform.Native.gdip_fill_path(cr, brush.ptr, path)
+                    let _ = osk.platform.Native.gdip_delete_brush(brush.ptr)
+                }
+                let _ = osk.platform.Native.gdip_delete_path(path)
+            }
+        }
+        if (stroke_rgba & 0xFF) != 0 && stroke_w > 0.0 && w > stroke_w && h > stroke_w {
+            let half = stroke_w * 0.5
+            let sr = if r > half { r - half } else { 0.0 }
+            let path = win_round_path(x + half, y + half, w - stroke_w, h - stroke_w, sr)
+            if path != 0 {
+                let pen = osk.platform.PtrSlot { ptr: 0 }
+                if osk.platform.Native.gdip_create_pen1(rgba_to_argb(stroke_rgba), stroke_w.to_f32(), GDIP_UNIT_WORLD, mut pen) == GDIP_OK && pen.ptr != 0 {
+                    let _ = osk.platform.Native.gdip_draw_path(cr, pen.ptr, path)
+                    let _ = osk.platform.Native.gdip_delete_pen(pen.ptr)
+                }
+                let _ = osk.platform.Native.gdip_delete_path(path)
+            }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        if (fill_rgba & 0xFF) != 0 {
+            round_path(me.cr, x, y, w, h, r)
+            set_color(me.cr, fill_rgba)
+            osk.platform.Native.cairo_fill(me.cr)
+        }
+        if (stroke_rgba & 0xFF) != 0 && stroke_w > 0.0 && w > stroke_w && h > stroke_w {
+            let half = stroke_w * 0.5
+            let sr = if r > half { r - half } else { 0.0 }
+            round_path(me.cr, x + half, y + half, w - stroke_w, h - stroke_w, sr)
+            set_color(me.cr, stroke_rgba)
+            osk.platform.Native.cairo_set_line_width(me.cr, stroke_w)
+            osk.platform.Native.cairo_stroke(me.cr)
+        }
+    }
+}
+
+pub fn Canvas.circle(me: Canvas, cx: f64, cy: f64, r: f64, fill_rgba: u32) needs { osk.platform.Native } {
+    if r <= 0.0 || (fill_rgba & 0xFF) == 0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let brush = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_solid_fill(rgba_to_argb(fill_rgba), mut brush) == GDIP_OK && brush.ptr != 0 {
+            let d = (r * 2.0).to_f32()
+            let _ = osk.platform.Native.gdip_fill_ellipse(cr, brush.ptr, (cx - r).to_f32(), (cy - r).to_f32(), d, d)
+            let _ = osk.platform.Native.gdip_delete_brush(brush.ptr)
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_new_sub_path(me.cr)
+        osk.platform.Native.cairo_arc(me.cr, cx, cy, r, 0.0, TAU)
+        set_color(me.cr, fill_rgba)
+        osk.platform.Native.cairo_fill(me.cr)
+    }
+}
+
+pub fn Canvas.line(me: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, rgba: u32) needs { osk.platform.Native } {
+    if width <= 0.0 || (rgba & 0xFF) == 0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let pen = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_pen1(rgba_to_argb(rgba), width.to_f32(), GDIP_UNIT_WORLD, mut pen) == GDIP_OK && pen.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_pen_line_cap(pen.ptr, GDIP_LINE_CAP_ROUND, GDIP_LINE_CAP_ROUND, 0)
+            let _ = osk.platform.Native.gdip_draw_line(cr, pen.ptr, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
+            let _ = osk.platform.Native.gdip_delete_pen(pen.ptr)
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_move_to(me.cr, x1, y1)
+        osk.platform.Native.cairo_line_to(me.cr, x2, y2)
+        osk.platform.Native.cairo_set_line_width(me.cr, width)
+        osk.platform.Native.cairo_set_line_cap(me.cr, CAIRO_LINE_CAP_ROUND)
+        set_color(me.cr, rgba)
+        osk.platform.Native.cairo_stroke(me.cr)
+    }
+}
+
+pub fn Canvas.clip_round_rect(me: Canvas, x: f64, y: f64, w: f64, h: f64, r: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        me.save()
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let path = win_round_path(x, y, w, h, r)
+        if path != 0 {
+            let _ = osk.platform.Native.gdip_set_clip_path(cr, path, GDIP_COMBINE_INTERSECT)
+            let _ = osk.platform.Native.gdip_delete_path(path)
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_save(me.cr)
+        round_path(me.cr, x, y, w, h, r)
+        osk.platform.Native.cairo_clip(me.cr)
+    }
+}
+
+pub fn Canvas.reset_clip(me: Canvas) needs { osk.platform.Native } {
+    me.restore()
+}
+
+pub fn Canvas.save(me: Canvas) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if me.win is .Some(sh) {
+            let cr = std.sync.Shared.with_mutex(sh) { mut st => st.cur_cr }
+            if cr != 0 {
+                let s = osk.platform.U32Slot { val: 0 }
+                let _ = osk.platform.Native.gdip_save_graphics(cr, mut s)
+                std.sync.Shared.with_mutex(sh) { mut st =>
+                    if st.save_depth < 32 {
+                        st.save_stack[st.save_depth] = s.val
+                        st.save_depth += 1
+                    }
+                }
+            }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_save(me.cr) }
+    }
+}
+
+pub fn Canvas.restore(me: Canvas) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if me.win is .Some(sh) {
+            let pair: (u64, u32) = std.sync.Shared.with_mutex(sh) { mut st =>
+                if st.save_depth > 0 {
+                    st.save_depth -= 1
+                    (st.cur_cr, st.save_stack[st.save_depth])
+                } else {
+                    (0u64, 0u32)
+                }
+            }
+            if pair.0 != 0 {
+                let _ = osk.platform.Native.gdip_restore_graphics(pair.0, pair.1)
+            }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_restore(me.cr) }
+    }
+}
+
+pub fn Canvas.translate(me: Canvas, x: f64, y: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr != 0 { let _ = osk.platform.Native.gdip_translate_world_transform(cr, x.to_f32(), y.to_f32(), 0) }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_translate(me.cr, x, y) }
+    }
+}
+
+pub fn Canvas.rotate(me: Canvas, rad: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr != 0 { let _ = osk.platform.Native.gdip_rotate_world_transform(cr, (rad * RAD_TO_DEG).to_f32(), 0) }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_rotate(me.cr, rad) }
+    }
+}
+
+pub fn Canvas.scale_xy(me: Canvas, sx: f64, sy: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr != 0 { let _ = osk.platform.Native.gdip_scale_world_transform(cr, sx.to_f32(), sy.to_f32(), 0) }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_scale(me.cr, sx, sy) }
+    }
+}
+
+pub fn Canvas.push_group(me: Canvas) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if me.win is .Some(sh) {
+            let bmp = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_bitmap_from_scan0(me.buf_w, me.buf_h, 0, GDIP_FMT_32BPP_PARGB, 0, mut bmp) != GDIP_OK || bmp.ptr == 0 {
+                return
+            }
+            let gfx = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_get_image_graphics_context(bmp.ptr, mut gfx) != GDIP_OK || gfx.ptr == 0 {
+                let _ = osk.platform.Native.gdip_dispose_image(bmp.ptr)
+                return
+            }
+            win_configure_gfx(gfx.ptr, me.scale)
+            let _ = osk.platform.Native.gdip_graphics_clear(gfx.ptr, 0u32)
+            let pushed = std.sync.Shared.with_mutex(sh) { mut st =>
+                if st.group_depth < 4 {
+                    let idx = st.group_depth
+                    st.group_prev_cr[idx] = st.cur_cr
+                    st.group_bmp[idx] = bmp.ptr
+                    st.group_gfx[idx] = gfx.ptr
+                    st.group_depth += 1
+                    st.cur_cr = gfx.ptr
+                    true
+                } else {
+                    false
+                }
+            }
+            if !pushed {
+                let _ = osk.platform.Native.gdip_delete_graphics(gfx.ptr)
+                let _ = osk.platform.Native.gdip_dispose_image(bmp.ptr)
+            }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr != 0 { osk.platform.Native.cairo_push_group(me.cr) }
+    }
+}
+
+pub fn Canvas.pop_group_alpha(me: Canvas, alpha: f64) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        if me.win is .Some(sh) {
+            let popped: (u64, u64, u64) = std.sync.Shared.with_mutex(sh) { mut st =>
+                if st.group_depth > 0 {
+                    st.group_depth -= 1
+                    let idx = st.group_depth
+                    let prev = st.group_prev_cr[idx]
+                    let bmp = st.group_bmp[idx]
+                    let gfx = st.group_gfx[idx]
+                    st.group_prev_cr[idx] = 0
+                    st.group_bmp[idx] = 0
+                    st.group_gfx[idx] = 0
+                    st.cur_cr = prev
+                    (prev, bmp, gfx)
+                } else {
+                    (0u64, 0u64, 0u64)
+                }
+            }
+            if popped.2 != 0 { let _ = osk.platform.Native.gdip_delete_graphics(popped.2) }
+            if popped.0 != 0 && popped.1 != 0 {
+                let a = alpha.clamp(0.0, 1.0)
+                if a > 0.001 {
+                    let st_tok = osk.platform.U32Slot { val: 0 }
+                    let _ = osk.platform.Native.gdip_save_graphics(popped.0, mut st_tok)
+                    let _ = osk.platform.Native.gdip_reset_world_transform(popped.0)
+                    let attr = win_make_alpha_attr(a, false)
+                    let bw = me.buf_w.to_f32()
+                    let bh = me.buf_h.to_f32()
+                    let _ = osk.platform.Native.gdip_draw_image_rect_rect(
+                        popped.0, popped.1,
+                        0.0f32, 0.0f32, bw, bh,
+                        0.0f32, 0.0f32, bw, bh,
+                        GDIP_UNIT_PIXEL, attr, 0, 0,
+                    )
+                    if attr != 0 { let _ = osk.platform.Native.gdip_dispose_image_attributes(attr) }
+                    let _ = osk.platform.Native.gdip_restore_graphics(popped.0, st_tok.val)
+                }
+            }
+            if popped.1 != 0 { let _ = osk.platform.Native.gdip_dispose_image(popped.1) }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_pop_group_to_source(me.cr)
+        let a = alpha.clamp(0.0, 1.0)
+        if a > 0.001 {
+            osk.platform.Native.cairo_paint_with_alpha(me.cr, a)
+        }
+    }
+}
+
+pub fn Canvas.round_rect_glow(
+    me: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    rgb_hex: u32,
+    alpha: f64,
+    spread: f64,
+) needs { osk.platform.Native } {
+    if alpha <= 0.005 || spread <= 0.5 || w <= 0.0 || h <= 0.0 { return }
+    let layers: [f64; 4] = [1.0, 0.72, 0.46, 0.22]
+    let weights: [f64; 4] = [0.10, 0.16, 0.24, 0.34]
+    for i in 0..4u64 {
+        let pad = spread * layers[i]
+        let a = (alpha * weights[i]).clamp(0.0, 1.0)
+        if a <= 0.002 { continue }
+        let col = osk.platform.rgba(rgb_hex, a)
+        me.round_rect(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r + pad * 0.75, col, 0, 0.0)
+    }
+}
+
+priv fn sample_gradient_stop(t: f64, stops: [f64], colors: [u32]) -> (u8, u8, u8, u8) {
+    let n = stops.len()
+    let c0 = colors[0]
+    if t <= stops[0] || n == 1 {
+        return (((c0 >> 24) & 0xFF).to_u8(), ((c0 >> 16) & 0xFF).to_u8(), ((c0 >> 8) & 0xFF).to_u8(), (c0 & 0xFF).to_u8())
+    }
+    let cl = colors[n - 1]
+    if t >= stops[n - 1] {
+        return (((cl >> 24) & 0xFF).to_u8(), ((cl >> 16) & 0xFF).to_u8(), ((cl >> 8) & 0xFF).to_u8(), (cl & 0xFF).to_u8())
+    }
+    for i in 0..(n - 1) {
+        let s0 = stops[i]
+        let s1 = stops[i + 1]
+        if t <= s1 {
+            let u = if s1 > s0 { ((t - s0) / (s1 - s0)).clamp(0.0, 1.0) } else { 0.0 }
+            let ca = colors[i]
+            let cb = colors[i + 1]
+            let r = (((ca >> 24) & 0xFF).to_f64() * (1.0 - u) + ((cb >> 24) & 0xFF).to_f64() * u + 0.5).floor().clamp(0.0, 255.0).to_u8()
+            let g = (((ca >> 16) & 0xFF).to_f64() * (1.0 - u) + ((cb >> 16) & 0xFF).to_f64() * u + 0.5).floor().clamp(0.0, 255.0).to_u8()
+            let b = (((ca >> 8) & 0xFF).to_f64() * (1.0 - u) + ((cb >> 8) & 0xFF).to_f64() * u + 0.5).floor().clamp(0.0, 255.0).to_u8()
+            let a = ((ca & 0xFF).to_f64() * (1.0 - u) + (cb & 0xFF).to_f64() * u + 0.5).floor().clamp(0.0, 255.0).to_u8()
+            return (r, g, b, a)
+        }
+    }
+    (((cl >> 24) & 0xFF).to_u8(), ((cl >> 16) & 0xFF).to_u8(), ((cl >> 8) & 0xFF).to_u8(), (cl & 0xFF).to_u8())
+}
+
+// Exact Euclidean multi-stop radial/elliptical gradient via premultiplied PARGB32
+// texture + bilinear blit. Avoids GDI+ PathGradientBrush quirks across Windows & Wine.
+priv fn win_fill_radial_ellipse(
+    cr: u64,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    scale: f64,
+    stops: [f64],
+    colors: [u32],
+) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    let n = stops.len()
+    if cr == 0 || rx <= 0.0 || ry <= 0.0 || n == 0 || n != colors.len() { return }
+    let max_d = (if rx > ry { rx } else { ry }) * 2.0 * scale.max(1.0)
+    let side: u64 = max_d.ceil().clamp(16.0, 96.0).to_u64()
+    let half = side.to_f64() * 0.5
+    let pixels = Vec.with_capacity<u8>(side * side * 4)
+    for py in 0..side {
+        let dy = (py.to_f64() + 0.5 - half) / half
+        for px in 0..side {
+            let dx = (px.to_f64() + 0.5 - half) / half
+            let dist = (dx * dx + dy * dy).sqrt()
+            if dist >= 1.0 {
+                pixels.push(0u8); pixels.push(0u8); pixels.push(0u8); pixels.push(0u8)
+            } else {
+                let c = sample_gradient_stop(dist, stops, colors)
+                let a = c.3.to_u32()
+                // Premultiplied BGRA for PixelFormat32bppPARGB
+                let pb = ((c.2.to_u32() * a + 127) / 255).to_u8()
+                let pg = ((c.1.to_u32() * a + 127) / 255).to_u8()
+                let pr = ((c.0.to_u32() * a + 127) / 255).to_u8()
+                pixels.push(pb); pixels.push(pg); pixels.push(pr); pixels.push(c.3)
+            }
+        }
+    }
+    let bmp = osk.platform.PtrSlot { ptr: 0 }
+    if osk.platform.Native.gdip_create_bitmap_from_slice(
+        side.to_i32(), side.to_i32(), (side * 4).to_i32(), GDIP_FMT_32BPP_PARGB, pixels.view_of(), mut bmp
+    ) == GDIP_OK && bmp.ptr != 0 {
+        let attr = win_make_alpha_attr(1.0, true)
+        let sf = side.to_f32()
+        let _ = osk.platform.Native.gdip_draw_image_rect_rect(
+            cr, bmp.ptr,
+            (cx - rx).to_f32(), (cy - ry).to_f32(),
+            (rx * 2.0).to_f32(), (ry * 2.0).to_f32(),
+            0.0f32, 0.0f32, sf, sf,
+            GDIP_UNIT_PIXEL, attr, 0, 0,
+        )
+        if attr != 0 { let _ = osk.platform.Native.gdip_dispose_image_attributes(attr) }
+        let _ = osk.platform.Native.gdip_dispose_image(bmp.ptr)
+    }
+}
+
+pub fn Canvas.radial_gradient_stops(
+    me: Canvas,
+    cx: f64,
+    cy: f64,
+    r_outer: f64,
+    stops: [f64],
+    colors: [u32],
+) needs { osk.platform.Native } {
+    if r_outer <= 0.0 || stops.len() == 0 || stops.len() != colors.len() { return }
+    if std.os.target() is .Windows {
+        win_fill_radial_ellipse(win_cur_cr(me), cx, cy, r_outer, r_outer, me.scale, stops, colors)
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        let pat = osk.platform.Native.cairo_pattern_create_radial(cx, cy, 0.0, cx, cy, r_outer)
+        for i in 0..stops.len() {
+            let c = colors[i]
+            osk.platform.Native.cairo_pattern_add_color_stop_rgba(
+                pat,
+                stops[i],
+                ((c >> 24) & 0xFF).to_f64() / 255.0,
+                ((c >> 16) & 0xFF).to_f64() / 255.0,
+                ((c >> 8) & 0xFF).to_f64() / 255.0,
+                (c & 0xFF).to_f64() / 255.0,
+            )
+        }
+        osk.platform.Native.cairo_save(me.cr)
+        osk.platform.Native.cairo_set_source(me.cr, pat)
+        osk.platform.Native.cairo_new_sub_path(me.cr)
+        osk.platform.Native.cairo_arc(me.cr, cx, cy, r_outer, 0.0, TAU)
+        osk.platform.Native.cairo_fill(me.cr)
+        osk.platform.Native.cairo_restore(me.cr)
+        osk.platform.Native.cairo_pattern_destroy(pat)
+    }
+}
+
+pub fn Canvas.elliptical_radial_stops(
+    me: Canvas,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    stops: [f64],
+    colors: [u32],
+) needs { osk.platform.Native } {
+    if rx <= 0.0 || ry <= 0.0 || stops.len() == 0 || stops.len() != colors.len() { return }
+    if std.os.target() is .Windows {
+        win_fill_radial_ellipse(win_cur_cr(me), cx, cy, rx, ry, me.scale, stops, colors)
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_save(me.cr)
+        osk.platform.Native.cairo_translate(me.cr, cx, cy)
+        osk.platform.Native.cairo_scale(me.cr, rx, ry)
+        me.radial_gradient_stops(0.0, 0.0, 1.0, stops, colors)
+        osk.platform.Native.cairo_restore(me.cr)
+    }
+}
+
+pub fn Canvas.quad_eye(
+    me: Canvas,
+    half_w: f64,
+    ctrl_h: f64,
+    width: f64,
+    stroke_rgba: u32,
+) needs { osk.platform.Native } {
+    if width <= 0.0 || (stroke_rgba & 0xFF) == 0 { return }
+    let k = 2.0 / 3.0
+    let c1x = -half_w * (1.0 - k)
+    let c2x = half_w * (1.0 - k)
+    let cy = ctrl_h * k
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let path = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_path(GDIP_FILL_WINDING, mut path) != GDIP_OK || path.ptr == 0 { return }
+        let _ = osk.platform.Native.gdip_add_path_bezier(
+            path.ptr, (-half_w).to_f32(), 0.0f32, c1x.to_f32(), (-cy).to_f32(), c2x.to_f32(), (-cy).to_f32(), half_w.to_f32(), 0.0f32
+        )
+        let _ = osk.platform.Native.gdip_add_path_bezier(
+            path.ptr, half_w.to_f32(), 0.0f32, c2x.to_f32(), cy.to_f32(), c1x.to_f32(), cy.to_f32(), (-half_w).to_f32(), 0.0f32
+        )
+        let _ = osk.platform.Native.gdip_close_path_figure(path.ptr)
+        let pen = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_pen1(rgba_to_argb(stroke_rgba), width.to_f32(), GDIP_UNIT_WORLD, mut pen) == GDIP_OK && pen.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_pen_line_cap(pen.ptr, GDIP_LINE_CAP_ROUND, GDIP_LINE_CAP_ROUND, 0)
+            let _ = osk.platform.Native.gdip_set_pen_line_join(pen.ptr, GDIP_LINE_JOIN_ROUND)
+            let _ = osk.platform.Native.gdip_draw_path(cr, pen.ptr, path.ptr)
+            let _ = osk.platform.Native.gdip_delete_pen(pen.ptr)
+        }
+        let _ = osk.platform.Native.gdip_delete_path(path.ptr)
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_new_path(me.cr)
+        osk.platform.Native.cairo_move_to(me.cr, -half_w, 0.0)
+        osk.platform.Native.cairo_curve_to(me.cr, c1x, -cy, c2x, -cy, half_w, 0.0)
+        osk.platform.Native.cairo_curve_to(me.cr, c2x, cy, c1x, cy, -half_w, 0.0)
+        osk.platform.Native.cairo_close_path(me.cr)
+        set_color(me.cr, stroke_rgba)
+        osk.platform.Native.cairo_set_line_width(me.cr, width)
+        osk.platform.Native.cairo_set_line_cap(me.cr, CAIRO_LINE_CAP_ROUND)
+        osk.platform.Native.cairo_set_line_join(me.cr, CAIRO_LINE_JOIN_ROUND)
+        osk.platform.Native.cairo_stroke(me.cr)
+    }
+}
+
+pub fn Canvas.arc(me: Canvas, cx: f64, cy: f64, r: f64, a0: f64, a1: f64, width: f64, rgba: u32) needs { osk.platform.Native } {
+    if r <= 0.0 || width <= 0.0 || (rgba & 0xFF) == 0 { return }
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let pen = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_pen1(rgba_to_argb(rgba), width.to_f32(), GDIP_UNIT_WORLD, mut pen) == GDIP_OK && pen.ptr != 0 {
+            let _ = osk.platform.Native.gdip_set_pen_line_cap(pen.ptr, GDIP_LINE_CAP_ROUND, GDIP_LINE_CAP_ROUND, 0)
+            let d = (r * 2.0).to_f32()
+            let start_deg = (a0 * RAD_TO_DEG).to_f32()
+            let sweep_deg = ((a1 - a0) * RAD_TO_DEG).to_f32()
+            let _ = osk.platform.Native.gdip_draw_arc(cr, pen.ptr, (cx - r).to_f32(), (cy - r).to_f32(), d, d, start_deg, sweep_deg)
+            let _ = osk.platform.Native.gdip_delete_pen(pen.ptr)
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_new_sub_path(me.cr)
+        osk.platform.Native.cairo_arc(me.cr, cx, cy, r, a0, a1)
+        osk.platform.Native.cairo_set_line_width(me.cr, width)
+        osk.platform.Native.cairo_set_line_cap(me.cr, CAIRO_LINE_CAP_ROUND)
+        set_color(me.cr, rgba)
+        osk.platform.Native.cairo_stroke(me.cr)
+    }
+}
+
+pub fn Canvas.radial_glow(
+    me: Canvas,
+    cx: f64,
+    cy: f64,
+    r_inner: f64,
+    r_outer: f64,
+    rgba0: u32,
+    rgba1: u32,
+    mid_stop: f64,
+    rgba2: u32,
+) needs { osk.platform.Native } {
+    if r_outer <= 0.0 { return }
+    if std.os.target() is .Windows {
+        let s0 = (r_inner / r_outer).clamp(0.0, 0.99)
+        let s1 = (s0 + mid_stop.clamp(0.0, 1.0) * (1.0 - s0)).clamp(s0, 1.0)
+        let stops: [f64; 3] = [s0, s1, 1.0]
+        let cols: [u32; 3] = [rgba0, rgba1, rgba2]
+        win_fill_radial_ellipse(win_cur_cr(me), cx, cy, r_outer, r_outer, me.scale, stops, cols)
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        let pat = osk.platform.Native.cairo_pattern_create_radial(cx, cy, r_inner, cx, cy, r_outer)
+        osk.platform.Native.cairo_pattern_add_color_stop_rgba(pat, 0.0,
+            ((rgba0 >> 24) & 0xFF).to_f64() / 255.0, ((rgba0 >> 16) & 0xFF).to_f64() / 255.0,
+            ((rgba0 >> 8) & 0xFF).to_f64() / 255.0, (rgba0 & 0xFF).to_f64() / 255.0)
+        osk.platform.Native.cairo_pattern_add_color_stop_rgba(pat, mid_stop,
+            ((rgba1 >> 24) & 0xFF).to_f64() / 255.0, ((rgba1 >> 16) & 0xFF).to_f64() / 255.0,
+            ((rgba1 >> 8) & 0xFF).to_f64() / 255.0, (rgba1 & 0xFF).to_f64() / 255.0)
+        osk.platform.Native.cairo_pattern_add_color_stop_rgba(pat, 1.0,
+            ((rgba2 >> 24) & 0xFF).to_f64() / 255.0, ((rgba2 >> 16) & 0xFF).to_f64() / 255.0,
+            ((rgba2 >> 8) & 0xFF).to_f64() / 255.0, (rgba2 & 0xFF).to_f64() / 255.0)
+        osk.platform.Native.cairo_save(me.cr)
+        osk.platform.Native.cairo_set_source(me.cr, pat)
+        osk.platform.Native.cairo_new_sub_path(me.cr)
+        osk.platform.Native.cairo_arc(me.cr, cx, cy, r_outer, 0.0, TAU)
+        osk.platform.Native.cairo_fill(me.cr)
+        osk.platform.Native.cairo_restore(me.cr)
+        osk.platform.Native.cairo_pattern_destroy(pat)
+    }
+}
+
+pub fn Canvas.polyline(me: Canvas, pts: [f64], width: f64, stroke_rgba: u32, fill_rgba: u32, closed: bool) needs { osk.platform.Native } {
+    if pts.len() < 4 { return }
+    let count = pts.len() / 2
+    if std.os.target() is .Windows {
+        let cr = win_cur_cr(me)
+        if cr == 0 { return }
+        let path = osk.platform.PtrSlot { ptr: 0 }
+        if osk.platform.Native.gdip_create_path(GDIP_FILL_WINDING, mut path) != GDIP_OK || path.ptr == 0 { return }
+        for i in 1..count {
+            let _ = osk.platform.Native.gdip_add_path_line(
+                path.ptr,
+                pts[(i - 1) * 2].to_f32(), pts[(i - 1) * 2 + 1].to_f32(),
+                pts[i * 2].to_f32(), pts[i * 2 + 1].to_f32(),
+            )
+        }
+        if closed { let _ = osk.platform.Native.gdip_close_path_figure(path.ptr) }
+        if (fill_rgba & 0xFF) != 0 {
+            let brush = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_solid_fill(rgba_to_argb(fill_rgba), mut brush) == GDIP_OK && brush.ptr != 0 {
+                let _ = osk.platform.Native.gdip_fill_path(cr, brush.ptr, path.ptr)
+                let _ = osk.platform.Native.gdip_delete_brush(brush.ptr)
+            }
+        }
+        if (stroke_rgba & 0xFF) != 0 && width > 0.0 {
+            let pen = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_pen1(rgba_to_argb(stroke_rgba), width.to_f32(), GDIP_UNIT_WORLD, mut pen) == GDIP_OK && pen.ptr != 0 {
+                let _ = osk.platform.Native.gdip_set_pen_line_cap(pen.ptr, GDIP_LINE_CAP_ROUND, GDIP_LINE_CAP_ROUND, 0)
+                let _ = osk.platform.Native.gdip_set_pen_line_join(pen.ptr, GDIP_LINE_JOIN_ROUND)
+                let _ = osk.platform.Native.gdip_draw_path(cr, pen.ptr, path.ptr)
+                let _ = osk.platform.Native.gdip_delete_pen(pen.ptr)
+            }
+        }
+        let _ = osk.platform.Native.gdip_delete_path(path.ptr)
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 { return }
+        osk.platform.Native.cairo_new_path(me.cr)
+        osk.platform.Native.cairo_move_to(me.cr, pts[0], pts[1])
+        for i in 1..count {
+            osk.platform.Native.cairo_line_to(me.cr, pts[i * 2], pts[i * 2 + 1])
+        }
+        if closed { osk.platform.Native.cairo_close_path(me.cr) }
+        if (fill_rgba & 0xFF) != 0 {
+            set_color(me.cr, fill_rgba)
+            if (stroke_rgba & 0xFF) != 0 && width > 0.0 {
+                osk.platform.Native.cairo_fill_preserve(me.cr)
+            } else {
+                osk.platform.Native.cairo_fill(me.cr)
+                return
+            }
+        }
+        if (stroke_rgba & 0xFF) != 0 && width > 0.0 {
+            set_color(me.cr, stroke_rgba)
+            osk.platform.Native.cairo_set_line_width(me.cr, width)
+            osk.platform.Native.cairo_set_line_cap(me.cr, CAIRO_LINE_CAP_ROUND)
+            osk.platform.Native.cairo_set_line_join(me.cr, CAIRO_LINE_JOIN_ROUND)
+            osk.platform.Native.cairo_stroke(me.cr)
+        }
+    }
+}
+
+priv fn make_font_desc(size_px: f64, weight: i32) -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let desc = osk.platform.Native.pango_font_description_new()
+    osk.platform.Native.pango_font_description_set_family(desc, c"Adwaita Sans, DejaVu Sans, Noto Sans, Sans")
+    osk.platform.Native.pango_font_description_set_absolute_size(desc, size_px * PANGO_SCALE)
+    let pw = if weight >= 700 { PANGO_WEIGHT_BOLD }
+        else if weight >= 600 { PANGO_WEIGHT_SEMIBOLD }
+        else if weight <= 400 { PANGO_WEIGHT_NORMAL }
+        else { PANGO_WEIGHT_MEDIUM }
+    osk.platform.Native.pango_font_description_set_weight(desc, pw)
+    desc
+}
+
+// Crisp DPI-independent vector icons shared across Linux and Windows so all
+// keyboard and toolbar glyphs match stroke weight, optical size, and centering.
+priv fn is_symbol_glyph(text: str) -> bool {
+    text == "⌫" || text == "⇥" || text == "↵" || text == "⇧" || text == "⚙"
+        || text == "×" || text == "↑" || text == "↓" || text == "←" || text == "→"
+        || text == "✓" || text == "↔" || text == "↕"
+}
+
+priv fn draw_symbol_glyph(
+    me: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: str,
+    size_px: f64,
+    rgba: u32,
+    align: i32,
+) -> bool needs { osk.platform.Native } {
+    let s = size_px
+    let cx = if align == 0 { x + w * 0.5 }
+        else if align == 2 { x + w - s * 0.5 }
+        else { x + s * 0.5 }
+    let cy = y + h * 0.5
+    let sw = (s * 0.095).clamp(1.25, 2.2)
+    if text == "⌫" {
+        let rx = s * 0.48
+        let ry = s * 0.31
+        let pts: [f64; 10] = [
+            cx - rx, cy,
+            cx - rx * 0.34, cy - ry,
+            cx + rx, cy - ry,
+            cx + rx, cy + ry,
+            cx - rx * 0.34, cy + ry,
+        ]
+        me.polyline(pts, sw, rgba, 0, true)
+        let dx = s * 0.135
+        let ox = cx + rx * 0.22
+        me.line(ox - dx, cy - dx, ox + dx, cy + dx, sw, rgba)
+        me.line(ox + dx, cy - dx, ox - dx, cy + dx, sw, rgba)
+        return true
+    }
+    if text == "⇥" {
+        let rx = s * 0.40
+        let ah = s * 0.22
+        me.line(cx - rx, cy, cx + rx * 0.56, cy, sw, rgba)
+        let head: [f64; 6] = [cx + rx * 0.10, cy - ah, cx + rx * 0.58, cy, cx + rx * 0.10, cy + ah]
+        me.polyline(head, sw, rgba, 0, false)
+        me.line(cx + rx, cy - s * 0.28, cx + rx, cy + s * 0.28, sw, rgba)
+        return true
+    }
+    if text == "↵" {
+        let rx = s * 0.40
+        let ry = s * 0.25
+        let ah = s * 0.21
+        let stem: [f64; 6] = [cx + rx, cy - ry, cx + rx, cy + ry * 0.52, cx - rx * 0.82, cy + ry * 0.52]
+        me.polyline(stem, sw, rgba, 0, false)
+        let head: [f64; 6] = [cx - rx * 0.34, cy + ry * 0.52 - ah, cx - rx * 0.86, cy + ry * 0.52, cx - rx * 0.34, cy + ry * 0.52 + ah]
+        me.polyline(head, sw, rgba, 0, false)
+        return true
+    }
+    if text == "⇧" {
+        let hw = s * 0.37
+        let hh = s * 0.37
+        let tw = s * 0.15
+        let pts: [f64; 14] = [
+            cx, cy - hh,
+            cx + hw, cy + hh * 0.08,
+            cx + tw, cy + hh * 0.08,
+            cx + tw, cy + hh,
+            cx - tw, cy + hh,
+            cx - tw, cy + hh * 0.08,
+            cx - hw, cy + hh * 0.08,
+        ]
+        me.polyline(pts, sw, rgba, 0, true)
+        return true
+    }
+    if text == "⚙" {
+        let r_ring = s * 0.23
+        let r_t0 = s * 0.29
+        let r_t1 = s * 0.39
+        me.arc(cx, cy, r_ring, 0.0, TAU, sw * 1.1, rgba)
+        for i in 0..8u64 {
+            let a = (TAU * i.to_f64()) / 8.0
+            let ca = std.f32.cos(a.to_f32()).to_f64()
+            let sa = std.f32.sin(a.to_f32()).to_f64()
+            me.line(cx + r_t0 * ca, cy + r_t0 * sa, cx + r_t1 * ca, cy + r_t1 * sa, sw * 1.25, rgba)
+        }
+        return true
+    }
+    if text == "×" {
+        let r = s * 0.27
+        me.line(cx - r, cy - r, cx + r, cy + r, sw, rgba)
+        me.line(cx + r, cy - r, cx - r, cy + r, sw, rgba)
+        return true
+    }
+    if text == "↑" || text == "↓" || text == "←" || text == "→" {
+        let r = s * 0.33
+        let ah = s * 0.22
+        if text == "↑" {
+            me.line(cx, cy + r, cx, cy - r, sw, rgba)
+            let h_pts: [f64; 6] = [cx - ah, cy - r + ah, cx, cy - r, cx + ah, cy - r + ah]
+            me.polyline(h_pts, sw, rgba, 0, false)
+        } else if text == "↓" {
+            me.line(cx, cy - r, cx, cy + r, sw, rgba)
+            let h_pts: [f64; 6] = [cx - ah, cy + r - ah, cx, cy + r, cx + ah, cy + r - ah]
+            me.polyline(h_pts, sw, rgba, 0, false)
+        } else if text == "←" {
+            me.line(cx + r, cy, cx - r, cy, sw, rgba)
+            let h_pts: [f64; 6] = [cx - r + ah, cy - ah, cx - r, cy, cx - r + ah, cy + ah]
+            me.polyline(h_pts, sw, rgba, 0, false)
+        } else {
+            me.line(cx - r, cy, cx + r, cy, sw, rgba)
+            let h_pts: [f64; 6] = [cx + r - ah, cy - ah, cx + r, cy, cx + r - ah, cy + ah]
+            me.polyline(h_pts, sw, rgba, 0, false)
+        }
+        return true
+    }
+    if text == "✓" {
+        let pts: [f64; 6] = [
+            cx - s * 0.34, cy + s * 0.04,
+            cx - s * 0.08, cy + s * 0.30,
+            cx + s * 0.38, cy - s * 0.26,
+        ]
+        me.polyline(pts, sw * 1.25, rgba, 0, false)
+        return true
+    }
+    if text == "↔" {
+        let rx = s * 0.40
+        let ah = s * 0.21
+        me.line(cx - rx, cy, cx + rx, cy, sw, rgba)
+        let lh: [f64; 6] = [cx - rx + ah, cy - ah, cx - rx, cy, cx - rx + ah, cy + ah]
+        let rh: [f64; 6] = [cx + rx - ah, cy - ah, cx + rx, cy, cx + rx - ah, cy + ah]
+        me.polyline(lh, sw, rgba, 0, false)
+        me.polyline(rh, sw, rgba, 0, false)
+        return true
+    }
+    if text == "↕" {
+        let ry = s * 0.38
+        let ah = s * 0.19
+        me.line(cx, cy - ry, cx, cy + ry, sw, rgba)
+        let th: [f64; 6] = [cx - ah, cy - ry + ah, cx, cy - ry, cx + ah, cy - ry + ah]
+        let bh: [f64; 6] = [cx - ah, cy + ry - ah, cx, cy + ry, cx + ah, cy + ry - ah]
+        me.polyline(th, sw, rgba, 0, false)
+        me.polyline(bh, sw, rgba, 0, false)
+        return true
+    }
+    false
+}
+
+priv fn win_draw_compound_label(
+    me: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: str,
+    size_px: f64,
+    weight: i32,
+    rgba: u32,
+    align: i32,
+) -> bool needs { osk.platform.Native } {
+    if text == "Left ↔ Right" {
+        let lw = me.measure_text("Left", size_px, weight)
+        let rw = me.measure_text("Right", size_px, weight)
+        let aw = size_px * 1.1
+        let gap = size_px * 0.25
+        let total = lw + rw + aw + gap * 2.0
+        let sx = x + (w - total) * 0.5
+        me.text(sx, y, lw + 2.0, h, "Left", size_px, weight, rgba, 1)
+        let _ = draw_symbol_glyph(me, sx + lw + gap, y, aw, h, "↔", size_px, rgba, 0)
+        me.text(sx + lw + aw + gap * 2.0, y, rw + 2.0, h, "Right", size_px, weight, rgba, 1)
+        return true
+    }
+    if text == "↕ Scroll" {
+        let aw = size_px * 0.85
+        let gap = size_px * 0.25
+        let sw = me.measure_text("Scroll", size_px, weight)
+        let total = aw + gap + sw
+        let sx = if align == 2 { x + w - total } else if align == 0 { x + (w - total) * 0.5 } else { x }
+        let _ = draw_symbol_glyph(me, sx, y, aw, h, "↕", size_px, rgba, 0)
+        me.text(sx + aw + gap, y, sw + 2.0, h, "Scroll", size_px, weight, rgba, 1)
+        return true
+    }
+    false
+}
+
+pub fn Canvas.measure_text(me: Canvas, text: str, size_px: f64, weight: i32) -> f64 needs { osk.platform.Native } {
+    if text.is_empty() { return 0.0 }
+    if is_symbol_glyph(text) {
+        return size_px * 1.05
+    }
+    if std.os.target() is .Windows {
+        if text == "Left ↔ Right" {
+            return me.measure_text("Left", size_px, weight) + me.measure_text("Right", size_px, weight) + size_px * 1.6
+        }
+        if text == "↕ Scroll" {
+            return me.measure_text("Scroll", size_px, weight) + size_px * 1.1
+        }
+        if me.win is .Some(sh) {
+            let info: (u64, u64, u64) = std.sync.Shared.with_mutex(sh) { mut st => (st.cur_cr, st.font_fam, st.fmt_measure) }
+            if info.0 == 0 || info.1 == 0 { return 0.0 }
+            let style = if weight >= 600 { GDIP_FONT_BOLD } else { GDIP_FONT_REGULAR }
+            let font = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_font(info.1, size_px.to_f32(), style, GDIP_UNIT_PIXEL, mut font) != GDIP_OK || font.ptr == 0 {
+                return 0.0
+            }
+            let wtext = osk.platform.to_utf16_nul(text)
+            let wlen = if wtext.len() > 0 { (wtext.len() - 1).to_i32() } else { 0i32 }
+            let layout = osk.platform.GpRectF { x: 0.0f32, y: 0.0f32, w: 10000.0f32, h: 1000.0f32 }
+            let bounds = osk.platform.GpRectF { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+            let fitted = osk.platform.IntSlot { val: 0 }
+            let lines = osk.platform.IntSlot { val: 0 }
+            let _ = osk.platform.Native.gdip_measure_string(info.0, wtext.view_of(), wlen, font.ptr, layout, info.2, mut bounds, mut fitted, mut lines)
+            let _ = osk.platform.Native.gdip_delete_font(font.ptr)
+            return bounds.w.to_f64()
+        }
+        return 0.0
+    }
+    if std.os.target() is .Linux {
+        if me.layout == 0 { return 0.0 }
+        let desc = make_font_desc(size_px, weight)
+        osk.platform.Native.pango_layout_set_font_description(me.layout, desc)
+        osk.platform.Native.pango_font_description_free(desc)
+        osk.platform.Native.pango_layout_set_width(me.layout, -1)
+        osk.platform.Native.pango_layout_set_ellipsize(me.layout, PANGO_ELLIPSIZE_NONE)
+        let b = std.bytes.of_str(text)
+        osk.platform.Native.pango_layout_set_text(me.layout, b.view_of(), b.len().to_i32())
+        let pw = osk.platform.IntSlot { val: 0 }
+        let ph = osk.platform.IntSlot { val: 0 }
+        osk.platform.Native.pango_layout_get_pixel_size(me.layout, mut pw, mut ph)
+        return pw.val.to_f64()
+    }
+    0.0
+}
+
+pub fn Canvas.text(
+    me: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: str,
+    size_px: f64,
+    weight: i32,
+    rgba: u32,
+    align: i32,
+) needs { osk.platform.Native } {
+    if text.is_empty() || (rgba & 0xFF) == 0 { return }
+    if draw_symbol_glyph(me, x, y, w, h, text, size_px, rgba, align) { return }
+    if std.os.target() is .Windows {
+        if win_draw_compound_label(me, x, y, w, h, text, size_px, weight, rgba, align) { return }
+        if me.win is .Some(sh) {
+            let info: (u64, u64, u64) = std.sync.Shared.with_mutex(sh) { mut st =>
+                let fmt = if align == 0 { st.fmt_center } else if align == 2 { st.fmt_right } else { st.fmt_left }
+                (st.cur_cr, st.font_fam, fmt)
+            }
+            if info.0 == 0 || info.1 == 0 { return }
+            let style = if weight >= 600 { GDIP_FONT_BOLD } else { GDIP_FONT_REGULAR }
+            let font = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_font(info.1, size_px.to_f32(), style, GDIP_UNIT_PIXEL, mut font) != GDIP_OK || font.ptr == 0 {
+                return
+            }
+            let brush = osk.platform.PtrSlot { ptr: 0 }
+            if osk.platform.Native.gdip_create_solid_fill(rgba_to_argb(rgba), mut brush) == GDIP_OK && brush.ptr != 0 {
+                let wtext = osk.platform.to_utf16_nul(text)
+                let wlen = if wtext.len() > 0 { (wtext.len() - 1).to_i32() } else { 0i32 }
+                let lw = if w > 0.0 { w.to_f32() } else { 10000.0f32 }
+                let lh = if h > 0.0 { h.to_f32() } else { (size_px * 1.6).to_f32() }
+                let layout = osk.platform.GpRectF { x: x.to_f32(), y: y.to_f32(), w: lw, h: lh }
+                let _ = osk.platform.Native.gdip_draw_string(info.0, wtext.view_of(), wlen, font.ptr, layout, info.2, brush.ptr)
+                let _ = osk.platform.Native.gdip_delete_brush(brush.ptr)
+            }
+            let _ = osk.platform.Native.gdip_delete_font(font.ptr)
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        if me.cr == 0 || me.layout == 0 { return }
+        let desc = make_font_desc(size_px, weight)
+        osk.platform.Native.pango_layout_set_font_description(me.layout, desc)
+        osk.platform.Native.pango_font_description_free(desc)
+        osk.platform.Native.pango_layout_set_ellipsize(me.layout, PANGO_ELLIPSIZE_END)
+        osk.platform.Native.pango_layout_set_width(me.layout, if w > 0.0 { (w * PANGO_SCALE).to_i32() } else { -1 })
+        let pa = if align == 0 { PANGO_ALIGN_CENTER } else if align == 2 { PANGO_ALIGN_RIGHT } else { PANGO_ALIGN_LEFT }
+        osk.platform.Native.pango_layout_set_alignment(me.layout, pa)
+        let b = std.bytes.of_str(text)
+        osk.platform.Native.pango_layout_set_text(me.layout, b.view_of(), b.len().to_i32())
+        let tw = osk.platform.IntSlot { val: 0 }
+        let th = osk.platform.IntSlot { val: 0 }
+        osk.platform.Native.pango_layout_get_pixel_size(me.layout, mut tw, mut th)
+        let dy = y + (h - th.val.to_f64()) * 0.5
+        osk.platform.Native.cairo_save(me.cr)
+        osk.platform.Native.cairo_move_to(me.cr, x, dy)
+        set_color(me.cr, rgba)
+        osk.platform.Native.pango_cairo_show_layout(me.cr, me.layout)
+        osk.platform.Native.cairo_restore(me.cr)
+    }
+}
+
+pub fn Canvas.save_png(me: Canvas, path: str) -> bool needs { osk.platform.Native } {
+    if me.surface == 0 { return false }
+    if std.os.target() is .Windows {
+        let wpath = osk.platform.to_utf16_nul(path)
+        // PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+        let png_clsid = osk.platform.WinGuid {
+            data1: 0x557CF406u32,
+            data2: 0x1A04u16,
+            data3: 0x11D3u16,
+            data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+        }
+        return osk.platform.Native.gdip_save_image_to_file(me.surface, wpath.view_of(), png_clsid, 0) == GDIP_OK
+    }
+    if std.os.target() is .Linux {
+        osk.platform.Native.cairo_surface_flush(me.surface)
+        return provide { std.mem.Arena } {
+            try {
+                let cpath = std.ffi.CStr.from_str(path)?
+                osk.platform.Native.cairo_surface_write_to_png(me.surface, cpath) == CAIRO_STATUS_SUCCESS
+            } catch {
+                std.Malformed { .. } => false
+            }
+        }
+    }
+    false
+}
+
+// Writes P6 PPM with exact buf_w pixels per row at surface stride (for OSK_DEBUG_PPM / verify-osk).
+pub fn Canvas.save_ppm(me: Canvas, path: str) -> bool needs { std.sys.Fs, osk.platform.Native, std.Unsafe } {
+    if me.surface == 0 || me.buf_w <= 0 || me.buf_h <= 0 { return false }
+    if std.os.target() is .Windows {
+        let rect = osk.platform.GpRectI { x: 0, y: 0, w: me.buf_w, h: me.buf_h }
+        let bdata = osk.platform.GpBitmapData { width: 0, height: 0, stride: 0, pixel_format: 0, scan0: 0, reserved: 0 }
+        if osk.platform.Native.gdip_bitmap_lock_bits(me.surface, rect, GDIP_LOCK_READ, GDIP_FMT_32BPP_PARGB, mut bdata) != GDIP_OK {
+            return false
+        }
+        let bw = me.buf_w.to_u64()
+        let bh = me.buf_h.to_u64()
+        let neg_stride = bdata.stride < 0
+        let stride = (if neg_stride { -bdata.stride } else { bdata.stride }).to_u64()
+        let out = std.bytes.Bytes.with_capacity(32 + bw * bh * 3)
+        out.push_str("P6\n${bw} ${bh}\n255\n")
+        if bdata.scan0 != 0 {
+            for y in 0..bh {
+                let row_addr = if neg_stride { bdata.scan0 - y * stride } else { bdata.scan0 + y * stride }
+                let row_ptr = std.ffi.Ptr<u8>.from_raw(row_addr)
+                for x in 0..bw {
+                    let off = x * 4
+                    out.push_byte(row_ptr.read_at(off + 2))
+                    out.push_byte(row_ptr.read_at(off + 1))
+                    out.push_byte(row_ptr.read_at(off))
+                }
+            }
+        }
+        let _ = osk.platform.Native.gdip_bitmap_unlock_bits(me.surface, mut bdata)
+        return try {
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if std.os.target() is .Linux {
+        osk.platform.Native.cairo_surface_flush(me.surface)
+        let data = osk.platform.Native.cairo_image_surface_get_data(me.surface)
+        if data.is_null() { return false }
+        let bw = me.buf_w.to_u64()
+        let bh = me.buf_h.to_u64()
+        let stride = me.stride.to_u64()
+        let out = std.bytes.Bytes.with_capacity(32 + bw * bh * 3)
+        out.push_str("P6\n${bw} ${bh}\n255\n")
+        for y in 0..bh {
+            let row_off = y * stride
+            for x in 0..bw {
+                let off = row_off + x * 4
+                // Cairo ARGB32 little-endian: B, G, R, A
+                out.push_byte(data.read_at(off + 2))
+                out.push_byte(data.read_at(off + 1))
+                out.push_byte(data.read_at(off))
+            }
+        }
+        return try {
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    false
+}
+
+test "blood canvas writes png and ppm" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let g = match Canvas.begin_headless(64, 32, 120) {
+            .Some(c) => c
+            .None => { assert false; return }
+        }
+        defer { Canvas.close(move g) }
+        g.clear()
+        g.round_rect(2.0, 2.0, 60.0, 28.0, 6.0, 0x112233FF, 0x445566FF, 1.0)
+        g.text(0.0, 0.0, 64.0, 32.0, "OK", 12.0, 600, 0xFFFFFFFF, 0)
+        let dir = std.r#test.TempDir.with_prefix("osk-gfx-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let ppm = std.path.join(dir.path(), "frame.ppm")
+        assert g.save_ppm(ppm)
+        let raw = std.sys.Fs.read(ppm)?
+        // P6\n64 32\n255\n (13 bytes) + 64 * 32 * 3 (6144 bytes)
+        assert raw.len() == 13 + 64 * 32 * 3
+    }
+}

@@ -1,0 +1,28 @@
+namespace osk.tear.events_host
+
+priv fn bool_arg(args: Vec<str>, idx: u64) -> bool {
+    args[idx] == "1"
+}
+
+priv fn encode_result(result: Option<(u64, u64)>) -> str {
+    match result {
+        .Some(value) => "1|${value.0}|${value.1}"
+        .None => "0|-|-"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: events_host WORD PARTIAL TYPED SHIFT CAPS CAPACITY")
+        return 2
+    }
+    let casing = osk.mods.Casing { shift: bool_arg(args, 3), caps: bool_arg(args, 4) }
+    let capacity = std.num.parse_u64(args[5]) ?? 0
+    let storage = [0u32; 8]
+    let result = osk.events.replace_word(args[0], args[1], args[2], casing, mut storage[0..capacity])
+    let out = "${encode_result(result)}\n"
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+    0
+}

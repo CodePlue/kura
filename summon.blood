@@ -1,0 +1,772 @@
+namespace osk.summon
+
+// Arcane launch animation (650 ms) matching Rune's osk/src/summon.rs:
+// Elder Futhark runes, counter-rotating inscribed seals with upright tangent
+// glyphs, 7-stop shockwaves, Bézier central eye, 4-point star flare, sparks,
+// flying runes, and per-key scale/cipher deciphering with glowing traces.
+
+pub const SUMMON_DURATION_MS: u64 = 650
+pub const IMPACT: f64 = 0.22
+pub const TRAVEL: f64 = 0.55
+pub const ECHO: f64 = 0.09
+pub const GLYPH_STEP: f64 = 0.070
+
+// Map elapsed milliseconds to normalized progress [0.025, 1.0].
+// A slight lead-in ensures frame 0 immediately draws the emerging seal and
+// warms its sprite cache instead of committing a completely blank frame.
+pub fn progress(elapsed_ms: u64) -> f64 {
+    let u = (elapsed_ms.to_f64() / SUMMON_DURATION_MS.to_f64()).clamp(0.0, 1.0)
+    0.025 + 0.975 * u
+}
+
+// The rotating seals, eye, two pulse colours, flare and four sets of
+// twelve glyphs have fixed artwork. Only their poses change each frame.
+priv const OUTER: u64 = 0
+priv const INNER: u64 = 1
+priv const CORE: u64 = 2
+priv const FLARE: u64 = 3
+priv const WAVE: u64 = 4
+priv const CIPHER: u64 = 6
+priv const FLYING: u64 = 42
+priv const TRACE: u64 = 54
+
+pub struct Artwork {
+    surfaces: [u64; 55]
+    legends: Vec<(u64, u64)>
+}
+
+pub fn Artwork.new() -> Artwork {
+    Artwork { surfaces: [0u64; 55], legends: Vec.with_capacity<(u64, u64)>(0) }
+}
+
+pub fn Artwork.clear(mut me: Artwork) needs { osk.platform.Native } {
+    for entry in me.legends { osk.gfx.destroy_surface(entry.1) }
+    me.legends.clear()
+    for i in 0..me.surfaces.len() {
+        if me.surfaces[i] != 0 {
+            osk.gfx.destroy_surface(me.surfaces[i])
+            me.surfaces[i] = 0
+        }
+    }
+}
+
+
+// A continuously scaled Pango/GDI+ layout can cause a font cache miss on
+// every key on every frame. Scale the finished glyph during the bounce.
+pub fn Artwork.paint_legend(mut me: Artwork, g: osk.gfx.Canvas, id: u64, r: osk.geometry.Rect, label: str, size: f64, fg: u32, scale: f64, alpha: f64) needs { osk.platform.Native } {
+    let surface: u64 = 0
+    for entry in me.legends {
+        if entry.0 == id { surface = entry.1; break }
+    }
+    let w = r.w.ceil().to_i32() + 4
+    let h = r.h.ceil().to_i32() + 4
+    let sw = w.to_f64()
+    let sh = h.to_f64()
+    if surface == 0 {
+        let layer = match osk.gfx.Canvas.begin_sprite(w, h, (g.scale * 120.0).round().to_i32()) {
+            .Some(c) => c
+            .None => return
+        }
+        layer.text((sw - r.w) * 0.5, (sh - r.h) * 0.5, r.w, r.h, label, size, 500, fg, 0)
+        surface = osk.gfx.Canvas.into_surface(move layer)
+        me.legends.push((id, surface))
+    }
+    g.paint_sprite(surface, r.x + (r.w - sw * scale) * 0.5, r.y + (r.h - sh * scale) * 0.5,
+        sw * scale, sh * scale, alpha)
+}
+
+// Allocate a temporary headless layer only when slot is empty. Callers commit
+// the finished surface with `art.commit(slot, move layer)` after painting.
+priv fn Artwork.prepare(me: Artwork, slot: u64, w: i32, h: i32, scale_120: i32) -> Option<osk.gfx.Canvas> needs { osk.platform.Native } {
+    if me.surfaces[slot] != 0 { return .None }
+    osk.gfx.Canvas.begin_sprite(w, h, scale_120)
+}
+
+priv fn Artwork.commit(mut me: Artwork, slot: u64, move layer: osk.gfx.Canvas) needs { osk.platform.Native } {
+    me.surfaces[slot] = osk.gfx.Canvas.into_surface(move layer)
+}
+
+test "summon frames share their artwork until dismissed" {
+    provide { std.sys.Host, osk.platform.Native } {
+        let lang = osk.language.load("data")?
+        let st = osk.state.OskState.new_ephemeral(move lang, .None, .None, .None, false)
+        st.arcane_summon = true
+        st.reduced_motion = false
+        let g = match osk.gfx.Canvas.begin_headless(st.size_w.round().to_i32(), st.size_h.round().to_i32(), 150) {
+            .Some(c) => c
+            .None => { assert false; return }
+        }
+        let art = Artwork.new()
+        let cache = osk.render.RenderCache.new()
+        defer { cache.clear(); art.clear(); osk.gfx.Canvas.close(move g) }
+        st.set_summon_preview(SUMMON_DURATION_MS * 42 / 100)
+        osk.render.draw(g, mut st, mut art, mut cache)
+        let seal = art.surfaces[OUTER]
+        let pulse = art.surfaces[WAVE]
+        assert seal != 0 && art.surfaces[INNER] != 0 && art.surfaces[CORE] != 0
+        assert pulse != 0 && art.surfaces[WAVE + 1] != 0
+        assert !art.legends.is_empty()
+        st.set_summon_preview(SUMMON_DURATION_MS * 45 / 100)
+        osk.render.draw(g, mut st, mut art, mut cache)
+        assert art.surfaces[OUTER] == seal && art.surfaces[WAVE] == pulse
+        art.clear()
+        assert art.legends.is_empty()
+        for surface in art.surfaces { assert surface == 0 }
+    }
+}
+
+priv fn rgba(v: u32, a: f64) -> u32 { osk.platform.rgba(v, a) }
+
+priv fn ease_out(u: f64) -> f64 {
+    let c = 1.0 - u.clamp(0.0, 1.0)
+    1.0 - c * c * c
+}
+
+priv fn ease_in(u: f64) -> f64 {
+    let c = u.clamp(0.0, 1.0)
+    c * c
+}
+
+priv fn lerp(a: f64, b: f64, u: f64) -> f64 {
+    a + (b - a) * u.clamp(0.0, 1.0)
+}
+
+// 12 Elder Futhark runes on a 24x34 coordinate grid (flat x1,y1,x2,y2 segments).
+// Matches `RUNES` in osk/src/summon.rs 1:1.
+pub fn rune_segments(idx: u64) -> Vec<f64> {
+    let k = idx % 12
+    let segs = Vec.with_capacity<f64>(24)
+    if k == 0 { // fehu: M7 30 L7 4 M7 12 L18 5 M7 20 L17 13
+        segs.push(7.0); segs.push(30.0); segs.push(7.0); segs.push(4.0)
+        segs.push(7.0); segs.push(12.0); segs.push(18.0); segs.push(5.0)
+        segs.push(7.0); segs.push(20.0); segs.push(17.0); segs.push(13.0)
+    } else if k == 1 { // uruz: M6 30 L6 6 L18 14 L18 30
+        segs.push(6.0); segs.push(30.0); segs.push(6.0); segs.push(6.0)
+        segs.push(6.0); segs.push(6.0); segs.push(18.0); segs.push(14.0)
+        segs.push(18.0); segs.push(14.0); segs.push(18.0); segs.push(30.0)
+    } else if k == 2 { // thurisaz: M7 30 L7 4 M7 10 L18 17 L7 24
+        segs.push(7.0); segs.push(30.0); segs.push(7.0); segs.push(4.0)
+        segs.push(7.0); segs.push(10.0); segs.push(18.0); segs.push(17.0)
+        segs.push(18.0); segs.push(17.0); segs.push(7.0); segs.push(24.0)
+    } else if k == 3 { // ansuz: M7 30 L7 4 M7 6 L18 14 M7 15 L18 23
+        segs.push(7.0); segs.push(30.0); segs.push(7.0); segs.push(4.0)
+        segs.push(7.0); segs.push(6.0); segs.push(18.0); segs.push(14.0)
+        segs.push(7.0); segs.push(15.0); segs.push(18.0); segs.push(23.0)
+    } else if k == 4 { // algiz: M12 30 L12 4 M12 16 L4 6 M12 16 L20 6
+        segs.push(12.0); segs.push(30.0); segs.push(12.0); segs.push(4.0)
+        segs.push(12.0); segs.push(16.0); segs.push(4.0); segs.push(6.0)
+        segs.push(12.0); segs.push(16.0); segs.push(20.0); segs.push(6.0)
+    } else if k == 5 { // raido: M7 30 L7 4 L17 11 L7 18 L18 30
+        segs.push(7.0); segs.push(30.0); segs.push(7.0); segs.push(4.0)
+        segs.push(7.0); segs.push(4.0); segs.push(17.0); segs.push(11.0)
+        segs.push(17.0); segs.push(11.0); segs.push(7.0); segs.push(18.0)
+        segs.push(7.0); segs.push(18.0); segs.push(18.0); segs.push(30.0)
+    } else if k == 6 { // sowilo: M17 5 L6 15 L18 19 L7 30
+        segs.push(17.0); segs.push(5.0); segs.push(6.0); segs.push(15.0)
+        segs.push(6.0); segs.push(15.0); segs.push(18.0); segs.push(19.0)
+        segs.push(18.0); segs.push(19.0); segs.push(7.0); segs.push(30.0)
+    } else if k == 7 { // tiwaz: M12 30 L12 4 M4 13 L12 4 L20 13
+        segs.push(12.0); segs.push(30.0); segs.push(12.0); segs.push(4.0)
+        segs.push(4.0); segs.push(13.0); segs.push(12.0); segs.push(4.0)
+        segs.push(12.0); segs.push(4.0); segs.push(20.0); segs.push(13.0)
+    } else if k == 8 { // dagaz: M5 6 L19 28 L19 6 L5 28 Z
+        segs.push(5.0); segs.push(6.0); segs.push(19.0); segs.push(28.0)
+        segs.push(19.0); segs.push(28.0); segs.push(19.0); segs.push(6.0)
+        segs.push(19.0); segs.push(6.0); segs.push(5.0); segs.push(28.0)
+        segs.push(5.0); segs.push(28.0); segs.push(5.0); segs.push(6.0)
+    } else if k == 9 { // othala: M12 4 L20 13 L12 22 L4 13 Z M12 22 L6 30 M12 22 L18 30
+        segs.push(12.0); segs.push(4.0); segs.push(20.0); segs.push(13.0)
+        segs.push(20.0); segs.push(13.0); segs.push(12.0); segs.push(22.0)
+        segs.push(12.0); segs.push(22.0); segs.push(4.0); segs.push(13.0)
+        segs.push(4.0); segs.push(13.0); segs.push(12.0); segs.push(4.0)
+        segs.push(12.0); segs.push(22.0); segs.push(6.0); segs.push(30.0)
+        segs.push(12.0); segs.push(22.0); segs.push(18.0); segs.push(30.0)
+    } else if k == 10 { // mannaz: M5 30 V5 L19 18 M19 30 V5 L5 18
+        segs.push(5.0); segs.push(30.0); segs.push(5.0); segs.push(5.0)
+        segs.push(5.0); segs.push(5.0); segs.push(19.0); segs.push(18.0)
+        segs.push(19.0); segs.push(30.0); segs.push(19.0); segs.push(5.0)
+        segs.push(19.0); segs.push(5.0); segs.push(5.0); segs.push(18.0)
+    } else { // berkano: M6 4 L18 11 L6 17 L18 23 L6 30 Z
+        segs.push(6.0); segs.push(4.0); segs.push(18.0); segs.push(11.0)
+        segs.push(18.0); segs.push(11.0); segs.push(6.0); segs.push(17.0)
+        segs.push(6.0); segs.push(17.0); segs.push(18.0); segs.push(23.0)
+        segs.push(18.0); segs.push(23.0); segs.push(6.0); segs.push(30.0)
+        segs.push(6.0); segs.push(30.0); segs.push(6.0); segs.push(4.0)
+    }
+    segs
+}
+
+priv fn stroke_segments_trimmed(g: osk.gfx.Canvas, segs: [f64], frac: f64, width: f64, col: u32) needs { osk.platform.Native } {
+    if frac <= 0.001 || width <= 0.0 || (col & 0xFF) == 0 { return }
+    let n = segs.len() / 4
+    if frac >= 0.999 {
+        for i in 0..n {
+            let b = i * 4
+            g.line(segs[b], segs[b + 1], segs[b + 2], segs[b + 3], width, col)
+        }
+        return
+    }
+    let total = 0.0
+    for i in 0..n {
+        let b = i * 4
+        let dx = segs[b + 2] - segs[b]
+        let dy = segs[b + 3] - segs[b + 1]
+        total += (dx * dx + dy * dy).sqrt()
+    }
+    if total <= 0.001 { return }
+    let budget = total * frac.clamp(0.0, 1.0)
+    for i in 0..n {
+        if budget <= 0.001 { break }
+        let b = i * 4
+        let x1 = segs[b]
+        let y1 = segs[b + 1]
+        let x2 = segs[b + 2]
+        let y2 = segs[b + 3]
+        let dx = x2 - x1
+        let dy = y2 - y1
+        let len = (dx * dx + dy * dy).sqrt()
+        if len <= 0.001 { continue }
+        if budget >= len {
+            g.line(x1, y1, x2, y2, width, col)
+            budget -= len
+        } else {
+            let u = budget / len
+            g.line(x1, y1, x1 + dx * u, y1 + dy * u, width, col)
+            budget = 0.0
+        }
+    }
+}
+
+// Draws an Elder Futhark rune with customizable outer/mid/core glow passes
+// and optional progressive stroke-trim fraction (0.0..1.0).
+pub fn draw_rune_styled(
+    g: osk.gfx.Canvas,
+    idx: u64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    w_outer: f64,
+    c_outer: u32,
+    w_mid: f64,
+    c_mid: u32,
+    w_core: f64,
+    c_core: u32,
+    drawn_frac: f64,
+) needs { osk.platform.Native } {
+    if drawn_frac <= 0.005 || w <= 0.5 || h <= 0.5 { return }
+    let segs = rune_segments(idx)
+    let sv = segs.view_of()
+    g.save()
+    g.translate(x, y)
+    g.scale_xy(w / 24.0, h / 34.0)
+    stroke_segments_trimmed(g, sv, drawn_frac, w_outer, c_outer)
+    stroke_segments_trimmed(g, sv, drawn_frac, w_mid, c_mid)
+    stroke_segments_trimmed(g, sv, drawn_frac, w_core, c_core)
+    g.restore()
+}
+
+// Standard summon luminous violet rune (matching `luminous(...)` in osk/src/summon.rs).
+pub fn draw_rune_24x34(g: osk.gfx.Canvas, idx: u64, x: f64, y: f64, w: f64, h: f64, width: f64, light_rgb: u32, alpha: f64) needs { osk.platform.Native } {
+    if alpha <= 0.01 || w <= 0.5 || h <= 0.5 { return }
+    draw_rune_styled(
+        g, idx, x, y, w, h,
+        width * 4.2, rgba(0x843aff, 0.18 * alpha),
+        width * 2.1, rgba(0xc035ff, 0.35 * alpha),
+        width, rgba(light_rgb, alpha),
+        1.0,
+    )
+}
+
+// Flying rune with extra wide violet drop-shadow aura (matching `drop_shadow(0, 0, 10.0, 0xb622ff)`).
+priv fn draw_flying_rune(g: osk.gfx.Canvas, idx: u64, x: f64, y: f64, w: f64, h: f64, light_rgb: u32, alpha: f64) needs { osk.platform.Native } {
+    if alpha <= 0.01 || w <= 0.5 || h <= 0.5 { return }
+    let segs = rune_segments(idx)
+    let sv = segs.view_of()
+    g.save()
+    g.translate(x, y)
+    g.scale_xy(w / 24.0, h / 34.0)
+    stroke_segments_trimmed(g, sv, 1.0, 13.0, rgba(0xb622ff, 0.14 * alpha))
+    stroke_segments_trimmed(g, sv, 1.0, 8.4, rgba(0x843aff, 0.22 * alpha))
+    stroke_segments_trimmed(g, sv, 1.0, 4.2, rgba(0xc035ff, 0.38 * alpha))
+    stroke_segments_trimmed(g, sv, 1.0, 2.0, rgba(light_rgb, alpha))
+    g.restore()
+}
+
+pub fn radial_distance(w: f64, h: f64, r: osk.geometry.Rect) -> f64 {
+    let x = 2.0 * r.x + r.w - w
+    let y = 2.0 * r.y + r.h - h
+    let d = (x * x + y * y).sqrt()
+    let max_d = (w * w + h * h).sqrt().max(1.0)
+    d / max_d
+}
+
+pub fn arrival(w: f64, h: f64, r: osk.geometry.Rect) -> f64 {
+    IMPACT + TRAVEL * radial_distance(w, h, r)
+}
+
+pub fn case_opacity(t: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    if t < IMPACT { return lerp(0.0, 0.12, t / IMPACT) }
+    if t < 0.52 { return lerp(0.12, 0.72, (t - IMPACT) / (0.52 - IMPACT)) }
+    if t < 0.78 { return lerp(0.72, 1.0, (t - 0.52) / (0.78 - 0.52)) }
+    1.0
+}
+
+pub fn controls_opacity(t: f64) -> f64 {
+    if t < 0.60 { return 0.0 }
+    if t < 0.85 { return (t - 0.60) / 0.25 }
+    1.0
+}
+
+@derive(Copy)
+pub struct KeySummon {
+    pub key_a: f64
+    pub key_scale: f64
+    pub leg_a: f64
+    pub leg_scale: f64
+    pub trace_a: f64
+    pub cipher_step: u64
+    pub cipher_a: f64
+    pub cipher_scale: f64
+}
+
+pub fn key_summon_state(w: f64, h: f64, r: osk.geometry.Rect, t: f64) -> KeySummon {
+    let delay = arrival(w, h, r)
+    let reveal = delay + ECHO
+    let start = reveal - GLYPH_STEP * 3.0
+
+    // KEY beat: 0.0 (op 0, sc 0.55) -> 0.10 EASE_OUT (op 1, sc 1.035) -> 0.19 (op 1, sc 1.0)
+    let kt = t - start
+    let key_a = if kt <= 0.0 { 0.0 }
+        else if kt < 0.10 { ease_out(kt / 0.10) }
+        else { 1.0 }
+    let key_scale = if kt <= 0.0 { 0.55 }
+        else if kt < 0.10 { lerp(0.55, 1.035, ease_out(kt / 0.10)) }
+        else if kt < 0.19 { lerp(1.035, 1.0, (kt - 0.10) / 0.09) }
+        else { 1.0 }
+
+    // DECIPHER beat: 0.0 (op 0, sc 0.76) -> 0.042 EASE_OUT (op 1, sc 1.13) -> 0.12 (op 1, sc 1.0)
+    let lt = t - reveal
+    let leg_a = if lt <= 0.0 { 0.0 }
+        else if lt < 0.042 { ease_out(lt / 0.042) }
+        else { 1.0 }
+    let leg_scale = if lt <= 0.0 { 0.76 }
+        else if lt < 0.042 { lerp(0.76, 1.13, ease_out(lt / 0.042)) }
+        else if lt < 0.12 { lerp(1.13, 1.0, (lt - 0.042) / (0.12 - 0.042)) }
+        else { 1.0 }
+
+    // TRACE beat: 0.0 (0) -> 0.062 (1) -> 0.22 EASE_OUT (0)
+    let tt = t - delay
+    let trace_a = if tt <= 0.0 || tt >= 0.22 { 0.0 }
+        else if tt < 0.062 { tt / 0.062 }
+        else { 1.0 - ease_out((tt - 0.062) / (0.22 - 0.062)) }
+
+    // SCRAMBLE beat: 0.0 (op 0, sc 0.78) -> 0.012 (op 1, sc 1.06) -> GLYPH_STEP (op 1, sc 1.0) -> +0.012 (op 0, sc 0.80)
+    let cipher_step: u64 = 99
+    let cipher_a = 0.0
+    let cipher_scale = 1.0
+    for i in 0..3u64 {
+        let ct = t - (start + i.to_f64() * GLYPH_STEP)
+        if ct > 0.0 && ct < GLYPH_STEP + 0.012 {
+            cipher_step = i
+            if ct < 0.012 {
+                let u = ct / 0.012
+                cipher_a = u
+                cipher_scale = lerp(0.78, 1.06, u)
+            } else if ct < GLYPH_STEP {
+                let u = (ct - 0.012) / (GLYPH_STEP - 0.012)
+                cipher_a = 1.0
+                cipher_scale = lerp(1.06, 1.0, u)
+            } else {
+                let u = (ct - GLYPH_STEP) / 0.012
+                cipher_a = 1.0 - u
+                cipher_scale = lerp(1.0, 0.80, u)
+            }
+            break
+        }
+    }
+
+    KeySummon { key_a, key_scale, leg_a, leg_scale, trace_a, cipher_step, cipher_a, cipher_scale }
+}
+
+pub fn draw_key_fx(g: osk.gfx.Canvas, mut art: Artwork, cell: osk.geometry.KeyCell, kr: osk.geometry.Rect, radius: f64, ks: KeySummon, t_theme: osk.theme.Theme) needs { osk.platform.Native } {
+    if ks.cipher_step < 3 && ks.cipher_a > 0.01 {
+        let shifts: [u64; 3] = [0, 3, 7]
+        let inks: [u32; 3] = [0xc9abff, 0xaaf5ff, 0xffefff]
+        let gh = (if kr.h < kr.w { kr.h } else { kr.w }) * 0.62 * ks.cipher_scale
+        let gw = gh * 24.0 / 34.0
+        let rune_idx = (cell.id * 5 + cell.row * 2 + shifts[ks.cipher_step]) % 12
+        let slot = CIPHER + ks.cipher_step * 12 + rune_idx
+        if art.prepare(slot, 28, 38, 240) is .Some(layer) {
+            draw_rune_24x34(layer, rune_idx, 2.0, 2.0, 24.0, 34.0, 2.3, inks[ks.cipher_step], 1.0)
+            art.commit(slot, move layer)
+        }
+        let k = gw / 24.0
+        g.paint_sprite(art.surfaces[slot], kr.x + kr.w * 0.5 - 14.0 * k, kr.y + kr.h * 0.5 - 19.0 * k, 28.0 * k, 38.0 * k, ks.cipher_a)
+    }
+    if ks.trace_a <= 0.01 { return }
+    // Standard keys share the same multi-pass shadow and border.
+    if cell.key.width == 20 && cell.nav_slot.is_none() {
+        let w = kr.w.ceil().to_i32() + 16
+        let h = kr.h.ceil().to_i32() + 16
+        if art.prepare(TRACE, w, h, 240) is .Some(layer) {
+            draw_trace(layer, 8.0, 8.0, kr.w, kr.h, radius, t_theme.accent, 1.0)
+            art.commit(TRACE, move layer)
+        }
+        g.paint_sprite(art.surfaces[TRACE], kr.x - 8.0, kr.y - 8.0, w.to_f64(), h.to_f64(), ks.trace_a)
+    } else {
+        draw_trace(g, kr.x, kr.y, kr.w, kr.h, radius, t_theme.accent, ks.trace_a)
+    }
+}
+
+priv fn draw_trace(g: osk.gfx.Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, accent: u32, alpha: f64) needs { osk.platform.Native } {
+    g.round_rect_glow(x, y, w, h, radius, accent, 0.64 * alpha, 7.5)
+    g.round_rect(x, y, w, h, radius, rgba(0x962fff, 0.38 * alpha), rgba(0xe4bbff, alpha), 1.5)
+}
+
+priv fn draw_luminous_ring(g: osk.gfx.Canvas, r: f64, width: f64, light: u32, alpha: f64) needs { osk.platform.Native } {
+    let tau = 6.283185307179586
+    g.arc(0.0, 0.0, r, 0.0, tau, width * 7.5, rgba(0xc637ff, 0.12 * alpha))
+    g.arc(0.0, 0.0, r, 0.0, tau, width * 4.2, rgba(0x843aff, 0.20 * alpha))
+    g.arc(0.0, 0.0, r, 0.0, tau, width * 2.1, rgba(0xc035ff, 0.36 * alpha))
+    g.arc(0.0, 0.0, r, 0.0, tau, width, rgba(light, alpha))
+}
+
+// Draws an Elder Futhark rune upright and tangent to the outer seal circle
+// (matching `inscription()` polar projection in osk/src/summon.rs).
+priv fn draw_seal_rune(g: osk.gfx.Canvas, idx: u64, a: f64, op: f64) needs { osk.platform.Native } {
+    let segs = rune_segments(idx)
+    let n = segs.len() / 4
+    let ca = std.f32.cos(a.to_f32()).to_f64()
+    let sa = std.f32.sin(a.to_f32()).to_f64()
+    // Soft violet drop_shadow pass + crisp bright stroke
+    for i in 0..n {
+        let b = i * 4
+        let x1 = segs[b]; let y1 = segs[b + 1]
+        let x2 = segs[b + 2]; let y2 = segs[b + 3]
+        let r1 = 103.5 - (y1 - 17.0) * 0.55
+        let px1 = r1 * ca - (x1 - 12.0) * 0.55 * sa
+        let py1 = r1 * sa + (x1 - 12.0) * 0.55 * ca
+        let r2 = 103.5 - (y2 - 17.0) * 0.55
+        let px2 = r2 * ca - (x2 - 12.0) * 0.55 * sa
+        let py2 = r2 * sa + (x2 - 12.0) * 0.55 * ca
+        g.line(px1, py1, px2, py2, 4.4, rgba(0xc637ff, 0.22 * op))
+        g.line(px1, py1, px2, py2, 1.55, rgba(0xffdaff, op))
+    }
+}
+
+priv fn draw_outer_seal(g: osk.gfx.Canvas, mut art: Artwork, cx: f64, cy: f64, d: f64, t: f64) needs { osk.platform.Native } {
+    if t <= 0.0 || t >= 0.59 { return }
+    let sc = if t < 0.14 { lerp(0.08, 0.94, ease_out(t / 0.14)) }
+        else if t < IMPACT { lerp(0.94, 0.88, (t - 0.14) / (IMPACT - 0.14)) }
+        else if t < 0.36 { lerp(0.88, 1.0, (t - IMPACT) / (0.36 - IMPACT)) }
+        else { lerp(1.0, 1.35, (t - 0.36) / (0.59 - 0.36)) }
+    let rot = if t < 0.14 { lerp(-2.0, -0.45, ease_out(t / 0.14)) }
+        else if t < IMPACT { lerp(-0.45, -0.12, (t - 0.14) / (IMPACT - 0.14)) }
+        else if t < 0.36 { lerp(-0.12, 0.44, (t - IMPACT) / (0.36 - IMPACT)) }
+        else { lerp(0.44, 1.35, (t - 0.36) / (0.59 - 0.36)) }
+    let op = if t < 0.14 { ease_out(t / 0.14) }
+        else if t < 0.36 { 1.0 }
+        else { 1.0 - (t - 0.36) / (0.59 - 0.36) }
+    if op <= 0.01 { return }
+
+    if art.prepare(OUTER, 260, 260, 180) is .Some(layer) {
+        layer.translate(130.0, 130.0)
+        paint_outer_seal(layer)
+        art.commit(OUTER, move layer)
+    }
+    g.save()
+    g.translate(cx, cy)
+    g.rotate(rot)
+    let side = 260.0 * (d / 256.0) * sc
+    g.paint_sprite(art.surfaces[OUTER], -side * 0.5, -side * 0.5, side, side, op)
+    g.restore()
+}
+
+priv fn paint_outer_seal(g: osk.gfx.Canvas) needs { osk.platform.Native } {
+    let op = 1.0
+    draw_luminous_ring(g, 92.0, 1.1, 0xd58aff, op)
+    draw_luminous_ring(g, 115.0, 1.1, 0xd58aff, op)
+    draw_luminous_ring(g, 119.0, 1.1, 0xd58aff, op)
+    let tau = 6.283185307179586
+    let pi = 3.141592653589793
+    for i in 0..24u64 {
+        let a = tau * i.to_f64() / 24.0
+        draw_seal_rune(g, i % 12, a, op)
+        let b = a + pi / 24.0
+        let cb = std.f32.cos(b.to_f32()).to_f64()
+        let sb = std.f32.sin(b.to_f32()).to_f64()
+        g.line(114.0 * cb, 114.0 * sb, 121.0 * cb, 121.0 * sb, 1.2, rgba(0xef9bff, op))
+        if i % 3 == 0 {
+            let b0 = b - 0.027
+            let b1 = b + 0.027
+            let gem: [f64; 8] = [
+                110.0 * cb, 110.0 * sb,
+                118.0 * std.f32.cos(b0.to_f32()).to_f64(), 118.0 * std.f32.sin(b0.to_f32()).to_f64(),
+                127.0 * cb, 127.0 * sb,
+                118.0 * std.f32.cos(b1.to_f32()).to_f64(), 118.0 * std.f32.sin(b1.to_f32()).to_f64(),
+            ]
+            g.polyline(gem, 0.0, 0, rgba(0xffefff, op), true)
+        }
+    }
+}
+
+priv fn draw_inner_seal(g: osk.gfx.Canvas, mut art: Artwork, cx: f64, cy: f64, d: f64, t: f64, light: u32) needs { osk.platform.Native } {
+    if t <= 0.0 || t >= 0.52 { return }
+    let sc = if t < 0.15 { lerp(0.10, 0.96, ease_out(t / 0.15)) }
+        else if t < IMPACT { lerp(0.96, 0.90, (t - 0.15) / (IMPACT - 0.15)) }
+        else if t < 0.33 { lerp(0.90, 1.0, (t - IMPACT) / (0.33 - IMPACT)) }
+        else { lerp(1.0, 1.18, (t - 0.33) / (0.52 - 0.33)) }
+    let rot = if t < 0.15 { lerp(2.5, 0.62, ease_out(t / 0.15)) }
+        else if t < IMPACT { lerp(0.62, 0.18, (t - 0.15) / (IMPACT - 0.15)) }
+        else if t < 0.33 { lerp(0.18, -0.48, (t - IMPACT) / (0.33 - IMPACT)) }
+        else { lerp(-0.48, -1.6, (t - 0.33) / (0.52 - 0.33)) }
+    let op = if t < 0.15 { ease_out(t / 0.15) }
+        else if t < 0.33 { 1.0 }
+        else { 1.0 - (t - 0.33) / (0.52 - 0.33) }
+    if op <= 0.01 { return }
+
+    if art.prepare(INNER, 192, 192, 180) is .Some(layer) {
+        layer.translate(96.0, 96.0)
+        paint_inner_seal(layer, light)
+        art.commit(INNER, move layer)
+    }
+    g.save()
+    g.translate(cx, cy)
+    g.rotate(rot)
+    let side = 192.0 * (d / 256.0) * sc
+    g.paint_sprite(art.surfaces[INNER], -side * 0.5, -side * 0.5, side, side, op)
+    g.restore()
+}
+
+priv fn paint_inner_seal(g: osk.gfx.Canvas, light: u32) needs { osk.platform.Native } {
+    let tau = 6.283185307179586
+    let pi = 3.141592653589793
+    let op = 1.0
+    // Two opposing triangles (hexagram) with drop_shadow glow
+    for i in 0..2u64 {
+        let a = pi * i.to_f64() - pi * 0.5
+        let tri = [0.0f64; 6]
+        for j in 0..3u64 {
+            let ang = a + tau * j.to_f64() / 3.0
+            tri[j * 2] = 86.0 * std.f32.cos(ang.to_f32()).to_f64()
+            tri[j * 2 + 1] = 86.0 * std.f32.sin(ang.to_f32()).to_f64()
+        }
+        g.polyline(tri, 11.5, rgba(0xc637ff, 0.13 * op), 0, true)
+        g.polyline(tri, 6.7, rgba(0x843aff, 0.20 * op), 0, true)
+        g.polyline(tri, 3.3, rgba(0xc035ff, 0.36 * op), 0, true)
+        g.polyline(tri, 1.6, rgba(light, op), 0, true)
+    }
+    for i in 0..6u64 {
+        let a = pi * i.to_f64() / 3.0 - pi * 0.5
+        g.arc(0.0, 0.0, 80.0, a + 0.14, a + pi / 3.0 - 0.14, 1.0, rgba(0xe576ff, op))
+        let sx = 75.0 * std.f32.cos(a.to_f32()).to_f64()
+        let sy = 75.0 * std.f32.sin(a.to_f32()).to_f64()
+        g.circle(sx, sy, 4.0, rgba(light, op))
+    }
+    draw_luminous_ring(g, 39.0, 1.1, 0xffacff, op)
+}
+
+priv fn draw_core_and_eye(g: osk.gfx.Canvas, mut art: Artwork, cx: f64, cy: f64, d: f64, t: f64, light: u32) needs { osk.platform.Native } {
+    if t <= 0.0 || t >= 0.49 { return }
+    let sc = if t < 0.10 { lerp(0.12, 1.04, ease_out(t / 0.10)) }
+        else if t < IMPACT { lerp(1.04, 0.91, (t - 0.10) / (IMPACT - 0.10)) }
+        else if t < 0.32 { lerp(0.91, 1.05, (t - IMPACT) / (0.32 - IMPACT)) }
+        else { lerp(1.05, 1.16, (t - 0.32) / (0.49 - 0.32)) }
+    let op = if t < 0.10 { ease_out(t / 0.10) }
+        else if t < 0.32 { 1.0 }
+        else { 1.0 - (t - 0.32) / (0.49 - 0.32) }
+    if op <= 0.01 { return }
+
+    if art.prepare(CORE, 360, 360, 120) is .Some(layer) {
+        paint_core(layer, light)
+        art.commit(CORE, move layer)
+    }
+    let side = 360.0 * (d / 256.0) * sc
+    g.paint_sprite(art.surfaces[CORE], cx - side * 0.5, cy - side * 0.5, side, side, op)
+}
+
+priv fn paint_core(g: osk.gfx.Canvas, light: u32) needs { osk.platform.Native } {
+    let op = 1.0
+    // 5-stop arcane violet core backdrop (matching osk/src/summon.rs)
+    let core_stops: [f64; 5] = [0.0, 0.48, 0.65, 0.72, 1.0]
+    let core_cols: [u32; 5] = [
+        rgba(0x280446, op),
+        rgba(0x130420, op),
+        rgba(0x450974, 0.94 * op),
+        rgba(0x8126ff, 0.45 * op),
+        rgba(0x8126ff, 0.0),
+    ]
+    g.radial_gradient_stops(180.0, 180.0, 0.7 * 256.0, core_stops, core_cols)
+
+    // Central eye with smooth quadratic Bézier almond lid
+    g.save()
+    g.translate(180.0, 180.0)
+    g.circle(0.0, 0.0, 37.0, rgba(0x110521, op))
+    g.circle(0.0, 0.0, 15.0, rgba(0x8a1fff, op))
+    g.quad_eye(33.0, 32.0, 12.0, rgba(0xc637ff, 0.13 * op))
+    g.quad_eye(33.0, 32.0, 7.5, rgba(0x843aff, 0.20 * op))
+    g.quad_eye(33.0, 32.0, 3.8, rgba(0xc035ff, 0.36 * op))
+    g.quad_eye(33.0, 32.0, 1.8, rgba(light, op))
+    let pupil: [f64; 16] = [
+        0.0, -17.0, 4.0, -4.0, 12.0, 0.0, 4.0, 4.0,
+        0.0, 17.0, -4.0, 4.0, -12.0, 0.0, -4.0, -4.0,
+    ]
+    g.polyline(pupil, 0.0, 0, rgba(0xFFFFFF, op), true)
+    g.restore()
+}
+
+priv fn draw_sparks(g: osk.gfx.Canvas, w: f64, h: f64, light: u32, phase: f64, sc: f64, op: f64) needs { osk.platform.Native } {
+    if op <= 0.01 || sc <= 0.01 { return }
+    let cx = w * 0.5
+    let cy = h * 0.5
+    g.save()
+    g.translate(cx, cy)
+    g.scale_xy(sc, sc)
+    for i in 0..72u64 {
+        let a = i.to_f64() * 2.399963 + phase
+        let r = 0.24 + 0.26 * (((i * 17) % 31).to_f64() / 31.0)
+        let x = w * r * std.f32.cos(a.to_f32()).to_f64()
+        let y = h * r * std.f32.sin(a.to_f32()).to_f64()
+        let ink = if i % 2 == 0 { light } else { 0xff93fb }
+        if i % 5 == 0 {
+            let star: [f64; 8] = [x, y - 6.0, x + 1.5, y, x, y + 6.0, x - 1.5, y]
+            g.polyline(star, 0.0, 0, rgba(ink, op), true)
+            g.line(x - 3.5, y, x + 3.5, y, 1.0, rgba(ink, op))
+        } else {
+            let tail = if i % 3 == 0 { 0.91 } else { 0.99 }
+            g.line(x * tail, y * tail, x, y, 1.6, rgba(ink, op))
+        }
+    }
+    g.restore()
+}
+
+pub fn draw_summon_overlay(g: osk.gfx.Canvas, mut art: Artwork, w: f64, h: f64, t: f64, theme: osk.theme.Theme) needs { osk.platform.Native } {
+    if t < 0.0 || t >= 1.0 { return }
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let d = (if w < h { w } else { h }) * 0.96
+    let light = osk.theme.mix_rgb(theme.accent, 0xf5e7ff, 0.58)
+
+    // 1. Core backdrop + expanding 7-stop razor-rim dual shockwaves
+    draw_core_and_eye(g, mut art, cx, cy, d, t, light)
+
+    let radius = (w * w + h * h).sqrt() * 0.5 / 0.90
+    let inks: [u32; 2] = [0xf7caff, light]
+    let wave_stops: [f64; 7] = [0.0, 0.60, 0.84, 0.89, 0.90, 0.905, 1.0]
+    for i in 0..2u64 {
+        let wt = t - (IMPACT + ECHO * i.to_f64())
+        if wt > 0.0 && wt < TRAVEL * 1.12 {
+            let sc = if wt < TRAVEL * 0.24 { lerp(0.01, 0.24, wt / (TRAVEL * 0.24)) }
+                else if wt < TRAVEL * 0.84 { lerp(0.24, 0.84, (wt - TRAVEL * 0.24) / (TRAVEL * 0.60)) }
+                else { lerp(0.84, 1.12, (wt - TRAVEL * 0.84) / (TRAVEL * 0.28)) }
+            let op = if wt < TRAVEL * 0.24 { wt / (TRAVEL * 0.24) }
+                else if wt < TRAVEL * 0.84 { lerp(1.0, 0.86, (wt - TRAVEL * 0.24) / (TRAVEL * 0.60)) }
+                else { lerp(0.86, 0.0, (wt - TRAVEL * 0.84) / (TRAVEL * 0.28)) }
+            let alpha = op * (if i == 0 { 1.0 } else { 0.50 })
+            let rr = radius * sc
+            // Cache just one quadrant. Mirroring it keeps the narrow rim
+            // sharp without generating a full-screen gradient on impact.
+            let slot = WAVE + i
+            if art.prepare(slot, 384, 384, 120) is .Some(layer) {
+                let wave_cols: [u32; 7] = [
+                    0, 0, rgba(0x8126ff, 0.23), rgba(0xc531ff, 0.67),
+                    rgba(inks[i], 1.0), rgba(0x8126ff, 0.70), 0,
+                ]
+                layer.radial_gradient_stops(0.0, 0.0, 384.0, wave_stops, wave_cols)
+                art.commit(slot, move layer)
+            }
+            g.paint_wave(art.surfaces[slot], cx, cy, rr, rr * wave_stops[1], alpha)
+        }
+    }
+
+    // 2. Counter-rotating outer & inner seals
+    draw_outer_seal(g, mut art, cx, cy, d, t)
+    draw_inner_seal(g, mut art, cx, cy, d, t, light)
+
+    // 3. Charge inward sparks before impact
+    if t > 0.0 && t < IMPACT {
+        let sc = if t < 0.08 { lerp(1.05, 0.82, t / 0.08) } else { lerp(0.82, 0.05, ease_in((t - 0.08) / (IMPACT - 0.08))) }
+        let op = if t < 0.08 { t / 0.08 } else { 1.0 - (t - 0.08) / (IMPACT - 0.08) }
+        draw_sparks(g, w, h, light, 1.5, sc, op)
+    }
+
+    // 4. Horizontal elliptical flare & razor-sharp 4-point star glint at impact
+    let ft = t - (IMPACT - 0.05)
+    if ft > 0.0 && ft < 0.23 {
+        let sc = if ft < 0.055 { lerp(0.0, 0.85, ease_out(ft / 0.055)) }
+            else { lerp(0.85, 1.18, ease_out((ft - 0.055) / (0.23 - 0.055))) }
+        let op = if ft < 0.055 { ease_out(ft / 0.055) } else { 1.0 - ease_out((ft - 0.055) / (0.23 - 0.055)) }
+        let fh = d * 0.48
+        if art.prepare(FLARE, 384, 64, 120) is .Some(layer) {
+            let fstops: [f64; 4] = [0.0, 0.12, 0.30, 1.0]
+            let fcols: [u32; 4] = [
+                rgba(0xFFFFFF, 1.0), rgba(0xffcaff, 1.0),
+                rgba(0xb431ff, 0.62), rgba(0xb431ff, 0.0),
+            ]
+            layer.elliptical_radial_stops(192.0, 32.0, 192.0, 32.0, fstops, fcols)
+            art.commit(FLARE, move layer)
+        }
+        g.paint_sprite(art.surfaces[FLARE], cx - w * 0.5 * sc, cy - fh * 0.5 * sc, w * sc, fh * sc, op)
+
+        g.save()
+        g.translate(cx, cy)
+        g.scale_xy(sc, sc)
+        // Sleek 4-point star glint: full-width horizontal needle + thin vertical spike
+        let hw = w * 0.5
+        let wx = (11.0 / 256.0) * fh
+        let wy = (4.0 / 256.0) * fh
+        let hh = (116.0 / 256.0) * fh
+        let glint: [f64; 16] = [
+            -hw, 0.0, -wx, -wy, 0.0, -hh, wx, -wy,
+            hw, 0.0, wx, wy, 0.0, hh, -wx, wy,
+        ]
+        g.polyline(glint, 0.0, 0, rgba(0xFFFFFF, op), true)
+        g.restore()
+    }
+
+    // 5. Outward ember sparks
+    for i in 0..2u64 {
+        let et = t - (IMPACT + 0.16 * i.to_f64())
+        if et > 0.0 && et < 0.60 {
+            let sc = if et < 0.12 { lerp(0.12, 0.52, ease_out(et / 0.12)) }
+                else if et < 0.34 { lerp(0.52, 0.96, (et - 0.12) / 0.22) }
+                else { lerp(0.96, 1.32, ease_out((et - 0.34) / 0.26)) }
+            let op = if et < 0.12 { ease_out(et / 0.12) }
+                else if et < 0.34 { lerp(1.0, 0.85, (et - 0.12) / 0.22) }
+                else { lerp(0.85, 0.0, ease_out((et - 0.34) / 0.26)) }
+            draw_sparks(g, w, h, light, i.to_f64() * 0.84, sc, op)
+        }
+    }
+
+    // 6. 12 free-floating runes cast outward along rays from center
+    let span = if h < w * 0.55 { h } else { w * 0.55 }
+    let dxs: [f64; 6] = [0.40, 0.47, 0.38, 0.26, 0.24, 0.14]
+    let dys: [f64; 6] = [-0.30, 0.04, 0.35, 0.15, -0.18, 0.36]
+    for i in 0..12u64 {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let dx = dxs[i / 2]
+        let dy = dys[i / 2]
+        let delay = IMPACT + (dx - 0.14) * 0.60
+        let rt = t - delay
+        if rt <= 0.0 || rt >= 0.51 { continue }
+        let sc = if rt < 0.14 { lerp(0.30, 0.65, rt / 0.14) }
+            else if rt < 0.31 { lerp(0.65, 0.95, (rt - 0.14) / 0.17) }
+            else { lerp(0.95, 1.10, ease_out((rt - 0.31) / 0.20)) }
+        let op = (if rt < 0.14 { rt / 0.14 } else if rt < 0.31 { 1.0 } else { 1.0 - ease_out((rt - 0.31) / 0.20) }) * 0.72
+        let lift = if rt < 0.14 { 0.0 } else if rt < 0.31 { lerp(0.0, -4.0, (rt - 0.14) / 0.17) } else { lerp(-4.0, -19.0, ease_out((rt - 0.31) / 0.20)) }
+        let rx = cx + side * dx * w * sc
+        let ry = cy + (dy + 0.035 * side) * h * sc + lift
+        let gh = span * (if i % 3 == 0 { 0.18 } else { 0.145 }) * sc
+        let gw = gh * 24.0 / 34.0
+        let ink = if i % 3 == 1 { light } else { 0xffddff }
+        let slot = FLYING + i
+        if art.prepare(slot, 32, 42, 240) is .Some(layer) {
+            draw_flying_rune(layer, i, 4.0, 4.0, 24.0, 34.0, ink, 1.0)
+            art.commit(slot, move layer)
+        }
+        let k = gw / 24.0
+        g.paint_sprite(art.surfaces[slot], rx - 16.0 * k, ry - 21.0 * k, 32.0 * k, 42.0 * k, op)
+    }
+}

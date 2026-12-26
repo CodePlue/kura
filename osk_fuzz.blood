@@ -1,0 +1,803 @@
+namespace osk.tools.fuzz
+
+// Pure-Blood port of `osk-fuzz`: seeded deterministic fuzzer for osk-core.
+// Usage: osk-fuzz <audit|mods|events|predict|typekey|canary|all> [iters] [seed]
+
+priv const DEFAULT_ITERS: u64 = 200000
+priv const DEFAULT_SEED: u64 = 0x05EED_CAFE1u64
+priv const MAX_FAILURES: u64 = 25
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn Rng.next(mut me: Rng) -> u64 {
+    let x = me.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    me.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+pub fn Rng.below(mut me: Rng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    me.next() % n
+}
+
+pub fn Rng.next_bool(mut me: Rng) -> bool {
+    (me.next() & 1) == 0
+}
+
+pub fn Rng.next_u16(mut me: Rng) -> u16 {
+    (me.next() & 0xFFFF).to_u16()
+}
+
+priv fn punct_char(idx: u64) -> u32 {
+    let tbl: [u32; 30] = [
+        ' ', '.', '!', '?', '\'', ',', '-', ':', ';', '(', ')', '[', ']', '{', '}', '"', '<', '>',
+        '/', '\\', '|', '~', '`', '@', '#', '$', '%', '^', '&', '*',
+    ]
+    tbl[idx % 30]
+}
+
+priv fn range_char(mut r: Rng, lo: u32, hi: u32) -> u32 {
+    lo + r.below((hi - lo + 1).to_u64()).to_u32()
+}
+
+priv fn sample_char(mut r: Rng) -> u32 {
+    let t = r.below(100)
+    if t <= 39 { return 'a' + r.below(26).to_u32() }
+    if t <= 49 { return 'A' + r.below(26).to_u32() }
+    if t <= 54 { return '0' + r.below(10).to_u32() }
+    if t <= 64 { return punct_char(r.below(30)) }
+    if t == 65 { return 10u32 }
+    if t == 66 { return 9u32 }
+    if t == 67 { return 13u32 }
+    if t == 68 { return 0u32 }
+    if t == 69 { return 0x1Bu32 }
+    if t == 70 { return 0x7Fu32 }
+    if t <= 74 { return range_char(mut r, 0x80, 0x2FF) }
+    if t <= 77 { return range_char(mut r, 0x370, 0x3FF) }
+    if t <= 80 { return range_char(mut r, 0x4E00, 0x9FFF) }
+    if t <= 83 { return range_char(mut r, 0x1F300, 0x1FAFF) }
+    if t <= 85 { return range_char(mut r, 0x300, 0x36F) }
+    if t <= 88 {
+        let zw: [u32; 5] = [0x200B, 0x200C, 0x200D, 0x2018, 0x2019]
+        return zw[r.below(5)]
+    }
+    if t == 89 { return 0xFFFDu32 }
+    range_char(mut r, 0x20, 0x7E)
+}
+
+priv fn sample_string(mut r: Rng, max_len: u64) -> str {
+    let n = r.below(max_len + 1)
+    let s = ""
+    for _ in 0..n {
+        s.push_scalar(sample_char(mut r))
+    }
+    s
+}
+
+priv fn sample_word(mut r: Rng, words: view Vec<str>) -> str {
+    let kind = r.below(10)
+    if kind <= 5 {
+        let n = r.below(31) + 1
+        let s = ""
+        for i in 0..n {
+            if i > 0 && r.below(12) == 0 {
+                s.push("'")
+            } else {
+                s.push_scalar('a' + r.below(26).to_u32())
+            }
+        }
+        return s
+    }
+    if kind == 6 {
+        let n = r.below(60) + 1
+        let s = ""
+        for _ in 0..n { s.push_scalar('a' + r.below(26).to_u32()) }
+        return s
+    }
+    if kind == 7 {
+        let raw = sample_string(mut r, 20)
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            let c = std.text.byte(raw, i)
+            if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+        }
+        return try { b.into_str()? } catch { std.Malformed { .. } => raw }
+    }
+    if kind == 8 && !words.is_empty() {
+        let a = words[r.below(words.len())]
+        let b = words[r.below(words.len())]
+        return "$a$b"
+    }
+    let n = r.below(31) + 1
+    let s = ""
+    for _ in 0..n {
+        if r.next_bool() { s.push_scalar('a' + r.below(26).to_u32()) } else { s.push("9") }
+    }
+    s
+}
+
+priv fn esc_char(c: u32) -> str {
+    if c >= 0x21 && c <= 0x7E {
+        let s = ""
+        s.push_scalar(c)
+        return s
+    }
+    let hb = std.bytes.Bytes.with_capacity(8)
+    hb.push_hex(c.to_u64(), 1, .Lower)
+    let h = try { hb.into_str()? } catch { std.Malformed { .. } => "0" }
+    "\\u{$h}"
+}
+
+priv fn show_str(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(esc_char(cp))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hash64(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        h = h ^ raw[i].to_u64()
+        h = h * 0x100000001B3u64
+    }
+    h
+}
+
+pub struct Failures {
+    pub seen: Set<u64>
+    pub dir: str
+    pub n: u64
+    pub hit_cap: bool
+}
+
+pub fn Failures.new(target: str) -> Failures needs { std.sys.Fs } {
+    let dir = std.path.join("artifacts/fuzz", target)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    Failures { seen: Set.new<u64>(), dir, n: 0, hit_cap: false }
+}
+
+pub fn Failures.record(mut me: Failures, target: str, iter: u64, input: str, msg: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let h = hash64(input)
+    if !me.seen.insert(h) { return }
+    let hb = std.bytes.Bytes.with_capacity(16)
+    hb.push_hex(h, 16, .Lower)
+    let hstr = try { hb.into_str()? } catch { std.Malformed { .. } => "0" }
+    let file = std.path.join(me.dir, "fail_${hstr}.txt")
+    let body = "target: $target\niter: $iter\nmsg: $msg\nreplay:\n$input\n"
+    let _ = try { std.sys.write_text(file, body)? } catch { std.sys.IoError { .. } => {} }
+    let trunc = if input.len() > 300 { "${input[..300]}..." } else { input.clone() }
+    print_line("FAIL [$target] iter=$iter $msg")
+    print_line("     input: $trunc")
+    print_line("     saved: $file")
+    me.n += 1
+    if me.n >= MAX_FAILURES {
+        print_line("25 unique failures, stopping target")
+        me.hit_cap = true
+    }
+}
+
+priv fn word_shape_ok(w: str) -> bool {
+    if w.is_empty() || w.len() > osk.predict.WORD_LEN { return false }
+    for i in 0..w.len() {
+        let b = std.text.byte(w, i)
+        if !((b >= 'a' && b <= 'z') || b == 39) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- audit
+
+pub fn audit(mut f: Failures, data_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let ngm_path = std.path.join(data_dir, "ngm.bin")
+    let m = try { osk.ngm.Model.load(ngm_path)? } catch {
+        std.sys.IoError { .. } => { f.record("audit", 0, ngm_path, "cannot read ngm.bin"); return }
+        std.Malformed { .. } => { f.record("audit", 0, ngm_path, "malformed ngm.bin"); return }
+    }
+    let vocab = m.len()
+    let seen = Set.new<str>()
+    for i in 0..vocab {
+        let w = m.words[i]
+        if !seen.insert(w.clone()) {
+            f.record("audit", i, w, "ngm.bin: duplicate vocab word")
+        }
+        if !word_shape_ok(w) {
+            f.record("audit", i, w, "ngm.bin: vocab word fails word-shape rule")
+        }
+        if m.id_of(w) != .Some(i.to_u16()) {
+            f.record("audit", i, w, "id_of/word round-trip failed")
+        }
+    }
+
+    let prev_ctx: i64 = -1
+    for i in 0..m.bigrams.len() {
+        let bg = m.bigrams[i]
+        if bg.ctx.to_i64() <= prev_ctx {
+            f.record("audit", i, "ctx=${bg.ctx}", "ngm.bin: bigrams not strictly sorted")
+        }
+        prev_ctx = bg.ctx.to_i64()
+        for k in 0..5u64 {
+            let s = bg.next[k]
+            if s != osk.ngm.EMPTY && s.to_u64() >= vocab {
+                f.record("audit", i, "ctx=${bg.ctx} follower=$s", "ngm.bin: bigram follower out of range")
+            }
+        }
+        match m.bigram(bg.ctx) {
+            .Some(got) => {
+                let same = true
+                for k in 0..5u64 { if got[k] != bg.next[k] { same = false } }
+                if !same { f.record("audit", i, "ctx=${bg.ctx}", "model.bigram disagrees with row") }
+            }
+            .None => f.record("audit", i, "ctx=${bg.ctx}", "model.bigram returned None for present row")
+        }
+    }
+
+    let prev_ab: i64 = -1
+    for i in 0..m.trigrams.len() {
+        let tg = m.trigrams[i]
+        if tg.ab.to_i64() <= prev_ab {
+            f.record("audit", i, "ab=${tg.ab}", "ngm.bin: trigrams not strictly sorted")
+        }
+        prev_ab = tg.ab.to_i64()
+        for k in 0..3u64 {
+            let s = tg.next[k]
+            if s != osk.ngm.EMPTY && s.to_u64() >= vocab {
+                f.record("audit", i, "ab=${tg.ab} follower=$s", "ngm.bin: trigram follower out of range")
+            }
+        }
+        let a = (tg.ab >> 16).to_u16()
+        let b = (tg.ab & 0xFFFF).to_u16()
+        match m.trigram(a, b) {
+            .Some(got) => {
+                let same = true
+                for k in 0..3u64 { if got[k] != tg.next[k] { same = false } }
+                if !same { f.record("audit", i, "a=$a b=$b", "model.trigram disagrees with row") }
+            }
+            .None => f.record("audit", i, "a=$a b=$b", "model.trigram returned None for present row")
+        }
+    }
+
+    let words = try { osk.words.load(data_dir)? } catch {
+        std.sys.IoError { .. } => Vec.new<str>()
+        std.Malformed { .. } => Vec.new<str>()
+    }
+    let wseen = Set.new<str>()
+    for i in 0..words.len() {
+        let w = words[i]
+        if !wseen.insert(w.clone()) { f.record("audit", i, w, "words.txt: duplicate entry") }
+        if !word_shape_ok(w) { f.record("audit", i, w, "words.txt: entry fails word-shape rule") }
+    }
+    print_line("words: ${words.len()} entries")
+
+    let layouts: Vec<osk.key.Layout> = [osk.layout.layout_65(), osk.layout.layout_numpad()]
+    for l in layouts {
+        if l.rows.len() > 0 {
+            let w0 = l.rows[0].width()
+            for r in l.rows {
+                if r.width() != w0 {
+                    f.record("audit", 0, "layout=${l.name}", "layout rows have unequal widths")
+                }
+                for k in r.keys {
+                    if k.width == 0 {
+                        f.record("audit", 0, "layout=${l.name} code=${k.code_u16()}", "key with zero width")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- mods
+
+pub fn fuzz_mods(mut f: Failures, iters: u64, seed: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let r = Rng { state: seed }
+    let mod_codes: [u16; 8] = [
+        osk.key.KEY_LEFTSHIFT, osk.key.KEY_RIGHTSHIFT,
+        osk.key.KEY_LEFTCTRL, osk.key.KEY_RIGHTCTRL,
+        osk.key.KEY_LEFTALT, osk.key.KEY_RIGHTALT,
+        osk.key.KEY_LEFTMETA, osk.key.KEY_RIGHTMETA,
+    ]
+    for iter in 0..iters {
+        if f.hit_cap { return }
+        let eng = osk.mods.ModifierEngine.new()
+        let now: u64 = 0
+        let ops = 10 + r.below(100)
+        let log = ""
+        for _ in 0..ops {
+            if r.below(10) == 0 {
+                let sub = r.below(2000)
+                now = if now > sub { now - sub } else { 0 }
+            } else {
+                now += r.below(1500)
+            }
+            let op = r.below(10)
+            if op <= 5 {
+                let code = if r.below(4) == 0 { mod_codes[r.below(8)] } else { r.next_u16() }
+                log.push("C$code@$now ")
+                let _ = eng.click(code)
+            } else if op <= 7 {
+                log.push("T ")
+                eng.toggle_caps()
+            } else if op == 8 {
+                log.push("R ")
+                let _ = eng.release_held()
+            }
+            for slot in 0..osk.mods.NMODS {
+                if !(eng.state(slot) is .Off) {
+                    let c = eng.code(slot)
+                    if osk.mods.mod_index(c) != .Some(slot) {
+                        f.record("mods", iter, log, "slot $slot active but code $c is not its modifier")
+                    }
+                }
+            }
+            let s = eng.sticky()
+            let opts: [Option<u16>; 3] = [s.ctrl, s.alt, s.meta]
+            for idx in 0..3u64 {
+                let slot = idx + 1
+                let opt = opts[idx]
+                let active = eng.state(slot).is_active()
+                if opt.is_some() != active {
+                    f.record("mods", iter, log, "sticky() presence disagrees with engine state")
+                }
+                if opt is .Some(c) {
+                    if eng.code(slot) != c {
+                        f.record("mods", iter, log, "sticky() code disagrees with engine code")
+                    }
+                }
+            }
+            if eng.shift_active() != eng.state(0).is_active() {
+                f.record("mods", iter, log, "shift_active() disagrees with slot 0")
+            }
+        }
+    }
+    print_line("mods: $iters sequences, ${f.n} failures")
+}
+
+// --------------------------------------------------------------- events
+
+pub fn fuzz_events(mut f: Failures, iters: u64, seed: u64, words: view Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let r = Rng { state: seed }
+    let real_keys = Vec.new<osk.key.Key>()
+    let ls: Vec<osk.key.Layout> = [osk.layout.layout_65(), osk.layout.layout_numpad()]
+    for l in ls {
+        for row in l.rows {
+            for k in row.keys { real_keys.push(k.clone()) }
+        }
+    }
+    let ctrl_codes: [u16; 2] = [osk.key.KEY_LEFTCTRL, osk.key.KEY_RIGHTCTRL]
+    let alt_codes: [u16; 2] = [osk.key.KEY_LEFTALT, osk.key.KEY_RIGHTALT]
+    let meta_codes: [u16; 2] = [osk.key.KEY_LEFTMETA, osk.key.KEY_RIGHTMETA]
+
+    for iter in 0..iters {
+        if f.hit_cap { return }
+        let k = if r.below(3) == 0 {
+            let code_raw = r.next_u16()
+            let code = if code_raw == 0 { 1u16 } else { code_raw }
+            let kind = r.below(5)
+            if kind == 0 {
+                if r.next_bool() { osk.key.Key.letter("x", code) } else { osk.key.Key.plain("x", code, 20) }
+            } else if kind == 1 {
+                osk.key.Key.latch("x", code, 20)
+            } else if kind == 2 {
+                osk.key.Key.momentary("x", code, 20)
+            } else if kind == 3 {
+                osk.key.Key.caps("x", code, 20)
+            } else {
+                osk.key.Key.inert(if r.next_bool() { .Some("x") } else { .None }, 10)
+            }
+        } else {
+            real_keys[r.below(real_keys.len())].clone()
+        }
+        let shift = r.next_bool()
+        let caps = r.next_bool()
+        let sticky = osk.mods.StickyMods {
+            ctrl: if r.next_bool() { .Some(ctrl_codes[r.below(2)]) } else { .None },
+            alt: if r.next_bool() { .Some(alt_codes[r.below(2)]) } else { .None },
+            meta: if r.next_bool() { .Some(meta_codes[r.below(2)]) } else { .None },
+        }
+        let size = r.below(11)
+        let out = [osk.events.OskEvent { code: 0xFFFF, press: false }; 10]
+        let before = out
+        let fmt = "key=${k.code_u16()} shift=$shift caps=$caps size=$size"
+        match k.tap() {
+            .None => {
+                if k.click() == .Some(.Tap) {
+                    f.record("events", iter, fmt, "non-tap key offered no TapKey")
+                }
+            }
+            .Some(tap) => {
+                let need_shift = if tap.is_letter() { shift != caps } else { shift }
+                let want = Vec.new<u16>()
+                if sticky.ctrl is .Some(c) { want.push(c) }
+                if sticky.alt is .Some(c) { want.push(c) }
+                if sticky.meta is .Some(c) { want.push(c) }
+                if need_shift { want.push(osk.key.KEY_LEFTSHIFT) }
+                want.push(tap.code())
+                let want_n = want.len() * 2
+                match osk.events.tap_events(tap, osk.mods.Casing { shift, caps }, sticky, mut out[0..size]) {
+                    .Ok(n) => {
+                        if n != want_n {
+                            f.record("events", iter, fmt, "event count $n != expected $want_n")
+                        } else {
+                            let half = n / 2
+                            for j in 0..half {
+                                if !out[j].press || out[j].code != want[j] {
+                                    f.record("events", iter, fmt, "press half mismatch")
+                                }
+                                let rj = n - 1 - j
+                                if out[rj].press || out[rj].code != want[j] {
+                                    f.record("events", iter, fmt, "release half not reverse of presses")
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        if size >= want_n {
+                            f.record("events", iter, fmt, "TooSmall for fitting buffer")
+                        }
+                        for j in 0..size {
+                            if out[j].code != before[j].code || out[j].press != before[j].press {
+                                f.record("events", iter, fmt, "TooSmall left partial writes")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // complete_word invariant
+        let word = if r.below(3) == 0 && !words.is_empty() {
+            words[r.below(words.len())].clone()
+        } else {
+            sample_string(mut r, 12)
+        }
+        let wchars = Vec.new<u32>()
+        for c in word.chars() { let u: u32 = c; wchars.push(u) }
+        let partial = ""
+        let pk = r.below(4)
+        if pk == 0 {
+            let n = r.below(wchars.len() + 1)
+            for j in 0..n { partial.push_scalar(wchars[j]) }
+        } else if pk == 1 {
+            let n = r.below(wchars.len() + 1)
+            let j: u64 = 1
+            while j < wchars.len() && j <= n { partial.push_scalar(wchars[j]); j += 1 }
+        } else if pk == 2 {
+            let n = r.below(wchars.len() + 2)
+            let lim = if n < wchars.len() { n } else { wchars.len() }
+            for j in 0..lim { partial.push_scalar(wchars[j]) }
+        } else {
+            partial = sample_string(mut r, 6)
+        }
+        let cshift = r.next_bool()
+        let ccaps = r.next_bool()
+        let csize = r.below(40)
+        let cout = [0u32; 40]
+        let res = osk.events.complete_word(word, partial, osk.mods.Casing { shift: cshift, caps: ccaps }, mut cout[0..csize])
+        let cfmt = "complete_word(word=${show_str(word)} partial=${show_str(partial)} size=$csize)"
+        if word.starts_with(partial) {
+            let rem = word[partial.len()..]
+            let ev = Vec.new<u32>()
+            let idx: u64 = 0
+            for c in rem.chars() {
+                let u: u32 = c
+                if u >= 'a' && u <= 'z' {
+                    let upper = if idx == 0 { cshift != ccaps } else { ccaps }
+                    ev.push(if upper { u - 32 } else { u })
+                } else {
+                    ev.push(u)
+                }
+                idx += 1
+            }
+            ev.push(32)
+            match res {
+                .Some(n) => {
+                    if n != ev.len() {
+                        f.record("events", iter, cfmt, "count $n != expected ${ev.len()}")
+                    } else {
+                        for j in 0..n {
+                            if cout[j] != ev[j] {
+                                f.record("events", iter, cfmt, "case-applied remainder mismatch")
+                                break
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    if csize >= ev.len() {
+                        f.record("events", iter, cfmt, "None despite fitting buffer")
+                    }
+                }
+            }
+        } else if res.is_some() {
+            f.record("events", iter, cfmt, "Some without prefix match")
+        }
+    }
+    print_line("events: $iters iters, ${f.n} failures")
+}
+
+// -------------------------------------------------------------- predict
+
+priv fn check_suggestions(mut f: Failures, iter: u64, log: str, p: osk.predict.Predictor, lang: osk.language.Language) needs { std.sys.Fs, std.sys.Stdio } {
+    let empty = Vec.new<str>()
+    let sugg = p.suggestions(lang, empty)
+    if sugg.len() > osk.predict.MAX_SUGG {
+        f.record("predict", iter, log, "${sugg.len()} suggestions > MAX_SUGG")
+    }
+    let seen = Set.new<str>()
+    for s in sugg {
+        if s.is_empty() || s.len() > osk.predict.WORD_LEN {
+            f.record("predict", iter, log, "suggestion bad shape: $s")
+        }
+        if !seen.insert(s.clone()) {
+            f.record("predict", iter, log, "duplicate suggestion $s")
+        }
+    }
+}
+
+pub fn fuzz_predict(mut f: Failures, iters: u64, seed: u64, lang: osk.language.Language, words: view Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let r = Rng { state: seed }
+    let pool = Vec.new<str>()
+    let wi: u64 = 0
+    while wi < words.len() {
+        pool.push(words[wi].clone())
+        wi += 3
+    }
+    for _ in 0..200u64 { pool.push(sample_word(mut r, words)) }
+
+    for iter in 0..iters {
+        if f.hit_cap { return }
+        let p = osk.predict.Predictor.new()
+        let ops = 10 + r.below(150)
+        let log = ""
+        for _ in 0..ops {
+            let op = r.below(100)
+            if op <= 50 {
+                let c = sample_char(mut r)
+                log.push("c${esc_char(c)} ")
+                p.char(c)
+            } else if op <= 60 {
+                log.push("B ")
+                p.backspace()
+            } else if op <= 72 {
+                log.push("S ")
+                p.space()
+            } else if op <= 79 && !pool.is_empty() {
+                let w = pool[r.below(pool.len())]
+                log.push("L$w ")
+                let _ = p.learn_word(w, (1 + r.below(5)).to_u16())
+            } else if op <= 83 && !pool.is_empty() {
+                let w = pool[r.below(pool.len())]
+                log.push("F$w ")
+                let _ = p.forget_word(w)
+            } else if op == 84 {
+                log.push("R ")
+                p.reset()
+            } else if op <= 88 && !pool.is_empty() {
+                let w = pool[r.below(pool.len())]
+                log.push("A$w ")
+                p.commit(w)
+            } else if op <= 93 {
+                check_suggestions(mut f, iter, log, p, lang)
+            } else if op <= 96 {
+                let n = 25 + r.below(21)
+                for _ in 0..n {
+                    let c = 'a' + r.below(26).to_u32()
+                    log.push_scalar(c)
+                    p.char(c)
+                }
+                if r.below(3) == 0 {
+                    log.push("'")
+                    p.char('\'')
+                }
+                check_suggestions(mut f, iter, log, p, lang)
+            } else {
+                check_suggestions(mut f, iter, log, p, lang)
+            }
+        }
+    }
+    print_line("predict: $iters sequences, ${f.n} failures")
+}
+
+// -------------------------------------------------------------- typekey
+
+priv fn expected_typekey_events(map: osk.typekey.CharMap, s: str, is_text: bool) -> Vec<osk.events.OskEvent> {
+    let out = Vec.new<osk.events.OskEvent>()
+    let chars = Vec.new<u32>()
+    for c in s.chars() { let u: u32 = c; chars.push(u) }
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == 32 {
+            out.push(osk.events.OskEvent { code: osk.key.KEY_SPACE, press: true })
+            out.push(osk.events.OskEvent { code: osk.key.KEY_SPACE, press: false })
+        } else if is_text && c == 10 {
+            out.push(osk.events.OskEvent { code: osk.key.KEY_ENTER, press: true })
+            out.push(osk.events.OskEvent { code: osk.key.KEY_ENTER, press: false })
+        } else if is_text && c == 13 {
+            if !(i + 1 < chars.len() && chars[i + 1] == 10) {
+                out.push(osk.events.OskEvent { code: osk.key.KEY_ENTER, press: true })
+                out.push(osk.events.OskEvent { code: osk.key.KEY_ENTER, press: false })
+            }
+        } else if is_text && c == 9 {
+            out.push(osk.events.OskEvent { code: osk.key.KEY_TAB, press: true })
+            out.push(osk.events.OskEvent { code: osk.key.KEY_TAB, press: false })
+        } else if map.char_to_key(c) is .Some(pair) {
+            if pair.1 { out.push(osk.events.OskEvent { code: osk.key.KEY_LEFTSHIFT, press: true }) }
+            out.push(osk.events.OskEvent { code: pair.0, press: true })
+            out.push(osk.events.OskEvent { code: pair.0, press: false })
+            if pair.1 { out.push(osk.events.OskEvent { code: osk.key.KEY_LEFTSHIFT, press: false }) }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn fuzz_typekey(mut f: Failures, iters: u64, seed: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let map = osk.typekey.CharMap.new()
+    let r = Rng { state: seed }
+    let corpus: Vec<str> = [
+        "", "a", " ", "a b", "\n", "\r\n", "\r", "\t", "a\nb", "a\r\nb", "a\rb",
+        "hello world", "Password123!", "email@example.com", "line1\nline2\nline3",
+        "tab\there", "UPPER lower", "99.99%", "a\\b", "semi;colon", "quote\"mark",
+        "pipe|tilde~", "brackets[1]{2}", "long ",
+    ]
+    for iter in 0..iters {
+        if f.hit_cap { return }
+        let s = if r.below(5) == 0 {
+            corpus[r.below(corpus.len())].clone()
+        } else {
+            sample_string(mut r, 40)
+        }
+        let is_text = r.next_bool()
+        let sink = osk.typekey.KeyRec.new()
+        let res = if is_text {
+            osk.typekey.type_text(mut sink, map, s)
+        } else {
+            osk.typekey.type_string(mut sink, map, s)
+        }
+        match res {
+            .Ok(_) => {
+                let want = expected_typekey_events(map, s, is_text)
+                let same = sink.events.len() == want.len()
+                if same {
+                    for j in 0..want.len() {
+                        if sink.events[j].code != want[j].code || sink.events[j].press != want[j].press {
+                            same = false; break
+                        }
+                    }
+                }
+                if !same {
+                    f.record("typekey", iter, "text=$is_text s=${show_str(s)}", "event mismatch")
+                }
+            }
+            .Err(nk) => {
+                if !sink.events.is_empty() {
+                    f.record("typekey", iter, "text=$is_text s=${show_str(s)}", "prefix typed before NoKey (atomicity violated)")
+                }
+                let found = false
+                for c in s.chars() {
+                    let u: u32 = c
+                    if u == nk.c { found = true; break }
+                }
+                if !found {
+                    f.record("typekey", iter, "text=$is_text s=${show_str(s)}", "NoKey for char not in string")
+                }
+            }
+        }
+    }
+    print_line("typekey: $iters iters, ${f.n} failures")
+}
+
+priv fn parse_num(s: str) -> Option<u64> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex = s[2..]
+        if hex.is_empty() || hex.len() > 16 { return .None }
+        let v: u64 = 0
+        for i in 0..hex.len() {
+            let b = std.text.byte(hex, i)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+                else { return .None }
+            v = (v << 4) | d
+        }
+        return .Some(v)
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn run(args: Vec<str>, data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let target = if args.len() > 1 { args[1].clone() } else { "all" }
+    let iters = if args.len() > 2 { parse_num(args[2]) ?? DEFAULT_ITERS } else { DEFAULT_ITERS }
+    let seed = if args.len() > 3 { parse_num(args[3]) ?? DEFAULT_SEED } else { DEFAULT_SEED }
+    let shb = std.bytes.Bytes.with_capacity(16)
+    shb.push_hex(seed, 1, .Lower)
+    let seed_hex = try { shb.into_str()? } catch { std.Malformed { .. } => "0" }
+    print_line("osk-fuzz (blood) target=$target iters=$iters seed=0x$seed_hex")
+
+    let lang = try { osk.language.load(data_dir)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("osk-fuzz: failed to load language data from $data_dir"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("osk-fuzz: malformed language data in $data_dir"); return 1 }
+    }
+    let words = try { osk.words.load(data_dir)? } catch {
+        std.sys.IoError { .. } => Vec.new<str>()
+        std.Malformed { .. } => Vec.new<str>()
+    }
+
+    let t0 = osk.platform.now_ms()
+    let total: u64 = 0
+    if target == "audit" {
+        let f = Failures.new("audit")
+        audit(mut f, data_dir)
+        total = f.n
+    } else if target == "mods" {
+        let f = Failures.new("mods")
+        fuzz_mods(mut f, iters, seed)
+        total = f.n
+    } else if target == "events" {
+        let f = Failures.new("events")
+        fuzz_events(mut f, iters, seed, words)
+        total = f.n
+    } else if target == "predict" {
+        let f = Failures.new("predict")
+        fuzz_predict(mut f, iters, seed, lang, words)
+        total = f.n
+    } else if target == "typekey" {
+        let f = Failures.new("typekey")
+        fuzz_typekey(mut f, iters, seed)
+        total = f.n
+    } else if target == "canary" {
+        let f = Failures.new("canary")
+        let r = Rng { state: seed }
+        for iter in 0..iters {
+            if f.hit_cap { break }
+            if r.below(2) == 0 {
+                f.record("canary", iter, "canary input", "deliberate failure to prove capture works")
+            }
+        }
+        total = if f.n > 0 { f.n } else { 1 }
+    } else if target == "all" {
+        let fa = Failures.new("audit"); audit(mut fa, data_dir); total += fa.n
+        let fm = Failures.new("mods"); fuzz_mods(mut fm, iters, seed); total += fm.n
+        let fe = Failures.new("events"); fuzz_events(mut fe, iters, seed, words); total += fe.n
+        let fp = Failures.new("predict"); fuzz_predict(mut fp, iters, seed, lang, words); total += fp.n
+        let ft = Failures.new("typekey"); fuzz_typekey(mut ft, iters, seed); total += ft.n
+    } else {
+        std.sys.Stdio.eprintln("osk-fuzz: unknown target '$target'")
+        return 64
+    }
+    let dt = osk.platform.now_ms() - t0
+    let secs = dt / 1000
+    let tenths = (dt % 1000) / 100
+    print_line("done in ${secs}.${tenths}s, $total unique failures")
+    if total > 0 { 2 } else { 0 }
+}
+
+test "osk_fuzz quick smoke test all targets" {
+    provide { std.sys.Host } {
+        let rc = run(["osk-fuzz", "all", "25", "0x1234"], "data")
+        assert rc == 0
+    }
+}

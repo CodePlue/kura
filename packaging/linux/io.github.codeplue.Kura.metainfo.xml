@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.codeplue.Kura</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Kura</name>
+  <summary>Native on-screen keyboard and local AI voice dictation</summary>
+  <description>
+    <p>
+      Kura is an ultra-fast, zero-runtime native on-screen keyboard and local AI voice
+      dictation overlay for Linux (Wayland) and Windows. Built as a single native binary
+      with smooth spring animations, 12 curated themes, 10 dramatic opening animations,
+      embedded neural word prediction, and offline streaming speech recognition.
+    </p>
+    <ul>
+      <li>Native Wayland layer-shell and Win32 layered-window overlays with 0% idle CPU</li>
+      <li>100% local voice dictation powered by Cohere Transcribe 2 Nano — zero cloud telemetry</li>
+      <li>Embedded Chime neural word prediction with personal learning stored locally</li>
+      <li>12 themes, 10 opening animations, customizable navigation column, and VIA USB keyboard sync</li>
+      <li>Built-in one-click auto-updates from GitHub Releases</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.codeplue.Kura.desktop</launchable>
+  <url type="homepage">https://codeplue.github.io/kura/</url>
+  <url type="bugtracker">https://github.com/CodePlue/kura/issues</url>
+  <url type="vcs-browser">https://github.com/CodePlue/kura</url>
+  <developer id="io.github.codeplue">
+    <name>CodePlue</name>
+  </developer>
+  <categories>
+    <category>Utility</category>
+    <category>Accessibility</category>
+  </categories>
+  <keywords>
+    <keyword>keyboard</keyword>
+    <keyword>on-screen keyboard</keyword>
+    <keyword>voice dictation</keyword>
+    <keyword>wayland</keyword>
+    <keyword>accessibility</keyword>
+  </keywords>
+  <provides>
+    <binary>kura</binary>
+    <binary>kura-voice</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-26">
+      <description>
+        <p>Initial cross-platform release of Kura for Linux Wayland and Windows.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

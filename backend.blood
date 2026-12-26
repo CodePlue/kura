@@ -1,0 +1,274 @@
+namespace osk.backend
+
+// Cross-platform key injection backend facade:
+// - Linux: Wayland virtual-keyboard (zwp_virtual_keyboard_v1), /dev/uinput, or Noop
+// - Windows: Win32 SendInput (hardware scancode + VK + Unicode), or Noop
+
+priv const O_WRONLY_NONBLOCK: i32 = 2049 // Linux O_WRONLY (1) | O_NONBLOCK (2048)
+priv const UI_SET_EVBIT: u64 = 0x40045564
+priv const UI_SET_KEYBIT: u64 = 0x40045565
+priv const UI_DEV_SETUP: u64 = 0x405c5503
+priv const UI_DEV_CREATE: u64 = 0x5501
+priv const UI_DEV_DESTROY: u64 = 0x5502
+priv const EV_SYN: u16 = 0
+priv const EV_KEY: u16 = 1
+priv const SYN_REPORT: u16 = 0
+priv const BUS_USB: u16 = 3
+
+@derive(Copy, Eq)
+pub enum BackendMode {
+    Auto
+    Vk
+    Uinput
+    Win32
+    Noop
+}
+
+pub fn BackendMode.from_str(s: str) -> Option<BackendMode> {
+    match s {
+        "auto" => .Some(.Auto)
+        "vk" => .Some(.Vk)
+        "uinput" => .Some(.Uinput)
+        "win32" | "sendinput" => .Some(.Win32)
+        "noop" => .Some(.Noop)
+        _ => .None
+    }
+}
+
+pub fn make_uinput_setup() -> osk.platform.UinputSetup {
+    let b = [0u8; 92]
+    // struct input_id at offset 0: bustype=BUS_USB, vendor=0x045e, product=0x028e, version=0x0110
+    b[0] = (BUS_USB & 0xFF).to_u8(); b[1] = (BUS_USB >> 8).to_u8()
+    b[2] = 0x5E; b[3] = 0x04
+    b[4] = 0x8E; b[5] = 0x02
+    b[6] = 0x10; b[7] = 0x01
+    // name[80] at offset 8: "osk\0"
+    b[8] = 'o'; b[9] = 's'; b[10] = 'k'; b[11] = 0
+    osk.platform.UinputSetup { bytes: b }
+}
+
+pub fn encode_input_event(ev_type: u16, code: u16, value: i32) -> [u8; 24] {
+    let b = [0u8; 24]
+    // tv_sec/tv_usec at 0..16 left 0 (kernel timestamps uinput writes when 0)
+    b[16] = (ev_type & 0xFF).to_u8()
+    b[17] = (ev_type >> 8).to_u8()
+    b[18] = (code & 0xFF).to_u8()
+    b[19] = (code >> 8).to_u8()
+    let v = value.to_u32()
+    b[20] = (v & 0xFF).to_u8()
+    b[21] = ((v >> 8) & 0xFF).to_u8()
+    b[22] = ((v >> 16) & 0xFF).to_u8()
+    b[23] = ((v >> 24) & 0xFF).to_u8()
+    b
+}
+
+priv fn uinput_emit(fd: i32, code: u16, value: i32) needs { osk.platform.Native } {
+    if std.os.target() is .Linux {
+        let key_ev = encode_input_event(EV_KEY, code, value)
+        let syn_ev = encode_input_event(EV_SYN, SYN_REPORT, 0)
+        let _ = osk.platform.Native.write_fd(fd, key_ev)
+        let _ = osk.platform.Native.write_fd(fd, syn_ev)
+    }
+}
+
+priv fn uinput_try_init() -> Option<i32> needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return .None }
+    let fd = osk.platform.Native.open_fd(c"/dev/uinput", O_WRONLY_NONBLOCK, 0)
+    if fd < 0 { return .None }
+    if osk.platform.Native.ioctl_int(fd, UI_SET_EVBIT, EV_KEY.to_i32()) < 0 {
+        let _ = osk.platform.Native.close_fd(fd)
+        return .None
+    }
+    for code in 1..249i32 {
+        let _ = osk.platform.Native.ioctl_int(fd, UI_SET_KEYBIT, code)
+    }
+    let setup = make_uinput_setup()
+    if osk.platform.Native.ioctl_uinput_setup(fd, UI_DEV_SETUP, setup) < 0
+        || osk.platform.Native.ioctl_int(fd, UI_DEV_CREATE, 0) < 0 {
+        let _ = osk.platform.Native.close_fd(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+pub struct Backend {
+    pub kind: i32 // 1=vk, 2=uinput, 3=noop, 4=win32
+    pub vk: osk.wayland.WlVirtualKeyboard
+    pub uinput_fd: i32
+    pub pressed: [u16; 64]
+    pub n_pressed: u64
+}
+
+pub fn Backend.noop() -> Backend {
+    Backend { kind: 3, vk: osk.wayland.WlVirtualKeyboard.none(), uinput_fd: -1, pressed: [0u16; 64], n_pressed: 0 }
+}
+
+priv fn Backend.record_press(mut me: Backend, code: u16) {
+    for i in 0..me.n_pressed {
+        if me.pressed[i] == code { return }
+    }
+    if me.n_pressed < 64 {
+        me.pressed[me.n_pressed] = code
+        me.n_pressed += 1
+    }
+}
+
+priv fn Backend.record_release(mut me: Backend, code: u16) {
+    for i in 0..me.n_pressed {
+        if me.pressed[i] == code {
+            me.n_pressed -= 1
+            me.pressed[i] = me.pressed[me.n_pressed]
+            return
+        }
+    }
+}
+
+pub fn Backend.init(mode: BackendMode) -> Result<Backend, str> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    if mode is .Noop {
+        return .Ok(Backend.noop())
+    }
+    if std.os.target() is .Windows {
+        if mode is .Auto | .Win32 {
+            return .Ok(Backend { kind: 4, vk: osk.wayland.WlVirtualKeyboard.none(), uinput_fd: -1, pressed: [0u16; 64], n_pressed: 0 })
+        }
+        return .Err("selected Linux-only backend on Windows (use --backend auto or win32)")
+    }
+    if mode is .Win32 {
+        return .Err("win32 backend is only available on Windows")
+    }
+    if mode is .Uinput {
+        return match uinput_try_init() {
+            .Some(fd) => .Ok(Backend { kind: 2, vk: osk.wayland.WlVirtualKeyboard.none(), uinput_fd: fd, pressed: [0u16; 64], n_pressed: 0 })
+            .None => .Err("uinput backend failed (check /dev/uinput permissions)")
+        }
+    }
+    if osk.wayland.WlVirtualKeyboard.init() is .Some(vk) {
+        return .Ok(Backend { kind: 1, vk, uinput_fd: -1, pressed: [0u16; 64], n_pressed: 0 })
+    }
+    if mode is .Auto {
+        if uinput_try_init() is .Some(fd) {
+            return .Ok(Backend { kind: 2, vk: osk.wayland.WlVirtualKeyboard.none(), uinput_fd: fd, pressed: [0u16; 64], n_pressed: 0 })
+        }
+    }
+    .Err("no injection backend available (vk/uinput failed)")
+}
+
+pub fn Backend.name(me: Backend) -> str {
+    if me.kind == 1 { "vk" }
+    else if me.kind == 2 { "uinput" }
+    else if me.kind == 4 { "win32" }
+    else { "noop" }
+}
+
+pub fn Backend.is_live(me: Backend) -> bool {
+    me.kind == 1 || me.kind == 2 || me.kind == 4
+}
+
+pub fn Backend.fd(me: Backend) -> i32 {
+    if me.kind == 1 { return me.vk.conn.fd }
+    -1
+}
+
+pub fn Backend.press(mut me: Backend, code: u16) needs { osk.platform.Native, std.Unsafe } {
+    if me.kind == 1 {
+        me.vk.press(code)
+    } else if me.kind == 2 && me.uinput_fd >= 0 {
+        uinput_emit(me.uinput_fd, code, 1)
+        me.record_press(code)
+    } else if me.kind == 4 {
+        osk.win32.send_key(code, true)
+        me.record_press(code)
+    }
+}
+
+pub fn Backend.release(mut me: Backend, code: u16) needs { osk.platform.Native, std.Unsafe } {
+    if me.kind == 1 {
+        me.vk.release(code)
+    } else if me.kind == 2 && me.uinput_fd >= 0 {
+        uinput_emit(me.uinput_fd, code, 0)
+        me.record_release(code)
+    } else if me.kind == 4 {
+        osk.win32.send_key(code, false)
+        me.record_release(code)
+    }
+}
+
+pub fn Backend.commit_unicode(me: Backend, text: str) -> bool needs { osk.platform.Native } {
+    if me.kind == 4 {
+        return osk.win32.send_unicode_text(text)
+    }
+    false
+}
+
+pub fn Backend.pump(mut me: Backend) needs { osk.platform.Native, std.Unsafe } {
+    if me.kind == 1 {
+        me.vk.pump()
+    }
+}
+
+pub fn Backend.flush_rec(mut me: Backend, mut rec: osk.typekey.KeyRec) needs { osk.platform.Native, std.Unsafe } {
+    for ev in rec.events {
+        if ev.press { me.press(ev.code) } else { me.release(ev.code) }
+    }
+    rec.events.clear()
+    me.pump()
+}
+
+pub fn Backend.destroy(mut me: Backend) needs { osk.platform.Native, std.Unsafe } {
+    if me.kind == 1 {
+        me.vk.destroy()
+    } else if me.kind == 2 && me.uinput_fd >= 0 {
+        for i in 0..me.n_pressed {
+            uinput_emit(me.uinput_fd, me.pressed[i], 0)
+        }
+        me.n_pressed = 0
+        if std.os.target() is .Linux {
+            let _ = osk.platform.Native.ioctl_int(me.uinput_fd, UI_DEV_DESTROY, 0)
+            let _ = osk.platform.Native.close_fd(me.uinput_fd)
+        }
+        me.uinput_fd = -1
+    } else if me.kind == 4 {
+        for i in 0..me.n_pressed {
+            osk.win32.send_key(me.pressed[i], false)
+        }
+        me.n_pressed = 0
+    }
+    me.kind = 3
+}
+
+test "noop backend and uinput binary encoding" {
+    provide { osk.platform.Native, std.Unsafe } {
+        let b = Backend.noop()
+        assert b.name() == "noop"
+        assert !b.is_live()
+        let rec = osk.typekey.KeyRec.new()
+        rec.press(osk.key.KEY_A)
+        rec.release(osk.key.KEY_A)
+        b.flush_rec(mut rec)
+        assert rec.events.is_empty()
+        b.destroy()
+
+        assert BackendMode.from_str("win32") == .Some(.Win32)
+        assert BackendMode.from_str("sendinput") == .Some(.Win32)
+
+        let setup = make_uinput_setup()
+        assert setup.bytes[0] == 3 && setup.bytes[1] == 0
+        assert setup.bytes[8] == 'o' && setup.bytes[9] == 's' && setup.bytes[10] == 'k' && setup.bytes[11] == 0
+
+        let ev = encode_input_event(EV_KEY, osk.key.KEY_A, 1)
+        assert ev[16] == 1 && ev[17] == 0
+        assert ev[18] == 30 && ev[19] == 0
+        assert ev[20] == 1 && ev[21] == 0
+
+        // Held-key tracker deduplicates and removes cleanly
+        let t = Backend.noop()
+        t.record_press(30)
+        t.record_press(30)
+        t.record_press(42)
+        assert t.n_pressed == 2
+        t.record_release(30)
+        assert t.n_pressed == 1 && t.pressed[0] == 42
+        t.record_release(42)
+        assert t.n_pressed == 0
+    }
+}

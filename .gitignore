@@ -1,0 +1,12 @@
+.blood/
+/kura
+/kura.exe
+/osk
+/osk.exe
+/dist/
+/tools/rune-curves/target/
+/tear/node_modules/
+/tear/.tear-failures/
+/tear/interaction_host
+/tear/events_host
+/artifacts/

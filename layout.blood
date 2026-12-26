@@ -1,0 +1,148 @@
+namespace osk.layout
+
+pub fn main_rows() -> Vec<Vec<osk.key.Key>> {
+    let r0: Vec<osk.key.Key> = [
+        osk.key.Key.wide("esc", osk.key.KEY_ESC, 20),
+        osk.key.Key.sym("1", osk.key.KEY_1, "!"),
+        osk.key.Key.sym("2", osk.key.KEY_2, "@"),
+        osk.key.Key.sym("3", osk.key.KEY_3, "#"),
+        osk.key.Key.sym("4", osk.key.KEY_4, "$"),
+        osk.key.Key.sym("5", osk.key.KEY_5, "%"),
+        osk.key.Key.sym("6", osk.key.KEY_6, "^"),
+        osk.key.Key.sym("7", osk.key.KEY_7, "&"),
+        osk.key.Key.sym("8", osk.key.KEY_8, "*"),
+        osk.key.Key.sym("9", osk.key.KEY_9, "("),
+        osk.key.Key.sym("0", osk.key.KEY_0, ")"),
+        osk.key.Key.sym("-", osk.key.KEY_MINUS, "_"),
+        osk.key.Key.sym("=", osk.key.KEY_EQUAL, "+"),
+        osk.key.Key.wide_repeat("⌫", osk.key.KEY_BACKSPACE, 40),
+    ]
+    let r1: Vec<osk.key.Key> = [
+        osk.key.Key.wide("⇥", osk.key.KEY_TAB, 30),
+        osk.key.Key.letter("Q", osk.key.KEY_Q),
+        osk.key.Key.letter("W", osk.key.KEY_W),
+        osk.key.Key.letter("E", osk.key.KEY_E),
+        osk.key.Key.letter("R", osk.key.KEY_R),
+        osk.key.Key.letter("T", osk.key.KEY_T),
+        osk.key.Key.letter("Y", osk.key.KEY_Y),
+        osk.key.Key.letter("U", osk.key.KEY_U),
+        osk.key.Key.letter("I", osk.key.KEY_I),
+        osk.key.Key.letter("O", osk.key.KEY_O),
+        osk.key.Key.letter("P", osk.key.KEY_P),
+        osk.key.Key.sym("[", osk.key.KEY_LEFTBRACE, "{"),
+        osk.key.Key.sym("]", osk.key.KEY_RIGHTBRACE, "}"),
+        osk.key.Key.sym_wide("\\", osk.key.KEY_BACKSLASH, "|", 30),
+    ]
+    let r2: Vec<osk.key.Key> = [
+        osk.key.Key.caps("caps", osk.key.KEY_CAPSLOCK, 35),
+        osk.key.Key.letter("A", osk.key.KEY_A),
+        osk.key.Key.letter("S", osk.key.KEY_S),
+        osk.key.Key.letter("D", osk.key.KEY_D),
+        osk.key.Key.letter("F", osk.key.KEY_F),
+        osk.key.Key.letter("G", osk.key.KEY_G),
+        osk.key.Key.letter("H", osk.key.KEY_H),
+        osk.key.Key.letter("J", osk.key.KEY_J),
+        osk.key.Key.letter("K", osk.key.KEY_K),
+        osk.key.Key.letter("L", osk.key.KEY_L),
+        osk.key.Key.sym(";", osk.key.KEY_SEMICOLON, ":"),
+        osk.key.Key.sym("'", osk.key.KEY_APOSTROPHE, "\""),
+        osk.key.Key.wide("↵", osk.key.KEY_ENTER, 45),
+    ]
+    let r3: Vec<osk.key.Key> = [
+        osk.key.Key.latch("⇧", osk.key.KEY_LEFTSHIFT, 40),
+        osk.key.Key.letter("Z", osk.key.KEY_Z),
+        osk.key.Key.letter("X", osk.key.KEY_X),
+        osk.key.Key.letter("C", osk.key.KEY_C),
+        osk.key.Key.letter("V", osk.key.KEY_V),
+        osk.key.Key.letter("B", osk.key.KEY_B),
+        osk.key.Key.letter("N", osk.key.KEY_N),
+        osk.key.Key.letter("M", osk.key.KEY_M),
+        osk.key.Key.sym(",", osk.key.KEY_COMMA, "<"),
+        osk.key.Key.sym(".", osk.key.KEY_DOT, ">"),
+        osk.key.Key.sym("/", osk.key.KEY_SLASH, "?"),
+        osk.key.Key.latch("⇧", osk.key.KEY_RIGHTSHIFT, 20),
+        osk.key.Key.wide_repeat("↑", osk.key.KEY_UP, 20),
+        osk.key.Key.wide_repeat("del", osk.key.KEY_DELETE, 20),
+    ]
+    let r4: Vec<osk.key.Key> = [
+        osk.key.Key.latch("ctrl", osk.key.KEY_LEFTCTRL, 25),
+        osk.key.Key.momentary("win", osk.key.KEY_LEFTMETA, 25),
+        osk.key.Key.momentary("alt", osk.key.KEY_LEFTALT, 25),
+        osk.key.Key.space(115),
+        osk.key.Key.momentary("alt", osk.key.KEY_RIGHTALT, 25),
+        osk.key.Key.latch("ctrl", osk.key.KEY_RIGHTCTRL, 25),
+        osk.key.Key.wide_repeat("←", osk.key.KEY_LEFT, 20),
+        osk.key.Key.wide_repeat("↓", osk.key.KEY_DOWN, 20),
+        osk.key.Key.wide_repeat("→", osk.key.KEY_RIGHT, 20),
+    ]
+    let out: Vec<Vec<osk.key.Key>> = [r0, r1, r2, r3, r4]
+    out
+}
+
+pub fn nav_keys() -> Vec<osk.key.Key> {
+    let out: Vec<osk.key.Key> = [
+        osk.key.Key.wide("prtsc", osk.key.KEY_SYSRQ, 20),
+        osk.key.Key.wide("home", osk.key.KEY_HOME, 20),
+        osk.key.Key.wide("end", osk.key.KEY_END, 20),
+        osk.key.Key.wide_repeat("pgup", osk.key.KEY_PAGEUP, 20),
+        osk.key.Key.wide_repeat("pgdn", osk.key.KEY_PAGEDOWN, 20),
+    ]
+    out
+}
+
+pub fn pad_keys() -> Vec<Vec<osk.key.Key>> {
+    let p0: Vec<osk.key.Key> = [osk.key.Key.inert(.None, 10), osk.key.Key.wide("del", osk.key.KEY_DELETE, 20), osk.key.Key.sym_wide("/", osk.key.KEY_KPSLASH, "/", 20), osk.key.Key.sym_wide("*", osk.key.KEY_KPASTERISK, "*", 20), osk.key.Key.wide_repeat("⌫", osk.key.KEY_BACKSPACE, 20)]
+    let p1: Vec<osk.key.Key> = [osk.key.Key.inert(.None, 10), osk.key.Key.sym("7", osk.key.KEY_7, "&"), osk.key.Key.sym("8", osk.key.KEY_8, "*"), osk.key.Key.sym("9", osk.key.KEY_9, "("), osk.key.Key.sym_wide("-", osk.key.KEY_KPMINUS, "-", 20)]
+    let p2: Vec<osk.key.Key> = [osk.key.Key.inert(.None, 10), osk.key.Key.sym("4", osk.key.KEY_4, "$"), osk.key.Key.sym("5", osk.key.KEY_5, "%"), osk.key.Key.sym("6", osk.key.KEY_6, "^"), osk.key.Key.sym_wide("+", osk.key.KEY_KPPLUS, "+", 20)]
+    let p3: Vec<osk.key.Key> = [osk.key.Key.inert(.None, 10), osk.key.Key.sym("1", osk.key.KEY_1, "!"), osk.key.Key.sym("2", osk.key.KEY_2, "@"), osk.key.Key.sym("3", osk.key.KEY_3, "#"), osk.key.Key.sym_wide("=", osk.key.KEY_KPEQUAL, "=", 20)]
+    let p4: Vec<osk.key.Key> = [osk.key.Key.inert(.None, 10), osk.key.Key.sym_wide("0", osk.key.KEY_0, ")", 40), osk.key.Key.sym_wide(".", osk.key.KEY_DOT, ">", 20), osk.key.Key.wide("↵", osk.key.KEY_KPENTER, 20)]
+    let out: Vec<Vec<osk.key.Key>> = [p0, p1, p2, p3, p4]
+    out
+}
+
+pub fn make_layout(compact: bool, numpad: bool) -> osk.key.Layout {
+    let main = main_rows()
+    let nav = nav_keys()
+    let pad = pad_keys()
+    let rows = Vec.with_capacity<osk.key.Row>(5)
+    for r in 0..5 {
+        let keys = Vec.with_capacity<osk.key.Key>(24)
+        for k in main[r] {
+            if !k.is_gap() || k.label.is_some() { keys.push(k.clone()) } else { keys.push(k.clone()) }
+        }
+        if !compact {
+            if r < nav.len() { keys.push(nav[r].clone()) }
+        }
+        if numpad {
+            if r < pad.len() {
+                for k in pad[r] { keys.push(k.clone()) }
+            }
+        }
+        rows.push(osk.key.Row.new(move keys))
+    }
+    let name = if compact && numpad { "65%+Num compact" }
+        else if compact { "65% compact" }
+        else if numpad { "65%+Num" }
+        else { "65%" }
+    osk.key.Layout.new(move name, move rows)
+}
+
+pub fn layout_65() -> osk.key.Layout { make_layout(false, false) }
+pub fn layout_numpad() -> osk.key.Layout { make_layout(false, true) }
+pub fn layout_compact() -> osk.key.Layout { make_layout(true, false) }
+pub fn layout_compact_numpad() -> osk.key.Layout { make_layout(true, true) }
+
+test "65 layout rows sum to 320" {
+    let l = layout_65()
+    assert l.nrows() == 5
+    assert l.rows[0].len() == 15
+    assert l.rows[4].len() == 10
+    for r in l.rows {
+        assert r.width() == 320
+    }
+    assert l.rows[4].keys[3].code_u16() == osk.key.KEY_SPACE
+    assert l.rows[4].keys[3].width == 115
+    assert l.rows[0].keys[13].width == 40
+    assert l.rows[2].keys[0].width == 35
+    assert l.rows[2].keys[12].width == 45
+}

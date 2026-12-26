@@ -1,0 +1,1294 @@
+namespace osk.dictate
+
+// Offline voice dictation: DSP helpers, WAV loader, Cohere Transcribe 2 Nano decode, PulseAudio capture.
+
+pub const TARGET_RATE: u64 = 16000
+pub const MODEL_FILE: str = "cohere-transcribe-2-nano-q4_k.gguf"
+pub const MODEL_URL: str = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q4_k.gguf"
+pub const SPEECH_CONTRAST: f32 = 6.0f32
+pub const DIGITAL_SILENCE_RMS: f32 = 0.0001f32
+pub const WAVE_WINDOW_MS: u64 = 30
+pub const TOKENS_PER_SEC: f32 = 6.0f32
+pub const SPEECH_RMS: f32 = 0.15f32
+pub const MAX_PEAK: f32 = 0.95f32
+
+pub fn model_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if osk.platform.env_var_compat("KURA_ASR_MODEL", "OSK_ASR_MODEL") is .Some(v) {
+        return v
+    }
+    let primary = std.path.join(osk.platform.models_dir(), MODEL_FILE)
+    let exists = try { std.sys.Fs.exists(primary)? } catch { std.sys.IoError { .. } => false }
+    if exists { return primary }
+    for ldir in osk.platform.legacy_models_dirs() {
+        let cand = std.path.join(ldir, MODEL_FILE)
+        if cand != primary {
+            let ok = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+            if ok { return cand }
+        }
+    }
+    primary
+}
+
+pub fn download_file(url: str, dest: str, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = try {
+        let parent = std.path.parent(dest)?
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    } catch {
+        std.NotFound { .. } => {}
+        std.sys.IoError { .. } => {}
+    }
+    let part = "${dest}.part"
+    let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
+    let args: Vec<str> = if quiet {
+        ["-L", "--fail", "--silent", "--show-error", "-o", part.clone(), url.clone()]
+    } else {
+        ["-L", "--fail", "--show-error", "--progress-bar", "-o", part.clone(), url.clone()]
+    }
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        stdout: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
+        stderr: if quiet { std.sys.Stream.Null } else { std.sys.Stream.Inherit },
+        timeout_ns: 0,
+    }
+    let ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if ok {
+        if std.os.target() is .Windows {
+            let _ = try { std.sys.Fs.remove(dest)? } catch { std.sys.IoError { .. } => {} }
+        }
+        let moved = try {
+            std.sys.Fs.rename(part, dest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if moved { return true }
+    }
+    let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
+    false
+}
+
+pub fn auto_download_enabled() -> bool needs { std.sys.Env } {
+    if osk.platform.env_var_compat("KURA_NO_AUTODOWNLOAD", "OSK_NO_AUTODOWNLOAD") == .Some("1") { return false }
+    if osk.platform.env_var_compat("KURA_ASR_MODEL", "OSK_ASR_MODEL").is_some() { return false }
+    true
+}
+
+// Thread-safe background download used inside worker_loop (uses Win32 URLDownloadToFileW
+// on Windows so no child console process is ever spawned).
+pub fn ensure_model_bg(path: str, allow_download: bool) -> bool needs { std.sys.Fs, osk.platform.Native } {
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if present { return true }
+    if !allow_download { return false }
+    if std.os.target() is .Windows {
+        let _ = try {
+            let parent = std.path.parent(path)?
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        } catch {
+            std.NotFound { .. } => {}
+            std.sys.IoError { .. } => {}
+        }
+        let part = "${path}.part"
+        let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
+        if osk.win32.download_url_to_file(MODEL_URL, part) {
+            let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+            let moved = try {
+                std.sys.Fs.rename(part, path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if moved { return true }
+        }
+        let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => {} }
+    }
+    false
+}
+
+pub fn ensure_model(path: str, quiet: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, osk.platform.Native } {
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if present { return true }
+    if !auto_download_enabled() { return false }
+    if std.os.target() is .Windows && quiet {
+        return ensure_model_bg(path, true)
+    }
+    download_file(MODEL_URL, path, quiet)
+}
+
+pub fn rms_energy(pcm: [f32]) -> f32 {
+    if pcm.len() == 0 { return 0.0f32 }
+    let sum: f64 = 0.0
+    for i in 0..pcm.len() {
+        let s = pcm[i].to_f64()
+        sum = sum + s * s
+    }
+    (sum / pcm.len().to_f64()).sqrt().to_f32()
+}
+
+pub fn normalize_level(rms: f32) -> f32 {
+    if rms <= 0.0f32 { return 0.0f32 }
+    let db = 20.0f32 * std.f32.log10(rms)
+    std.f32.clamp((db - (-55.0f32)) / ((-15.0f32) - (-55.0f32)), 0.0f32, 1.0f32)
+}
+
+pub fn auto_gain(mut levels: Vec<f32>, peak: f32) {
+    if peak < 0.2f32 { return }
+    let g = 0.9f32 / peak
+    let gain = if g > 2.5f32 { 2.5f32 } else { g }
+    if gain > 1.0f32 {
+        for i in 0..levels.len() {
+            let v = levels[i] * gain
+            levels[i] = if v > 1.0f32 { 1.0f32 } else { v }
+        }
+    }
+}
+
+pub fn tail_levels(samples: [f32], rate: u32, n: u64) -> Vec<f32> {
+    let raw_win = rate.to_u64() * WAVE_WINDOW_MS / 1000
+    let win = if raw_win < 1 { 1u64 } else { raw_win }
+    let len = samples.len()
+    let newest: u64 = if len % win != 0 {
+        len / win
+    } else if len / win > 0 {
+        len / win - 1
+    } else {
+        0
+    }
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let back = n - 1 - i
+        if back > newest || len == 0 {
+            out.push(0.0f32)
+        } else {
+            let start = (newest - back) * win
+            let end = if start + win < len { start + win } else { len }
+            if end <= start {
+                out.push(0.0f32)
+            } else {
+                out.push(normalize_level(rms_energy(samples[start..end])))
+            }
+        }
+    }
+    out
+}
+
+pub fn speech_contrast(pcm: [f32]) -> f32 {
+    let nwin = pcm.len() / 480
+    if nwin < 2 { return 0.0f32 }
+    let ws = Vec.with_capacity<f32>(nwin)
+    for i in 0..nwin {
+        ws.push(rms_energy(pcm[i * 480..(i + 1) * 480]))
+    }
+    ws.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let q = ws[nwin / 10]
+    let quiet = if q < 0.000001f32 { 0.000001f32 } else { q }
+    ws[nwin - 2] / quiet
+}
+
+pub fn speech_level(pcm: [f32], rms: f32) -> Vec<f32> {
+    let peak: f32 = 0.0f32
+    for i in 0..pcm.len() {
+        let av = if pcm[i] < 0.0f32 { -pcm[i] } else { pcm[i] }
+        if av > peak { peak = av }
+    }
+    let p_safe = if peak < 0.0000001f32 { 0.0000001f32 } else { peak }
+    let g1 = SPEECH_RMS / rms
+    let g2 = MAX_PEAK / p_safe
+    let g = if g1 < g2 { g1 } else { g2 }
+    let gain = if g < 1.0f32 { 1.0f32 } else { g }
+    let out = Vec.with_capacity<f32>(pcm.len())
+    for i in 0..pcm.len() {
+        out.push(pcm[i] * gain)
+    }
+    out
+}
+
+pub fn strip_sound_labels(text: str) -> str {
+    let raw = std.bytes.Bytes.with_capacity(text.len())
+    let close: u32 = 0
+    for c in text.chars() {
+        let cp: u32 = c
+        if close != 0 {
+            if cp == close { close = 0 }
+        } else if cp == '[' {
+            close = ']'
+        } else if cp == '(' {
+            close = ')'
+        } else if cp == '*' || cp == 0x266A { // '♪'
+            close = cp
+        } else {
+            let _ = raw.push_scalar(cp)
+        }
+    }
+    let clean = try { raw.into_str()? } catch { std.Malformed { .. } => "" }
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let in_word = false
+    let first = true
+    for c in clean.chars() {
+        let cp: u32 = c
+        let ws = cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'
+        if ws {
+            in_word = false
+        } else {
+            if !in_word && !first { out.push_byte(' ') }
+            let _ = out.push_scalar(cp)
+            in_word = true
+            first = false
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn mostly_latin(text: str) -> bool {
+    let latin: u64 = 0
+    let other: u64 = 0
+    for c in text.chars() {
+        let cp: u32 = c
+        if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0x24F) {
+            latin += 1
+        } else if cp >= 0x250 && !(cp >= 0x2000 && cp <= 0x206F) {
+            // Non-Latin script letter range (Cyrillic, CJK, Arabic, etc.), excluding general punctuation
+            other += 1
+        }
+    }
+    latin >= other * 4
+}
+
+pub fn wav_pcm16_mono(b: [u8]) -> Result<Vec<f32>, str> {
+    if b.len() < 12 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F'
+        || b[8] != 'W' || b[9] != 'A' || b[10] != 'V' || b[11] != 'E' {
+        return .Err("not a RIFF/WAVE file")
+    }
+    let i: u64 = 12
+    let fmt_ok = false
+    while i + 8 <= b.len() {
+        let is_fmt = b[i] == 'f' && b[i + 1] == 'm' && b[i + 2] == 't' && b[i + 3] == ' '
+        let is_data = b[i] == 'd' && b[i + 1] == 'a' && b[i + 2] == 't' && b[i + 3] == 'a'
+        let len = std.bytes.load_u32_le(b, i + 4).to_u64()
+        let body = i + 8
+        if is_fmt && body + 16 <= b.len() {
+            let format = std.bytes.load_u16_le(b, body)
+            let channels = std.bytes.load_u16_le(b, body + 2)
+            let rate = std.bytes.load_u32_le(b, body + 4)
+            let bits = std.bytes.load_u16_le(b, body + 14)
+            if format != 1 || channels != 1 || rate != 16000 || bits != 16 {
+                return .Err("need 16 kHz mono 16-bit PCM")
+            }
+            fmt_ok = true
+        } else if is_data {
+            if !fmt_ok { return .Err("data chunk before fmt chunk") }
+            let end = if body + len < b.len() { body + len } else { b.len() }
+            let samples = (end - body) / 2
+            let out = Vec.with_capacity<f32>(samples)
+            for s in 0..samples {
+                let v = std.bytes.load_i16_le(b, body + s * 2)
+                out.push(v.to_f32() / 32768.0f32)
+            }
+            return .Ok(out)
+        }
+        i = body + len + (len & 1)
+    }
+    .Err("no data chunk")
+}
+
+priv const PA_SAMPLE_FLOAT32LE: i32 = 5
+priv const PA_STREAM_RECORD: i32 = 2
+pub const REC_CHUNK: u64 = 480 // 30 ms @ 16 kHz
+
+@derive(Copy)
+pub struct AudioCapture {
+    pub pa: u64
+    pub win: osk.win32.WinAudioIn
+}
+
+pub fn AudioCapture.open(source: str) -> Option<AudioCapture> needs { osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        return match osk.win32.WinAudioIn.open(source) {
+            .Some(w) => .Some(AudioCapture { pa: 0, win: w })
+            .None => .None
+        }
+    }
+    if std.os.target() is .Linux {
+        let pa = pa_open_record(source)
+        if pa == 0 { return .None }
+        return .Some(AudioCapture { pa, win: osk.win32.WinAudioIn.none() })
+    }
+    .None
+}
+
+pub fn AudioCapture.read_chunk(mut me: AudioCapture, mut frame: [f32]) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if std.os.target() is .Windows {
+        return me.win.read_chunk(mut frame)
+    }
+    if std.os.target() is .Linux {
+        if me.pa == 0 { return false }
+        let err = osk.platform.IntSlot { val: 0 }
+        return osk.platform.Native.pa_simple_read(me.pa, mut frame, REC_CHUNK * 4, mut err) >= 0
+    }
+    false
+}
+
+pub fn AudioCapture.close(mut me: AudioCapture) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        me.win.close()
+    } else if std.os.target() is .Linux {
+        if me.pa != 0 {
+            osk.platform.Native.pa_simple_free(me.pa)
+            me.pa = 0
+        }
+    }
+}
+
+pub fn pa_open_record(source: str) -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let ss = osk.platform.PaSampleSpec {
+        format: PA_SAMPLE_FLOAT32LE,
+        rate: TARGET_RATE.to_u32(),
+        channels: 1,
+    }
+    let attr = osk.platform.PaBufferAttr {
+        maxlength: 0xFFFFFFFFu32,
+        tlength: 0xFFFFFFFFu32,
+        prebuf: 0xFFFFFFFFu32,
+        minreq: 0xFFFFFFFFu32,
+        fragsize: (REC_CHUNK * 4).to_u32(),
+    }
+    let err = osk.platform.IntSlot { val: 0 }
+    if !source.is_empty() {
+        return provide { std.mem.Arena } {
+            try {
+                let dev = std.ffi.CStr.from_str(source)?
+                osk.platform.Native.pa_simple_new_device(0, c"kura", PA_STREAM_RECORD, dev, c"dictation", ss, 0, attr, mut err)
+            } catch { std.Malformed { .. } => 0u64 }
+        }
+    }
+    osk.platform.Native.pa_simple_new(0, c"kura", PA_STREAM_RECORD, 0, c"dictation", ss, 0, attr, mut err)
+}
+
+priv fn db(level: f32) -> i32 {
+    if level < 0.000001f32 { return -120 }
+    (20.0f32 * std.f32.log10(level)).round().to_i32()
+}
+
+// No PCM is retained beyond the current frame. The percentiles estimate the
+// quiet floor and speech level if the speaker pauses during the measurement.
+pub fn calibrate(source: str) -> Result<str, str> needs { osk.platform.Native, std.Unsafe } {
+    let cap = match AudioCapture.open(source) {
+        .Some(c) => c
+        .None => return .Err("Microphone unavailable")
+    }
+    defer { cap.close() }
+    let levels = Vec.with_capacity<f32>(160)
+    let peak = 0.0f32
+    let frame = [0.0f32; 480]
+    for _ in 0..160u64 {
+        if !cap.read_chunk(mut frame) { return .Err("Capture failed") }
+        levels.push(rms_energy(frame))
+        for i in 0..REC_CHUNK {
+            if frame[i].abs() > peak { peak = frame[i].abs() }
+        }
+    }
+    levels.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let low = db(levels[16])
+    let high = db(levels[144])
+    let advice = if peak >= 0.99f32 { "Reduce input gain" }
+        else if high < -52 { "Raise input gain or move closer" }
+        else if high - low < 8 { "Check background noise and include a pause" }
+        else { "Good level separation" }
+    .Ok("Floor $low dBFS | Speech $high dBFS | Peak ${db(peak)} dBFS | $advice")
+}
+
+pub fn compute_live_levels(pcm: [f32]) -> [f32; 32] {
+    let hist = tail_levels(pcm, TARGET_RATE.to_u32(), 100)
+    let peak: f32 = 0.0f32
+    for v in hist {
+        if v > peak { peak = v }
+    }
+    auto_gain(mut hist, peak)
+    let out = [0.0f32; 32]
+    let start = hist.len() - 32
+    for i in 0..32u64 {
+        out[i] = hist[start + i]
+    }
+    out
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_word_char(b: u8) -> bool {
+    is_ascii_letter(b) || (b >= '0' && b <= '9') || b == '\'' || b == '-'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv struct FillerTok {
+    pub raw: str
+    pub core: str
+    pub trail: str
+    pub starts_upper: bool
+}
+
+priv fn parse_filler_tok(tok: str) -> FillerTok {
+    let bs: [u8] = tok
+    let n = bs.len()
+    let s: u64 = 0
+    while s < n && !is_ascii_word_char(bs[s]) && bs[s] < 128 { s += 1 }
+    let e = n
+    while e > s && !is_ascii_word_char(bs[e - 1]) && bs[e - 1] < 128 { e -= 1 }
+    // Trim leading/trailing hyphens or apostrophes from core
+    let cs = s
+    let ce = e
+    while cs < ce && (bs[cs] == '-' || bs[cs] == '\'') { cs += 1 }
+    while ce > cs && (bs[ce - 1] == '-' || bs[ce - 1] == '\'') { ce -= 1 }
+    let core_b = std.bytes.Bytes.with_capacity(ce - cs)
+    for i in cs..ce { core_b.push_byte(ascii_lower_byte(bs[i])) }
+    let core = try { core_b.into_str()? } catch { std.Malformed { .. } => "" }
+    let trail = if ce < n { tok[ce..].clone() } else { "" }
+    let starts_upper = cs < ce && bs[cs] >= 'A' && bs[cs] <= 'Z'
+    FillerTok { raw: tok.clone(), core, trail, starts_upper }
+}
+
+priv fn is_hesitation_word(core: str) -> bool {
+    core == "um" || core == "umm" || core == "ummm"
+        || core == "uh" || core == "uhh" || core == "uhhh"
+        || core == "uhm" || core == "uhmm"
+        || core == "er" || core == "err" || core == "erm" || core == "ermm"
+        || core == "ah" || core == "ahh" || core == "ahhh"
+        || core == "eh"
+        || core == "hm" || core == "hmm" || core == "hmmm"
+        || core == "mm" || core == "mmm" || core == "mhm"
+        || core == "uh-huh" || core == "mm-hmm"
+}
+
+priv fn is_stutter_dup_word(core: str) -> bool {
+    core == "the" || core == "a" || core == "an" || core == "i"
+        || core == "to" || core == "and" || core == "but" || core == "we"
+        || core == "it" || core == "in" || core == "on" || core == "of"
+        || core == "is" || core == "was" || core == "or" || core == "so"
+}
+
+priv fn has_clause_break(trail: str) -> bool {
+    let bs: [u8] = trail
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == ',' || c == '.' || c == '?' || c == '!' || c == ';' || c == ':' || c == '-' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn terminal_punct_byte(trail: str) -> u8 {
+    let bs: [u8] = trail
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == '.' || c == '?' || c == '!' { return c }
+    }
+    0
+}
+
+priv fn has_comma_byte(trail: str) -> bool {
+    let bs: [u8] = trail
+    for i in 0..bs.len() {
+        if bs[i] == ',' { return true }
+    }
+    false
+}
+
+pub fn capitalize_first_ascii(word: str) -> str {
+    let bs: [u8] = word
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let done = false
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 128 {
+            if !done && is_ascii_letter(b) {
+                out.push_byte(ascii_upper_byte(b))
+                done = true
+            } else {
+                out.push_byte(b)
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(word, i)
+            let cp: u32 = dec.c
+            // Skip leading Unicode punctuation/space (smart quotes, dashes,
+            // ellipsis, NBSP), but do not walk past a non-ASCII letter.
+            if !done && cp != 0x00A0 && !(cp >= 0x2000 && cp <= 0x206F) {
+                out.push_bytes(bs[i..bs.len()])
+                i = bs.len()
+            } else {
+                out.push_bytes(bs[i..i + dec.len])
+                i += dec.len
+            }
+        }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => word.clone() }
+}
+
+priv fn strip_trailing_comma(word: str) -> str {
+    let bs: [u8] = word
+    let n = bs.len()
+    if n > 0 && (bs[n - 1] == ',' || bs[n - 1] == ';') {
+        return word[..(n - 1)].clone()
+    }
+    word.clone()
+}
+
+priv fn replace_trailing_punct(word: str, term: u8) -> str {
+    let bs: [u8] = word
+    let n = bs.len()
+    let end = n
+    while end > 0 && (bs[end - 1] == ',' || bs[end - 1] == ';' || bs[end - 1] == ':' || bs[end - 1] == '-') {
+        end -= 1
+    }
+    if end > 0 && (bs[end - 1] == '.' || bs[end - 1] == '?' || bs[end - 1] == '!') {
+        return word[..end].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 1)
+    if end > 0 { out.push_bytes(bs[0..end]) }
+    out.push_byte(term)
+    try { out.into_str()? } catch { std.Malformed { .. } => word.clone() }
+}
+
+// Deterministically remove spoken hesitation fillers ("um", "uh", "erm", "hmm", etc.),
+// parenthetical discourse fillers ("you know,", "I mean,", ", like,"), and accidental
+// function-word stutters ("the the") while repairing capitalization and punctuation.
+pub fn strip_filler_words(text: str) -> str {
+    let words = Vec.new<FillerTok>()
+    let bs: [u8] = text
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && bs[i] != ' ' && bs[i] != '\t' && bs[i] != '\n' && bs[i] != '\r' { i += 1 }
+        words.push(parse_filler_tok(text[start..i].clone()))
+    }
+    if words.len() == 0 { return "" }
+
+    let out = Vec.with_capacity<str>(words.len())
+    let out_cores = Vec.with_capacity<str>(words.len())
+    let out_trails = Vec.with_capacity<str>(words.len())
+    let cap_next = false
+    let prev_removed = false
+    let idx: u64 = 0
+    let nw = words.len()
+
+    while idx < nw {
+        let w = words[idx]
+        let at_clause_start = out.len() == 0 || prev_removed || has_clause_break(out_trails[out_trails.len() - 1])
+        let remove_len: u64 = 0
+
+        if is_hesitation_word(w.core) {
+            remove_len = 1
+        } else if at_clause_start && w.core == "you" && w.trail.is_empty() && idx + 1 < nw && words[idx + 1].core == "know" {
+            let t2 = words[idx + 1].trail
+            let is_q = terminal_punct_byte(t2) == '?'
+            if !is_q && (has_comma_byte(t2) || terminal_punct_byte(t2) != 0 || (idx + 2 == nw && out.len() > 0)) {
+                remove_len = 2
+            }
+        } else if at_clause_start && w.core == "i" && w.trail.is_empty() && idx + 1 < nw && words[idx + 1].core == "mean" {
+            if has_comma_byte(words[idx + 1].trail) {
+                remove_len = 2
+            }
+        } else if at_clause_start && w.core == "like" && has_comma_byte(w.trail) {
+            remove_len = 1
+        } else if out.len() > 0 && out_trails[out_trails.len() - 1].is_empty() && is_stutter_dup_word(w.core) && out_cores[out_cores.len() - 1] == w.core {
+            // Collapse stutter duplicate ("the the" -> "the") keeping any punctuation on the second token
+            if !w.trail.is_empty() {
+                let last_i = out.len() - 1
+                let merged = out[last_i].clone()
+                merged.push(w.trail)
+                out[last_i] = merged
+                out_trails[last_i] = w.trail.clone()
+            }
+            idx += 1
+            continue
+        }
+
+        if remove_len > 0 {
+            let last_tok = words[idx + remove_len - 1]
+            let prev_ended_sent = out.len() > 0 && terminal_punct_byte(out_trails[out_trails.len() - 1]) != 0
+            if (out.len() == 0 && w.starts_upper) || prev_ended_sent || (w.starts_upper && w.core != "i") {
+                cap_next = true
+            }
+            let term = terminal_punct_byte(last_tok.trail)
+            if term != 0 {
+                if out.len() > 0 {
+                    let li = out.len() - 1
+                    out[li] = replace_trailing_punct(out[li], term)
+                    out_trails[li] = last_tok.trail.clone()
+                }
+                cap_next = true
+            } else if has_comma_byte(last_tok.trail) && out.len() > 0 && has_comma_byte(out_trails[out_trails.len() - 1]) {
+                // Remove matching opening comma from parenthetical filler ("I, um, think" -> "I think")
+                let li = out.len() - 1
+                out[li] = strip_trailing_comma(out[li])
+                out_trails[li] = ""
+            }
+            prev_removed = true
+            idx += remove_len
+            continue
+        }
+
+        let emitted = if cap_next {
+            cap_next = false
+            capitalize_first_ascii(w.raw)
+        } else {
+            w.raw.clone()
+        }
+        out.push(move emitted)
+        out_cores.push(w.core.clone())
+        out_trails.push(w.trail.clone())
+        prev_removed = false
+        idx += 1
+    }
+
+    if out.len() == 0 { return "" }
+    let res = std.bytes.Bytes.with_capacity(text.len())
+    for j in 0..out.len() {
+        if j > 0 { res.push_byte(' ') }
+        res.push_str(out[j])
+    }
+    try { res.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn postprocess_raw_opts(raw: str, remove_fillers: bool) -> str {
+    let spoken = strip_sound_labels(raw)
+    if spoken.is_empty() || !mostly_latin(spoken) { return "" }
+    if remove_fillers {
+        return strip_filler_words(spoken)
+    }
+    spoken
+}
+
+pub fn postprocess_raw(raw: str) -> str {
+    postprocess_raw_opts(raw, true)
+}
+
+pub fn transcribe_with_model_opts(model: view osk.infer_cohere.CohereModel, pcm16k: [f32], remove_fillers: bool) -> str needs { std.tasks.Tasks } {
+    if pcm16k.len() == 0 { return "" }
+    let rms = rms_energy(pcm16k)
+    if rms < DIGITAL_SILENCE_RMS { return "" }
+    let contrast = speech_contrast(pcm16k)
+    if contrast < SPEECH_CONTRAST { return "" }
+    let leveled = speech_level(pcm16k, rms)
+    let secs = pcm16k.len().to_f32() / 16000.0f32
+    let cap = (std.f32.ceil(secs * TOKENS_PER_SEC).to_u64() + 24)
+    let raw = model.transcribe(leveled.view_of(), cap, remove_fillers)
+    postprocess_raw_opts(raw, remove_fillers)
+}
+
+pub fn transcribe_with_model(model: view osk.infer_cohere.CohereModel, pcm16k: [f32]) -> str needs { std.tasks.Tasks } {
+    transcribe_with_model_opts(model, pcm16k, true)
+}
+
+pub fn transcribe_with_path_opts(pcm16k: [f32], mp: str, remove_fillers: bool) -> Result<str, str> needs { std.os.Libc, std.tasks.Tasks } {
+    if pcm16k.len() == 0 { return .Ok("") }
+    let rms = rms_energy(pcm16k)
+    if rms < DIGITAL_SILENCE_RMS { return .Ok("") }
+    let contrast = speech_contrast(pcm16k)
+    if contrast < SPEECH_CONTRAST { return .Ok("") }
+    let model = match osk.infer_cohere.load_cohere(mp) {
+        .Ok(m) => m
+        .Err(e) => return .Err("Cohere Transcribe 2 Nano not available at $mp ($e)")
+    }
+    defer { osk.infer_cohere.CohereModel.close(move model) }
+    .Ok(transcribe_with_model_opts(model, pcm16k, remove_fillers))
+}
+
+pub fn transcribe_with_path(pcm16k: [f32], mp: str) -> Result<str, str> needs { std.os.Libc, std.tasks.Tasks } {
+    transcribe_with_path_opts(pcm16k, mp, true)
+}
+
+pub fn transcribe(pcm16k: [f32]) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    transcribe_with_path_opts(pcm16k, model_path(), true)
+}
+
+pub fn transcribe_file_profiled_opts(path: str, remove_fillers: bool) -> Result<(u64, u64, str, osk.infer_cohere.TranscribeProfile), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read $path") }
+    let pcm = match wav_pcm16_mono(bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let mp = model_path()
+    let _ = ensure_model(mp, false)
+    let t0 = osk.platform.now_ms()
+    let model = match osk.infer_cohere.load_cohere(mp) {
+        .Ok(m) => m
+        .Err(e) => return .Err("Cohere Transcribe 2 Nano not available at $mp ($e)")
+    }
+    let t_loaded = osk.platform.now_ms()
+    let load_ms = if t_loaded >= t0 { t_loaded - t0 } else { 0u64 }
+    defer { osk.infer_cohere.CohereModel.close(move model) }
+    let t1 = osk.platform.now_ms()
+    let prof = osk.infer_cohere.TranscribeProfile.empty()
+    let text = if pcm.len() == 0 {
+        ""
+    } else {
+        let rms = rms_energy(pcm.view_of())
+        if rms < DIGITAL_SILENCE_RMS {
+            ""
+        } else if speech_contrast(pcm.view_of()) < SPEECH_CONTRAST {
+            ""
+        } else {
+            let leveled = speech_level(pcm.view_of(), rms)
+            let secs = pcm.len().to_f32() / 16000.0f32
+            let cap = (std.f32.ceil(secs * TOKENS_PER_SEC).to_u64() + 24)
+            let raw = model.transcribe_profiled(leveled.view_of(), cap, remove_fillers, mut prof)
+            postprocess_raw_opts(raw, remove_fillers)
+        }
+    }
+    let t_done = osk.platform.now_ms()
+    .Ok((load_ms, if t_done >= t1 { t_done - t1 } else { 0u64 }, text, prof))
+}
+
+pub fn transcribe_file_profiled(path: str) -> Result<(u64, u64, str, osk.infer_cohere.TranscribeProfile), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native } {
+    transcribe_file_profiled_opts(path, true)
+}
+
+pub fn record_and_transcribe_opts(secs: u64, remove_fillers: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native, std.Unsafe } {
+    let opts = osk.voice_text.load("")
+    let mp = model_path()
+    let _ = ensure_model(mp, false)
+    let cap = match AudioCapture.open(opts.source) {
+        .Some(c) => c
+        .None => return .Err("failed to open microphone")
+    }
+    defer { cap.close() }
+    let target_samples = secs * TARGET_RATE
+    let pcm = Vec.with_capacity<f32>(target_samples + REC_CHUNK)
+    let chunk = [0.0f32; 480]
+    while pcm.len() < target_samples {
+        if !cap.read_chunk(mut chunk) {
+            return .Err("capture failed")
+        }
+        for i in 0..REC_CHUNK { pcm.push(chunk[i]) }
+    }
+    transcribe_with_path_opts(pcm.view_of(), mp, remove_fillers)
+}
+
+pub fn record_and_transcribe(secs: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native, std.Unsafe } {
+    record_and_transcribe_opts(secs, true)
+}
+
+priv fn lowercase_sentence_start_if_plain(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len()
+    let first: u64 = 0
+    while first < n && !is_ascii_letter(bs[first]) {
+        // Don't touch if preceded by sentence punctuation or non-ASCII
+        if bs[first] >= 128 || bs[first] == '.' || bs[first] == '!' || bs[first] == '?' {
+            return text.clone()
+        }
+        first += 1
+    }
+    if first >= n || !(bs[first] >= 'A' && bs[first] <= 'Z') {
+        return text.clone()
+    }
+    let end = first + 1
+    while end < n && (is_ascii_letter(bs[end]) || bs[end] == '\'') {
+        // Keep acronyms (HUD, API) and CamelCase (Quickshell) intact
+        if bs[end] >= 'A' && bs[end] <= 'Z' { return text.clone() }
+        end += 1
+    }
+    // Keep standalone "I" and contractions ("I'm", "I've", "I'll", "I'd")
+    if bs[first] == 'I' && (end == first + 1 || bs[first + 1] == '\'') {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first > 0 { out.push_bytes(bs[0..first]) }
+    out.push_byte(ascii_lower_byte(bs[first]))
+    if first + 1 < n { out.push_bytes(bs[(first + 1)..n]) }
+    try { out.into_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn ends_with_sentence_stop(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    if t.ends_with("...") || t.ends_with("\u{2026}") { return false }
+    t.ends_with(".") || t.ends_with("!") || t.ends_with("?")
+}
+
+priv fn starts_with_attach_punct(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.len() == 0 { return false }
+    let c = bs[0]
+    c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':'
+}
+
+pub fn postprocess_stream_delta_ctx(
+    delta: str,
+    remove_fillers: bool,
+    first_chunk: bool,
+    expect_sentence_start: bool,
+    after_seal: bool,
+) -> str {
+    if delta.is_empty() { return "" }
+    let leading_space = !first_chunk && delta.starts_with(" ")
+    let clean = postprocess_raw_opts(delta, remove_fillers)
+    if clean.is_empty() { return "" }
+    let attach = starts_with_attach_punct(clean)
+    let final_clean = if first_chunk || (expect_sentence_start && !attach) {
+        capitalize_first_ascii(clean)
+    } else if after_seal && !expect_sentence_start && !attach {
+        lowercase_sentence_start_if_plain(clean)
+    } else {
+        clean
+    }
+    if leading_space && !attach { " $final_clean" } else { final_clean }
+}
+
+pub fn postprocess_stream_delta_opts(delta: str, remove_fillers: bool, first_chunk: bool) -> str {
+    postprocess_stream_delta_ctx(delta, remove_fillers, first_chunk, first_chunk, false)
+}
+
+pub fn postprocess_stream_delta(delta: str) -> str {
+    postprocess_stream_delta_opts(delta, true, false)
+}
+
+pub fn stream_file_demo_opts(path: str, step_ms: u64, remove_fillers: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read $path") }
+    let pcm = match wav_pcm16_mono(bytes.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let mp = model_path()
+    let _ = ensure_model(mp, false)
+    let t0 = osk.platform.now_ms()
+    let model = match osk.infer_cohere.load_cohere(mp) {
+        .Ok(m) => m
+        .Err(e) => return .Err("Cohere Transcribe 2 Nano not available at $mp ($e)")
+    }
+    let t_loaded = osk.platform.now_ms()
+    let load_ms = if t_loaded >= t0 { t_loaded - t0 } else { 0u64 }
+    defer { osk.infer_cohere.CohereModel.close(move model) }
+
+    let cfg = osk.infer_cohere.StreamConfig.default()
+    cfg.clean = remove_fillers
+    if step_ms >= 160 { cfg.step_ms = step_ms; cfg.min_audio_ms = step_ms }
+    let st = osk.infer_cohere.CohereStream.new(cfg)
+
+    let total_ticks: u64 = 0
+    let total_tick_ms: u64 = 0
+    let max_tick_ms: u64 = 0
+    let first_delta_audio_ms: u64 = 0
+    let emitted_any = false
+    let expect_sent_start = true
+    let after_seal = false
+    let pos: u64 = 0
+    let pcm_v = pcm.view_of()
+    while pos < pcm_v.len() {
+        let end = if pos + REC_CHUNK < pcm_v.len() { pos + REC_CHUNK } else { pcm_v.len() }
+        let upd = st.push_audio(model, pcm_v[pos..end])
+        pos = end
+        if upd.has_update {
+            total_ticks += 1
+            total_tick_ms += upd.tick_ms
+            if upd.tick_ms > max_tick_ms { max_tick_ms = upd.tick_ms }
+            let audio_ms = pos / 16
+            let shown_delta = postprocess_stream_delta_ctx(upd.delta, remove_fillers, !emitted_any, expect_sent_start, after_seal)
+            if !shown_delta.is_empty() {
+                if first_delta_audio_ms == 0 { first_delta_audio_ms = audio_ms }
+                emitted_any = true
+                expect_sent_start = ends_with_sentence_stop(shown_delta)
+                after_seal = false
+            }
+            if upd.sealed_segment { after_seal = true }
+            let seal_tag = if upd.sealed_segment { " [SEAL]" } else { "" }
+            let line = "[t=${audio_ms}ms | tick=${upd.tick_ms}ms${seal_tag}] +\"$shown_delta\" | partial=\"${upd.partial}\"\n"
+            let _ = try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    let fin = st.finish(model)
+    if !emitted_any && !fin.delta.is_empty() { first_delta_audio_ms = pcm_v.len() / 16 }
+    let final_clean = postprocess_raw_opts(fin.committed, remove_fillers)
+    let avg_ms = if total_ticks > 0 { total_tick_ms / total_ticks } else { 0u64 }
+    let audio_tot_ms = pcm_v.len() / 16
+    let summary = "load ${load_ms} ms | audio ${audio_tot_ms} ms | ${total_ticks} ticks (avg ${avg_ms} ms, max ${max_tick_ms} ms) | finish ${fin.tick_ms} ms | first-commit @${first_delta_audio_ms}ms\nfinal: $final_clean"
+    .Ok(summary)
+}
+
+pub fn stream_file_demo(path: str, step_ms: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, osk.platform.Native } {
+    stream_file_demo_opts(path, step_ms, true)
+}
+
+// =========================================================================
+// Structured-concurrency dictation actor (pure Blood, zero C threads)
+// =========================================================================
+
+pub enum DictCmd {
+    Preload { path: str, auto_download: bool }
+    StartRecord { model_path: str, auto_download: bool, streaming: bool, remove_fillers: bool, draft: osk.voice_text.Draft }
+    Shutdown
+}
+
+pub fn preview_tail(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let start = text.len() - limit
+    while start < text.len() && !text.is_char_boundary(start) { start += 1 }
+    let tail = text[start..].clone()
+    if tail.starts_with("…") { tail } else { "…$tail" }
+}
+
+// Pango treats line breaks as multiple rows. Keep preview text on one row
+// without changing the line breaks in the actual draft.
+pub fn preview_line(text: str, limit: u64) -> str {
+    let raw = preview_tail(text, limit)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.chars() {
+        let cp: u32 = c
+        if cp == '\n' || cp == '\r' || cp == '\t' { out.push_byte(' ') }
+        else { let _ = out.push_scalar(cp) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "voice preview respects UTF-8 and draft line breaks" {
+    assert preview_line("Café\nline", 6) == "… line"
+    assert preview_line("Café\nline", 20) == "Café line"
+}
+
+pub enum DictEvent {
+    ModelReady { ok: bool, load_ms: u64 }
+    Started { ok: bool }
+    Processing
+    Preview { committed: str, partial: str, recognized: bool }
+    Delta { text: str }
+    Finalizing
+    Done { ok: bool, text: str }
+}
+
+@derive(Copy)
+pub struct WakeHandle {
+    pub fd: i32
+    pub win: u64
+}
+
+pub fn WakeHandle.none() -> WakeHandle {
+    WakeHandle { fd: -1, win: 0 }
+}
+
+pub fn wake_notify(wake: WakeHandle) needs { osk.platform.Native } {
+    if std.os.target() is .Windows {
+        osk.win32.wake_signal(wake.win)
+    } else {
+        osk.voice.wake_signal(wake.fd)
+    }
+}
+
+priv fn publish(events: view std.sync.Channel<DictEvent>, move ev: DictEvent, wake: WakeHandle) needs { osk.platform.Native } {
+    let _ = events.send(move ev)
+    wake_notify(wake)
+}
+
+// Only this task owns the microphone capture handle. Stop/cancel ends capture
+// immediately, then the consumer drains the bounded queue before finishing.
+priv fn capture(
+    cap: AudioCapture,
+    audio: view std.sync.Channel<[f32; 480]>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+    meter: view std.sync.Shared<std.sync.Mutex<osk.voice.OscState>>,
+) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let c = cap
+    defer {
+        c.close()
+        audio.close()
+    }
+    while !(stop.with { a => a.load(.Acquire) }) && !(cancel.with { a => a.load(.Acquire) }) {
+        let frame = [0.0f32; 480]
+        if !c.read_chunk(mut frame) { return false }
+        std.sync.Shared.with_mutex(meter) { mut st => osk.voice.update_osc_from_chunk(mut st, frame) }
+        // Overrun cannot be allowed to silently truncate the recording.
+        if audio.try_send(frame) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn clear_model_cache(mut cache: Vec<osk.infer_cohere.CohereModel>) {
+    while cache.len() > 0 {
+        let _ = try {
+            let m = cache.pop()?
+            osk.infer_cohere.CohereModel.close(move m)
+        } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn close_model_cache(move cache: Vec<osk.infer_cohere.CohereModel>) {
+    for m in move cache {
+        osk.infer_cohere.CohereModel.close(move m)
+    }
+}
+
+pub fn worker_loop(
+    cmd_ch: view std.sync.Channel<DictCmd>,
+    evt_ch: view std.sync.Channel<DictEvent>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    cancel_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    abort_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    meter: view std.sync.Shared<std.sync.Mutex<osk.voice.OscState>>,
+    wake: WakeHandle,
+) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, osk.platform.Native, std.Unsafe } {
+    let cache = Vec.new<osk.infer_cohere.CohereModel>()
+    let cached_path = ""
+    defer { close_model_cache(move cache) }
+    loop {
+        let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let streaming = false
+        let remove_fillers = false
+        let auto_dl = false
+        let draft = osk.voice_text.parse("", "")
+        let preload = false
+        let path = match cmd {
+            .Shutdown => break
+            .Preload { path, auto_download } => { preload = true; auto_dl = auto_download; path }
+            .StartRecord { model_path, auto_download, streaming: live, remove_fillers: clean, draft: options } => {
+                draft = move options
+                auto_dl = auto_download
+                streaming = live
+                remove_fillers = clean
+                model_path
+            }
+        }
+        let start = std.perf.now_ns()
+        if cache.len() == 0 || cached_path != path {
+            if ensure_model_bg(path, auto_dl) {
+                if osk.infer_cohere.load_cohere(path) is .Ok(m) {
+                    clear_model_cache(mut cache)
+                    cache.push(move m)
+                    cached_path = path.clone()
+                }
+            }
+        }
+        let ready = cache.len() > 0 && cached_path == path
+        if preload {
+            publish(evt_ch, .ModelReady { ok: ready, load_ms: (std.perf.now_ns() - start) / 1000000 }, wake)
+            continue
+        }
+        if !ready {
+            publish(evt_ch, .Done { ok: false, text: "" }, wake)
+            continue
+        }
+        std.sync.Shared.with_mutex(meter) { mut st => st = osk.voice.OscState.empty() }
+        let scfg = osk.infer_cohere.StreamConfig.default()
+        scfg.clean = remove_fillers && draft.mode != "verbatim" && draft.mode != "code" && !draft.commands
+        scfg.revise = draft.buffered
+        // Commands require segmentation even when live insertion is disabled.
+        streaming = streaming || draft.buffered || draft.hints.len() > 0
+        let stream = osk.infer_cohere.CohereStream.new(scfg)
+        for hint in draft.hints { stream.add_hint(cache[0], hint) }
+        let cap = match AudioCapture.open(draft.source) {
+            .Some(c) => {
+                publish(evt_ch, .Started { ok: true }, wake)
+                c
+            }
+            .None => {
+                publish(evt_ch, .Started { ok: false }, wake)
+                continue
+            }
+        }
+        let pcm = Vec.new<f32>()
+        let emitted = false
+        let expect_sent_start = true
+        let after_seal = false
+        let phrase_buf = ""
+        let audio = std.sync.Channel.new<[f32; 480]>(256)
+        defer { std.sync.Channel.release(move audio) }
+        let ok = false
+        scope {
+            let reader = fork { capture(cap, audio, stop_flag, cancel_flag, meter) }
+            loop {
+                let chunk = try { audio.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                let aborted = abort_flag.with { a => a.load(.Acquire) }
+                let cancelled = cancel_flag.with { a => a.load(.Acquire) }
+                if aborted || cancelled { continue }
+                if streaming {
+                    if stream.prepare_tick(chunk) is .Some(tick) {
+                        if !tick.cached { publish(evt_ch, .Processing, wake) }
+                        let upd = stream.decode_tick(cache[0], tick)
+                        let recognized = !upd.partial.is_empty() || !upd.delta.is_empty()
+                        if draft.buffered {
+                            let partial = upd.partial
+                            let prefix = upd.committed
+                            if upd.sealed_segment {
+                                if !prefix.is_empty() {
+                                    if !phrase_buf.is_empty() { phrase_buf.push(" ") }
+                                    phrase_buf.push(prefix)
+                                }
+                                stream.finalized_text = ""
+                                stream.emitted_committed = ""
+                                prefix = ""
+                                if upd.pause_sealed && !phrase_buf.is_empty() {
+                                    draft.accept(phrase_buf, remove_fillers)
+                                    phrase_buf = ""
+                                }
+                            }
+                            if draft.paused {
+                                publish(evt_ch, .Preview { committed: "Paused", partial: "", recognized: false }, wake)
+                            } else {
+                                let tail = preview_tail(draft.text, 64)
+                                let cur = if phrase_buf.is_empty() { prefix } else if prefix.is_empty() { phrase_buf.clone() } else { "$phrase_buf $prefix" }
+                                let preview = "$tail $cur"
+                                publish(evt_ch, .Preview { committed: preview.trim().clone(), partial, recognized }, wake)
+                            }
+                        } else {
+                            let text = postprocess_stream_delta_ctx(upd.delta, remove_fillers, !emitted, expect_sent_start, after_seal)
+                            if !text.is_empty() {
+                                emitted = true
+                                expect_sent_start = ends_with_sentence_stop(text)
+                                after_seal = false
+                                publish(evt_ch, .Delta { text }, wake)
+                            }
+                            publish(evt_ch, .Preview { committed: upd.committed, partial: upd.partial, recognized }, wake)
+                            if upd.sealed_segment {
+                                after_seal = true
+                                stream.finalized_text = preview_tail(stream.finalized_text, 64)
+                                stream.emitted_committed = stream.finalized_text.clone()
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..REC_CHUNK { pcm.push(chunk[i]) }
+                }
+            }
+            ok = std.tasks.Task.join_ok(move reader)
+        }
+        let aborted = abort_flag.with { a => a.load(.Acquire) }
+        if aborted { break }
+        let cancelled = cancel_flag.with { a => a.load(.Acquire) }
+        if cancelled {
+            publish(evt_ch, .Done { ok: true, text: "" }, wake)
+            continue
+        }
+        publish(evt_ch, .Finalizing, wake)
+        let text = if !ok { "" } else if streaming {
+            let fin = stream.finish(cache[0])
+            if draft.buffered {
+                if !fin.committed.is_empty() {
+                    if !phrase_buf.is_empty() { phrase_buf.push(" ") }
+                    phrase_buf.push(fin.committed)
+                }
+                if !phrase_buf.is_empty() {
+                    draft.accept(phrase_buf, remove_fillers)
+                }
+                draft.text
+            } else { postprocess_stream_delta_ctx(fin.delta, remove_fillers, !emitted, expect_sent_start, after_seal) }
+        } else {
+            transcribe_with_model_opts(cache[0], pcm.view_of(), remove_fillers)
+        }
+        publish(evt_ch, .Done { ok, text }, wake)
+    }
+}
+
+test "dictate worker actor lifecycle" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, osk.platform.Native, std.Unsafe } {
+        let cmd_ch = std.sync.Channel.unbounded<DictCmd>()
+        let evt_ch = std.sync.Channel.unbounded<DictEvent>()
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let cancel_flag = std.sync.Shared.new_atomic<bool>(false)
+        let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+        let levels_mu = std.sync.Shared.new_mutex<osk.voice.OscState>(osk.voice.OscState.empty())
+        scope {
+            let w = fork {
+                worker_loop(cmd_ch, evt_ch, stop_flag, cancel_flag, abort_flag, levels_mu, WakeHandle.none())
+            }
+            let _ = cmd_ch.send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move evt_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+        std.sync.Shared.release_atomic(move cancel_flag)
+        std.sync.Shared.release_atomic(move abort_flag)
+        std.sync.Shared.release_mutex(move levels_mu)
+    }
+}
+
+test "dictate dsp helpers and sound label filtering" {
+    assert strip_sound_labels("(claps)") == ""
+    assert strip_sound_labels("[BLANK_AUDIO]") == ""
+    assert strip_sound_labels("Hello (laughs) there *sighs*") == "Hello there"
+    assert strip_sound_labels(" And so, my fellow Americans. ") == "And so, my fellow Americans."
+    assert mostly_latin("And so my fellow Americans")
+    assert mostly_latin("café crème déjà vu")
+    assert !mostly_latin("Продолжение следует")
+    assert !mostly_latin("ご視聴ありがとうございました")
+
+    // Tail levels on silence vs loud square wave
+    let rate: u32 = 48000
+    let win: u64 = 1440
+    let silent = Vec.with_capacity<f32>(win * 5)
+    for _ in 0..(win * 5) { silent.push(0.0f32) }
+    let ls = tail_levels(silent.view_of(), rate, 4)
+    assert ls.len() == 4
+    for v in ls { assert v < 0.05f32 }
+
+    let loud = Vec.with_capacity<f32>(win * 5)
+    for i in 0..(win * 5) { loud.push(if i % 2 == 0 { 1.0f32 } else { -1.0f32 }) }
+    let ll = tail_levels(loud.view_of(), rate, 4)
+    for v in ll { assert v > 0.95f32 }
+
+    // Auto gain lifts quiet speech, leaves room noise alone
+    let v: Vec<f32> = [0.1f32, 0.4f32, 0.2f32]
+    auto_gain(mut v, 0.4f32)
+    assert (v[1] - 0.9f32).abs() < 0.001f32
+    let noise: Vec<f32> = [0.05f32, 0.15f32]
+    auto_gain(mut noise, 0.15f32)
+    assert noise[1] == 0.15f32
+
+    // Filler word removal + punctuation & capitalization repair
+    assert strip_filler_words("Um, hello world.") == "Hello world."
+    assert strip_filler_words("Uh, I, um, think that, like, works.") == "I think that works."
+    assert strip_filler_words("You know, it's really fast, you know.") == "It's really fast."
+    assert strip_filler_words("I mean, we should, I mean, test it.") == "We should test it."
+    assert strip_filler_words("Do you know what I mean?") == "Do you know what I mean?"
+    assert strip_filler_words("I like coffee and it looks like rain.") == "I like coffee and it looks like rain."
+    assert strip_filler_words("Hello. Erm, how are you? Uh, good!") == "Hello. How are you? Good!"
+    assert strip_filler_words("Wait, uh?") == "Wait?"
+    assert strip_filler_words("The the quick brown fox") == "The quick brown fox"
+    assert strip_filler_words("I had had enough") == "I had had enough"
+    assert strip_filler_words("Um, uh, hmm.") == ""
+    assert strip_filler_words("Front, left, front, center.") == "Front, left, front, center."
+    assert postprocess_stream_delta_opts("Um,", true, true) == ""
+    assert postprocess_stream_delta_opts(" uh, hello", true, true) == "Hello"
+    assert postprocess_stream_delta_opts(" uh, world", true, false) == " world"
+    assert postprocess_stream_delta_opts(" um, world", false, false) == " um, world"
+    // Cross-seal sentence casing consistency
+    assert ends_with_sentence_stop("Hello world.")
+    assert !ends_with_sentence_stop("Where the...")
+    assert postprocess_stream_delta_ctx(" to go faster", true, false, true, false) == " To go faster"
+    assert postprocess_stream_delta_ctx(" Punctuation feels weird", true, false, false, true) == " punctuation feels weird"
+    assert postprocess_stream_delta_ctx(" I'm speaking now", true, false, false, true) == " I'm speaking now"
+    assert postprocess_stream_delta_ctx(" HUD looks clean", true, false, false, true) == " HUD looks clean"
+    assert postprocess_stream_delta_ctx(".", true, false, false, false) == "."
+
+    // Leading non-ASCII letters stay intact while smart quotes still allow ASCII title casing
+    assert capitalize_first_ascii("élan") == "élan"
+    assert capitalize_first_ascii("über") == "über"
+    assert capitalize_first_ascii("\u{201C}hello\u{201D}") == "\u{201C}Hello\u{201D}"
+}

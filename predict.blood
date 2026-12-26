@@ -1,0 +1,1441 @@
+namespace osk.predict
+
+pub const MAX_SUGG: u64 = 5
+pub const SLOTS: [u64; 5] = [3, 1, 0, 2, 4]
+pub const WORD_LEN: u64 = 31
+pub const MAX_USER_BIGRAMS: u64 = 2048
+pub const MAX_USER_WORDS: u64 = 1024
+pub const CORRECTION_PENALTY: i32 = 100
+pub const WHOLE_CORRECTION_BONUS: i32 = 300
+pub const MAX_CONTEXT: u64 = 2048
+
+pub struct Unigram { pub word: str, pub count: u16 }
+pub struct Bigram { pub a: str, pub b: str, pub count: u16 }
+pub struct Phrase { pub ctx: str, pub word: str, pub count: u16 }
+
+@derive(Eq)
+pub struct LearnedWord { pub word: str, pub count: u16, pub links: u64 }
+
+pub struct UserHistory {
+    pub bigrams: Vec<Bigram>
+    pub unigrams: Vec<Unigram>
+    pub phrases: Vec<Phrase>
+    pub feedback: Map<str, i16>
+}
+
+pub fn UserHistory.new() -> UserHistory {
+    UserHistory {
+        bigrams: Vec.new<Bigram>(), unigrams: Vec.new<Unigram>(),
+        phrases: Vec.new<Phrase>(), feedback: Map.new<str, i16>(),
+    }
+}
+pub fn UserHistory.clear(mut h: UserHistory) {
+    h.bigrams.clear()
+    h.unigrams.clear()
+    h.phrases.clear()
+    h.feedback = Map.new<str, i16>()
+}
+pub fn UserHistory.observe(mut h: UserHistory, ctx: str, word: str, count: u16) {
+    let n = count
+    let found = -1i64
+    for i in 0..h.phrases.len() {
+        if h.phrases[i].ctx == ctx && h.phrases[i].word == word {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found >= 0 {
+        let old = h.phrases.remove(found.to_u64()) ?? Phrase { ctx: ctx.clone(), word: word.clone(), count: 0 }
+        let sum = n.to_u32() + old.count.to_u32()
+        n = if sum > 65535 { 65535u16 } else { sum.to_u16() }
+    } else if h.phrases.len() >= MAX_USER_BIGRAMS {
+        let _ = h.phrases.try_remove(0)
+    }
+    h.phrases.push(Phrase { ctx: ctx.clone(), word: word.clone(), count: n })
+}
+pub fn UserHistory.vote(mut h: UserHistory, word: str, delta: i16) {
+    if delta == 0 { return }
+    if h.feedback.len() >= MAX_USER_WORDS && !h.feedback.contains(word) {
+        let keys = Vec.new<str>()
+        h.feedback.for_each { k, v => keys.push(k.clone()) }
+        for k in keys {
+            let v = h.feedback.lookup(k) ?? 0
+            let nv = v / 2
+            if nv != 0 { h.feedback.insert(k.clone(), nv) } else { let _ = h.feedback.remove(k) }
+        }
+        if h.feedback.len() >= MAX_USER_WORDS { return }
+    }
+    let cur = h.feedback.lookup(word) ?? 0
+    let score = cur.to_i32() + delta.to_i32()
+    if score > 8 { score = 8 }
+    if score < -8 { score = -8 }
+    if score == 0 { let _ = h.feedback.remove(word) }
+    else { h.feedback.insert(word.clone(), score.to_i16()) }
+}
+pub fn UserHistory.record(mut h: UserHistory, prev: Option<str>, word: str) {
+    h.add_unigram(word.clone(), 1)
+    if prev is .Some(pword) { h.add_bigram(pword, word.clone(), 1) }
+}
+pub fn UserHistory.add_unigram(mut h: UserHistory, word: str, count: u16) {
+    if count == 0 { return }
+    let pos = -1i64
+    for i in 0..h.unigrams.len() {
+        if h.unigrams[i].word == word { pos = i.to_i64(); break }
+    }
+    if pos >= 0 {
+        let old = h.unigrams.remove(pos.to_u64()) ?? Unigram { word: word.clone(), count: 0 }
+        let sum = count.to_u32() + old.count.to_u32()
+        let nc = if sum > 65535 { 65535u16 } else { sum.to_u16() }
+        h.unigrams.push(Unigram { word: word.clone(), count: nc })
+    } else {
+        if h.unigrams.len() >= MAX_USER_WORDS {
+            let kept = Vec.new<Unigram>()
+            for u in h.unigrams {
+                let c = u.count / 2
+                if c != 0 { kept.push(Unigram { word: u.word.clone(), count: c }) }
+            }
+            h.unigrams = kept
+            if h.unigrams.len() >= MAX_USER_WORDS {
+                let min_i: u64 = 0
+                let min_c: u16 = 65535
+                for i in 0..h.unigrams.len() {
+                    if h.unigrams[i].count < min_c { min_c = h.unigrams[i].count; min_i = i }
+                }
+                let _ = h.unigrams.try_remove(min_i)
+            }
+        }
+        h.unigrams.push(Unigram { word: word.clone(), count })
+    }
+}
+pub fn UserHistory.add_bigram(mut h: UserHistory, a: str, b: str, count: u16) {
+    if count == 0 { return }
+    let pos = -1i64
+    for i in 0..h.bigrams.len() {
+        if h.bigrams[i].a == a && h.bigrams[i].b == b { pos = i.to_i64(); break }
+    }
+    if pos >= 0 {
+        let old = h.bigrams.remove(pos.to_u64()) ?? Bigram { a: a.clone(), b: b.clone(), count: 0 }
+        let sum = count.to_u32() + old.count.to_u32()
+        let nc = if sum > 65535 { 65535u16 } else { sum.to_u16() }
+        h.bigrams.push(Bigram { a: a.clone(), b: b.clone(), count: nc })
+    } else {
+        if h.bigrams.len() >= MAX_USER_BIGRAMS {
+            let kept = Vec.new<Bigram>()
+            for x in h.bigrams {
+                let c = x.count / 2
+                if c != 0 { kept.push(Bigram { a: x.a.clone(), b: x.b.clone(), count: c }) }
+            }
+            h.bigrams = kept
+            if h.bigrams.len() >= MAX_USER_BIGRAMS {
+                let min_i: u64 = 0
+                let min_c: u16 = 65535
+                for i in 0..h.bigrams.len() {
+                    if h.bigrams[i].count < min_c { min_c = h.bigrams[i].count; min_i = i }
+                }
+                let _ = h.bigrams.try_remove(min_i)
+            }
+        }
+        h.bigrams.push(Bigram { a: a.clone(), b: b.clone(), count })
+    }
+}
+pub fn UserHistory.user_bigram_followers(me: UserHistory, prev: str) -> Vec<(str, u16)> {
+    let out = Vec.new<(str, u16)>()
+    for b in me.bigrams {
+        if b.a == prev { out.push((b.b.clone(), b.count)) }
+    }
+    out
+}
+pub fn UserHistory.user_unigram_count(me: UserHistory, word: str) -> u16 {
+    for u in me.unigrams {
+        if u.word == word { return u.count }
+    }
+    0
+}
+pub fn UserHistory.learned(me: UserHistory) -> Vec<LearnedWord> {
+    let out = Vec.new<LearnedWord>()
+    for u in me.unigrams {
+        let links: u64 = 0
+        for b in me.bigrams {
+            if b.a == u.word || b.b == u.word { links += 1 }
+        }
+        out.push(LearnedWord { word: u.word.clone(), count: u.count, links })
+    }
+    out.sort_by { a, b =>
+        let c = b.count.cmp(a.count)
+        if c is .Equal { std.text.cmp(a.word, b.word) } else { c }
+    }
+    out
+}
+pub fn UserHistory.completion_bonuses(me: UserHistory, prev: str) -> Map<str, i32> {
+    let scores = Map.new<str, i32>()
+    for u in me.unigrams {
+        let sc = u.count.to_i32() * 200
+        if sc > 1600 { sc = 1600 }
+        scores.insert(u.word.clone(), sc)
+    }
+    let n = me.unigrams.len()
+    let take = if n < 24 { n } else { 24 }
+    for k in 0..take {
+        let u = me.unigrams[n - 1 - k]
+        if u.count >= 2 {
+            let add = (24i32 - k.to_i32()) * 18
+            let cur = scores.lookup(u.word) ?? 0
+            scores.insert(u.word.clone(), cur + add)
+        }
+    }
+    for pair in me.user_bigram_followers(prev) {
+        let add = pair.1.to_i32() * 1200
+        if add > 4800 { add = 4800 }
+        let cur = scores.lookup(pair.0) ?? 0
+        scores.insert(pair.0.clone(), cur + add)
+    }
+    let bn = me.bigrams.len()
+    let take2 = if bn < 16 { bn } else { 16 }
+    let got: u64 = 0
+    let idx = bn
+    while idx > 0 && got < take2 {
+        idx -= 1
+        let b = me.bigrams[idx]
+        if b.a == prev && b.count >= 2 {
+            let add = (16i32 - got.to_i32()) * 20
+            let cur = scores.lookup(b.b) ?? 0
+            scores.insert(b.b.clone(), cur + add)
+            got += 1
+        }
+    }
+    me.feedback.for_each { w, v =>
+        let cur = scores.lookup(w) ?? 0
+        scores.insert(w.clone(), cur + v.to_i32() * 180)
+    }
+    scores
+}
+pub fn UserHistory.forget(mut h: UserHistory, word: str) -> bool {
+    let removed = false
+    let mu = Vec.new<Unigram>()
+    for u in h.unigrams {
+        if u.word == word { removed = true } else { mu.push(u.clone()) }
+    }
+    h.unigrams = mu
+    let mb = Vec.new<Bigram>()
+    for b in h.bigrams {
+        if b.a == word || b.b == word { removed = true } else { mb.push(b.clone()) }
+    }
+    h.bigrams = mb
+    let mp = Vec.new<Phrase>()
+    for p in h.phrases {
+        let has = p.word == word
+        if !has {
+            for t in p.ctx.split(" ") { if t == word { has = true; break } }
+        }
+        if has { removed = true } else { mp.push(p.clone()) }
+    }
+    h.phrases = mp
+    if h.feedback.contains(word) { let _ = h.feedback.remove(word); removed = true }
+    removed
+}
+pub fn UserHistory.learn(mut h: UserHistory, word: str, count: u16) { h.add_unigram(word, count) }
+pub fn UserHistory.tsv(me: UserHistory) -> str {
+    let out = ""
+    for u in me.unigrams {
+        out.push("u\t"); out.push(u.word); out.push("\t\t")
+        out.push_u64(u.count.to_u64()); out.push("\n")
+    }
+    for b in me.bigrams {
+        out.push("b\t"); out.push(b.a); out.push("\t"); out.push(b.b)
+        out.push("\t"); out.push_u64(b.count.to_u64()); out.push("\n")
+    }
+    for p in me.phrases {
+        if p.ctx.len() > 0 {
+            out.push("p\t"); out.push(p.ctx); out.push("\t"); out.push(p.word)
+            out.push("\t"); out.push_u64(p.count.to_u64()); out.push("\n")
+        }
+    }
+    let keys = Vec.new<str>()
+    me.feedback.for_each { k, v => keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        let v = me.feedback.lookup(k) ?? 0
+        out.push("f\t"); out.push(k); out.push("\t\t")
+        out.push_i64(v.to_i64()); out.push("\n")
+    }
+    out
+}
+priv fn field(s: str, idx: u64) -> str {
+    let start: u64 = 0
+    let cur: u64 = 0
+    for i in 0..=s.len() {
+        if i == s.len() || std.text.byte(s, i) == '\t' {
+            if cur == idx { return s[start..i].clone() }
+            cur += 1
+            start = i + 1
+        }
+    }
+    ""
+}
+pub fn UserHistory.load_tsv(mut h: UserHistory, data: str) {
+    for line in data.lines() {
+        let k = field(line, 0)
+        let w1 = field(line, 1)
+        let w2 = field(line, 2)
+        let cs = field(line, 3)
+        if k == "f" && is_valid_word(w1) {
+            let n = std.num.parse_i64(cs) ?? 0
+            if n != 0 { h.vote(w1, n.to_i16()) }
+            continue
+        }
+        let count = std.num.parse_u64(cs) ?? 0
+        if count == 0 { continue }
+        let cnt = if count > 65535 { 65535u16 } else { count.to_u16() }
+        if k == "p" && is_valid_word(w2) {
+            if words_of(w1).len() == 2 {
+                h.observe(w1, w2, cnt)
+            }
+        } else if k == "u" && is_valid_word(w1) {
+            h.add_unigram(w1, cnt)
+        } else if k == "b" && is_valid_word(w1) && is_valid_word(w2) {
+            h.add_bigram(w1, w2, cnt)
+        }
+    }
+}
+
+pub fn is_valid_word(w: str) -> bool {
+    if w.len() == 0 || w.len() > WORD_LEN { return false }
+    let all_alpha = true
+    let all_digit = true
+    for i in 0..w.len() {
+        let b = std.text.byte(w, i)
+        if !(b >= 'a' && b <= 'z' || b == '\'') { all_alpha = false }
+        if !(b >= '0' && b <= '9') { all_digit = false }
+    }
+    all_alpha || (w.len() <= 2 && all_digit)
+}
+pub fn clean_word(word: str) -> str {
+    if is_valid_word(word) { return word.clone() }
+    let out = ""
+    let n: u64 = 0
+    for i in 0..word.len() {
+        if n >= WORD_LEN { break }
+        let b = std.text.byte(word, i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '\'' {
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            std.text.push_byte(mut out, lb)
+            n += 1
+        } else {
+            break
+        }
+    }
+    out
+}
+pub fn digits_only(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= WORD_LEN { break }
+        let cp: u32 = c
+        if cp >= '0' && cp <= '9' {
+            out.push_scalar(cp)
+            n += 1
+        }
+    }
+    out
+}
+pub fn words_of(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for w in s.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+priv fn needs_space_after_punct_b(b: u8) -> bool {
+    b == ',' || b == ';' || b == ':' || b == ')' || b == ']' || b == '}' || b == '%' || b == '.' || b == '!' || b == '?'
+}
+priv fn trim_end_apostrophes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && std.text.byte(s, end - 1) == '\'' { end -= 1 }
+    s[0..end].clone()
+}
+priv fn is_alpha_b(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_digit_b(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_alnum_b(b: u8) -> bool { is_alpha_b(b) || is_digit_b(b) }
+
+@derive(Copy, Eq)
+pub enum Boundary { None, SentenceStart, ClausePunct }
+
+@derive(Copy, Eq)
+pub enum TokKind { Alpha, Digits, Mixed }
+
+@derive(Copy, Eq)
+pub enum SentenceBreak { None, Newline, Punct }
+
+pub struct Partial { pub lower: str, pub typed: str }
+pub fn Partial.new() -> Partial { Partial { lower: "", typed: "" } }
+pub fn Partial.is_empty(p: Partial) -> bool { p.lower.is_empty() }
+pub fn Partial.clear(mut p: Partial) { p.lower.clear(); p.typed.clear() }
+pub fn Partial.push(mut p: Partial, c: u32) {
+    let lc: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    p.lower.push_scalar(lc)
+    p.typed.push_scalar(c)
+}
+
+pub struct WordContext { pub prev: str, pub last: str }
+pub fn WordContext.new() -> WordContext { WordContext { prev: "", last: "" } }
+pub fn WordContext.shift(mut w: WordContext, word: str) {
+    w.prev = w.last.clone()
+    w.last = word.clone()
+}
+pub fn WordContext.clear(mut w: WordContext) { w.prev.clear(); w.last.clear() }
+
+pub struct TypedBuffer {
+    pub text: str
+    pub external_prefix_len: u64
+    pub needs_leading_space: bool
+    pub numeric_partial: bool
+}
+pub fn TypedBuffer.new() -> TypedBuffer {
+    TypedBuffer { text: "", external_prefix_len: 0, needs_leading_space: false, numeric_partial: false }
+}
+pub fn TypedBuffer.clear(mut b: TypedBuffer) {
+    b.text.clear(); b.external_prefix_len = 0; b.needs_leading_space = false; b.numeric_partial = false
+}
+pub fn TypedBuffer.clamp(mut b: TypedBuffer) {
+    if b.text.len() > MAX_CONTEXT {
+        let cut = b.text.floor_char_boundary(b.text.len() - MAX_CONTEXT)
+        b.text = b.text[cut..].clone()
+        b.external_prefix_len = b.external_prefix_len.saturating_sub(cut)
+    }
+}
+pub fn TypedBuffer.push(mut b: TypedBuffer, c: u32) {
+    b.text.push_scalar(c)
+    b.clamp()
+}
+pub fn TypedBuffer.pop(mut b: TypedBuffer) -> Option<u32> {
+    let n = b.text.len()
+    if n == 0 { return .None }
+    let start = n - 1
+    while start > 0 && (std.text.byte(b.text, start) & 0xC0) == 0x80 { start -= 1 }
+    let b0 = std.text.byte(b.text, start)
+    let cp: u32 = if b0 < 128 {
+        b0.to_u32()
+    } else {
+        // decode first byte approx; enough for backspace boundary
+        127u32
+    }
+    b.text = b.text[..start].clone()
+    if b.text.len() < b.external_prefix_len { b.external_prefix_len = b.text.len() }
+    .Some(cp)
+}
+
+pub struct ScanState { pub ctx_words: Vec<str>, pub word_prev: str, pub word_last: str }
+
+priv fn flush_token(tail: str, start: i64, kind: TokKind, end: u64, adjacent: bool, mut st: ScanState) {
+    if start < 0 { return }
+    let s = start.to_u64()
+    let raw = tail[s..end].clone()
+    match kind {
+        .Alpha => {
+            let trimmed = trim_end_apostrophes(raw)
+            let lower = std.text.ascii_lower_str(trimmed)
+            if !lower.is_empty() && lower.len() < WORD_LEN && is_valid_word(lower) {
+                st.ctx_words.push(lower.clone())
+                if adjacent {
+                    st.word_prev = st.word_last.clone()
+                    st.word_last = lower
+                } else {
+                    st.word_prev.clear(); st.word_last.clear()
+                }
+            } else if !adjacent {
+                st.word_prev.clear(); st.word_last.clear()
+            }
+        }
+        .Digits => {
+            let digits = digits_only(raw)
+            if !digits.is_empty() {
+                st.ctx_words.push(digits.clone())
+                if adjacent && digits.len() <= 2 {
+                    st.word_prev = st.word_last.clone()
+                    st.word_last = digits
+                } else {
+                    st.word_prev.clear(); st.word_last.clear()
+                }
+            }
+        }
+        .Mixed => {
+            let lead = ""
+            let n: u64 = 0
+            for i in 0..raw.len() {
+                if n >= WORD_LEN { break }
+                let b = std.text.byte(raw, i)
+                if is_digit_b(b) { lead.push_scalar(b.to_u32()); n += 1 } else { break }
+            }
+            if !lead.is_empty() { st.ctx_words.push(lead) }
+            st.word_prev.clear(); st.word_last.clear()
+        }
+    }
+}
+
+pub struct ScannedTail {
+    pub ctx_words: Vec<str>
+    pub word_prev: str
+    pub word_last: str
+    pub active_start: i64
+    pub active_kind: TokKind
+    pub clause_punct: bool
+    pub trailing_space_punct: bool
+}
+
+priv fn scan_tail(tail: str) -> ScannedTail {
+    let st = ScanState { ctx_words: Vec.new<str>(), word_prev: "", word_last: "" }
+    let tok_start: i64 = -1
+    let tok_kind: TokKind = .Alpha
+    let clause_punct = false
+    for i in 0..tail.len() {
+        let c = std.text.byte(tail, i)
+        if c == ' ' {
+            flush_token(tail, tok_start, tok_kind, i, true, mut st)
+            tok_start = -1
+            clause_punct = false
+        } else if c == ',' {
+            flush_token(tail, tok_start, tok_kind, i, false, mut st)
+            tok_start = -1
+            if st.ctx_words.len() > 0 && st.ctx_words[st.ctx_words.len() - 1] != "," {
+                st.ctx_words.push(",")
+            }
+            st.word_prev.clear(); st.word_last.clear()
+            clause_punct = true
+        } else if c == '\'' {
+            clause_punct = false
+            let can_extend = false
+            if tok_start >= 0 && tok_kind is .Alpha {
+                let s = tok_start.to_u64()
+                if i - s < WORD_LEN && i > s && is_alpha_b(std.text.byte(tail, i - 1)) { can_extend = true }
+            }
+            if !can_extend {
+                let ended_apos = false
+                if tok_start >= 0 && tok_kind is .Alpha {
+                    let s = tok_start.to_u64()
+                    if tail[s..i].ends_with("'") { ended_apos = true }
+                }
+                if ended_apos { tok_start = -1 } else {
+                    flush_token(tail, tok_start, tok_kind, i, false, mut st)
+                    tok_start = -1
+                }
+                st.word_prev.clear(); st.word_last.clear()
+            }
+        } else if is_alpha_b(c) {
+            clause_punct = false
+            if tok_start < 0 { tok_start = i.to_i64(); tok_kind = .Alpha }
+            else if tok_kind is .Alpha {
+                if i - tok_start.to_u64() >= WORD_LEN { tok_kind = .Mixed }
+            } else if tok_kind is .Digits { tok_kind = .Mixed }
+        } else if is_digit_b(c) {
+            clause_punct = false
+            if tok_start < 0 { tok_start = i.to_i64(); tok_kind = .Digits }
+            else if tok_kind is .Digits {
+                if i - tok_start.to_u64() >= WORD_LEN { tok_kind = .Mixed }
+            } else if tok_kind is .Alpha { tok_kind = .Mixed }
+        } else if c == '.' {
+            clause_punct = false
+            if tok_start >= 0 {
+                if tok_kind is .Digits {
+                    if i - tok_start.to_u64() >= WORD_LEN { tok_kind = .Mixed }
+                } else if tok_kind is .Alpha { tok_kind = .Mixed }
+            }
+        } else {
+            flush_token(tail, tok_start, tok_kind, i, false, mut st)
+            tok_start = -1
+            st.word_prev.clear(); st.word_last.clear()
+            clause_punct = false
+        }
+    }
+    let trailing = false
+    if tail.len() > 0 {
+        trailing = needs_space_after_punct_b(std.text.byte(tail, tail.len() - 1))
+    }
+    ScannedTail {
+        ctx_words: st.ctx_words, word_prev: st.word_prev, word_last: st.word_last,
+        active_start: tok_start, active_kind: tok_kind, clause_punct, trailing_space_punct: trailing,
+    }
+}
+
+pub struct Predictor {
+    pub partial: Partial
+    pub words: WordContext
+    pub boundary: Boundary
+    pub buf: TypedBuffer
+    pub user_history: UserHistory
+    pub history_dirty: bool
+    pub revision: u64
+    pub sentence_context: str
+    pub external_partial: bool
+    pub own_words: u64
+    pub disable_learning: bool
+    pub disable_phrases: bool
+}
+
+pub fn Predictor.new() -> Predictor {
+    Predictor {
+        partial: Partial.new(), words: WordContext.new(), boundary: .None,
+        buf: TypedBuffer.new(), user_history: UserHistory.new(),
+        history_dirty: false, revision: 0, sentence_context: "",
+        external_partial: false, own_words: 0,
+        disable_learning: false, disable_phrases: false,
+    }
+}
+pub fn Predictor.take_history_dirty(mut p: Predictor) -> bool {
+    let old = p.history_dirty
+    p.history_dirty = false
+    old
+}
+pub fn Predictor.mark_history_dirty(mut p: Predictor) { p.history_dirty = true }
+pub fn Predictor.history_tsv(p: Predictor) -> str { p.user_history.tsv() }
+pub fn Predictor.load_history_tsv(mut p: Predictor, data: str) {
+    p.revision += 1
+    p.user_history.load_tsv(data)
+}
+pub fn Predictor.learned_words(p: Predictor) -> Vec<LearnedWord> { p.user_history.learned() }
+pub fn Predictor.is_learned(p: Predictor, word: str) -> bool {
+    p.user_history.user_unigram_count(word) > 0
+}
+pub fn Predictor.clear_learned(mut p: Predictor) {
+    p.user_history.clear()
+    p.reset()
+    p.revision += 1
+    p.history_dirty = true
+}
+pub fn Predictor.reset(mut p: Predictor) {
+    p.own_words = 0
+    p.external_partial = false
+    p.buf.clear()
+    p.partial.clear()
+    p.words.clear()
+    p.boundary = .None
+    p.sentence_context.clear()
+    p.revision += 1
+}
+pub fn Predictor.end_message(mut p: Predictor) {
+    p.reset()
+    p.boundary = .SentenceStart
+}
+pub fn Predictor.learning_enabled(p: Predictor) -> bool { !p.disable_learning }
+pub fn Predictor.set_learning(mut p: Predictor, enabled: bool) {
+    p.disable_learning = !enabled
+    p.own_words = 0
+}
+pub fn Predictor.set_phrases(mut p: Predictor, enabled: bool) {
+    p.disable_phrases = !enabled
+    p.revision += 1
+}
+pub fn Predictor.trim_trailing_space(mut p: Predictor) {
+    if p.buf.text.ends_with(" ") {
+        let n = p.buf.text.len() - 1
+        p.buf.text = p.buf.text[..n].clone()
+    }
+}
+
+pub fn Predictor.context_after(p: Predictor, word: str) -> str {
+    let ctx = p.sentence_context.clone()
+    if word.is_empty() { return ctx }
+    ctx.push(word)
+    ctx.push(" ")
+    if ctx.len() > MAX_CONTEXT {
+        let cut = ctx.floor_char_boundary(ctx.len() - MAX_CONTEXT)
+        ctx = ctx[cut..].clone()
+    }
+    ctx
+}
+pub fn Predictor.append_word(mut p: Predictor, word: str) {
+    p.sentence_context = p.context_after(word)
+}
+
+pub fn Predictor.sync_state_from_buffer(mut p: Predictor) {
+    p.partial.clear()
+    p.words.clear()
+    p.sentence_context.clear()
+    p.boundary = .None
+    p.buf.needs_leading_space = false
+    p.buf.numeric_partial = false
+    p.external_partial = false
+    if p.buf.text.is_empty() { return }
+    let buf = p.buf.text.clone()
+    let end: u64 = 0
+    let sb: SentenceBreak = .None
+    for i in 0..buf.len() {
+        let b = std.text.byte(buf, i)
+        if b == '\n' {
+            end = i + 1; sb = .Newline
+        } else if b == '.' || b == '!' || b == '?' {
+            let decimal = false
+            if b == '.' && i > 0 && is_digit_b(std.text.byte(buf, i - 1)) {
+                if i + 1 < buf.len() && is_digit_b(std.text.byte(buf, i + 1)) { decimal = true }
+            }
+            if !decimal { end = i + 1; sb = .Punct }
+        }
+    }
+    let tail = buf[end..].clone()
+    if sb is .Newline && tail.trim().is_empty() {
+        p.buf.text.clear()
+        p.boundary = .SentenceStart
+        return
+    }
+    let tail_alnum = false
+    for i in 0..tail.len() {
+        if is_alnum_b(std.text.byte(tail, i)) { tail_alnum = true; break }
+    }
+    if sb is .Punct && !tail_alnum {
+        p.boundary = .SentenceStart
+        let last_punct = false
+        if tail.len() > 0 {
+            last_punct = needs_space_after_punct_b(std.text.byte(tail, tail.len() - 1))
+        }
+        p.buf.needs_leading_space = tail.is_empty() || last_punct
+        return
+    }
+    if tail.ends_with("  ") { return }
+    let sc = scan_tail(tail)
+    for w in sc.ctx_words { p.append_word(w) }
+    p.words.prev = sc.word_prev.clone()
+    p.words.last = sc.word_last.clone()
+    if sc.active_start >= 0 {
+        let start = sc.active_start.to_u64()
+        let raw = tail[start..].clone()
+        if sc.active_kind is .Alpha {
+            if raw.len() < WORD_LEN {
+                for c in raw.chars() { p.partial.push(c) }
+                p.external_partial = end + start < p.buf.external_prefix_len
+            } else {
+                p.buf.needs_leading_space = true
+            }
+        } else if sc.active_kind is .Digits {
+            let n: u64 = 0
+            for c in raw.chars() {
+                if n >= WORD_LEN { break }
+                p.partial.push(c)
+                n += 1
+            }
+            p.buf.numeric_partial = true
+            p.buf.needs_leading_space = true
+            p.external_partial = end + start < p.buf.external_prefix_len
+        } else {
+            p.words.clear()
+            p.buf.needs_leading_space = true
+            let lead = ""
+            let n: u64 = 0
+            for i in 0..raw.len() {
+                if n >= WORD_LEN { break }
+                let b = std.text.byte(raw, i)
+                if is_digit_b(b) { lead.push_scalar(b.to_u32()); n += 1 } else { break }
+            }
+            if !lead.is_empty() { p.append_word(lead) }
+            else if p.sentence_context.is_empty() { p.boundary = .SentenceStart }
+        }
+    } else {
+        if sc.clause_punct && !p.sentence_context.is_empty() { p.boundary = .ClausePunct }
+        p.buf.needs_leading_space = sc.trailing_space_punct
+    }
+}
+
+pub fn Predictor.learn_committed(mut p: Predictor, word: str, accepted: bool) {
+    let external = p.external_partial
+    p.external_partial = false
+    let allowed = !external && !p.disable_learning && is_valid_word(word) && word.len() < WORD_LEN
+    if allowed && is_digit_b(std.text.byte(word, 0)) && p.own_words < 2 { allowed = false }
+    if allowed {
+        let prev: Option<str> = .None
+        if p.own_words > 0 && !p.words.last.is_empty() {
+            prev = .Some(p.words.last.clone())
+        }
+        p.user_history.record(prev, word.clone())
+        if p.own_words >= 2 {
+            let ctx = p.words.prev.clone()
+            ctx.push(" ")
+            ctx.push(p.words.last)
+            p.user_history.observe(ctx, word.clone(), 1)
+        }
+        if accepted { p.user_history.vote(word.clone(), 2) }
+        p.history_dirty = true
+        p.own_words += 1
+    } else {
+        p.own_words = 0
+    }
+}
+
+pub fn Predictor.sync_text(mut p: Predictor, before: str) {
+    p.reset()
+    let start: u64 = 0
+    if before.len() > MAX_CONTEXT {
+        start = before.floor_char_boundary(before.len() - MAX_CONTEXT)
+    }
+    p.buf.text = before[start..].clone()
+    p.buf.external_prefix_len = p.buf.text.len()
+    p.sync_state_from_buffer()
+}
+
+pub fn Predictor.bypass(mut p: Predictor, word: str) {
+    if !p.disable_learning && is_valid_word(word) {
+        p.user_history.vote(word, -1)
+        p.history_dirty = true
+        p.revision += 1
+    }
+}
+
+pub fn Predictor.char(mut p: Predictor, c: u32) {
+    if c == ' ' { p.space(); return }
+    if c == '\n' { p.end_message(); return }
+    p.revision += 1
+    if c == ',' {
+        if !p.partial.is_empty() && !p.buf.numeric_partial {
+            let cur = p.partial.lower.clone()
+            p.learn_committed(cur, false)
+        }
+        p.own_words = 0
+    } else if !(is_alnum_b(c.to_u8())) && c != '\'' {
+        p.own_words = 0
+    }
+    p.buf.push(c)
+    p.sync_state_from_buffer()
+}
+pub fn Predictor.backspace(mut p: Predictor) {
+    if p.buf.text.is_empty() {
+        if !p.partial.is_empty() || !p.sentence_context.is_empty() || !(p.boundary is .None) {
+            p.reset()
+        }
+        return
+    }
+    let popped = p.buf.pop()
+    match popped {
+        .Some(c) => {
+            if c < 128 {
+                let b2 = c.to_u8()
+                if !is_alnum_b(b2) && b2 != '\'' { p.own_words = p.own_words.saturating_sub(1) }
+            }
+        }
+        .None => {}
+    }
+    p.sync_state_from_buffer()
+    let committed = words_of(p.sentence_context).len()
+    if p.own_words > committed { p.own_words = committed }
+    p.revision += 1
+}
+pub fn Predictor.space(mut p: Predictor) {
+    p.revision += 1
+    if !p.partial.is_empty() {
+        let cur = p.partial.lower.clone()
+        if p.buf.numeric_partial {
+            let d = digits_only(cur)
+            p.learn_committed(d, false)
+        } else {
+            let t = trim_end_apostrophes(cur)
+            p.learn_committed(t, false)
+        }
+    } else if !(p.boundary is .ClausePunct) && !(p.boundary is .SentenceStart) {
+        p.own_words = 0
+    }
+    p.buf.push(32)
+    p.sync_state_from_buffer()
+}
+pub fn Predictor.break_word(mut p: Predictor) { p.reset() }
+pub fn Predictor.commit(mut p: Predictor, text: str) { p.commit_inner(text, .None) }
+pub fn Predictor.commit_cased(mut p: Predictor, text: str, display: str) {
+    p.commit_inner(text, .Some(display.clone()))
+}
+priv fn Predictor.commit_inner(mut p: Predictor, text: str, display: Option<str>) {
+    p.revision += 1
+    if text.trim().is_empty() { p.reset(); return }
+    let leading_space = p.buf.needs_leading_space
+    let replace_len = if leading_space { 0 } else { p.partial.typed.len() }
+    if leading_space {
+        if p.buf.numeric_partial { p.own_words = 0 }
+        p.buf.text.push(" ")
+    } else if replace_len > 0 && p.buf.text.len() >= replace_len {
+        let n = p.buf.text.len() - replace_len
+        p.buf.text = p.buf.text[..n].clone()
+        if p.buf.text.len() < p.buf.external_prefix_len { p.buf.external_prefix_len = p.buf.text.len() }
+    }
+    let cleaned = Vec.new<str>()
+    for part in words_of(text) {
+        let clean = clean_word(part)
+        if !is_valid_word(clean) || clean.len() >= WORD_LEN { p.reset(); return }
+        p.learn_committed(clean.clone(), true)
+        p.words.shift(clean.clone())
+        cleaned.push(clean)
+    }
+    if display is .Some(disp) {
+        p.buf.text.push(disp)
+    } else {
+        for i in 0..cleaned.len() {
+            if i > 0 { p.buf.text.push(" ") }
+            p.buf.text.push(cleaned[i])
+        }
+    }
+    p.buf.push(32)
+    p.sync_state_from_buffer()
+}
+
+pub fn Predictor.forget_word(mut p: Predictor, word: str) -> bool {
+    if word.contains(" ") {
+        let parts = words_of(word)
+        if parts.len() >= 2 {
+            let ctx = p.words.last.clone()
+            ctx.push(" ")
+            ctx.push(parts[0])
+            let next = parts[1]
+            let kept = Vec.new<Phrase>()
+            let old = p.user_history.phrases.len()
+            for ph in p.user_history.phrases {
+                if !(ph.ctx == ctx && ph.word == next) { kept.push(ph.clone()) }
+            }
+            p.user_history.phrases = kept
+            if old == p.user_history.phrases.len() { return false }
+            p.revision += 1
+            p.history_dirty = true
+            return true
+        }
+    }
+    let clean = clean_word(word)
+    if clean.is_empty() { return false }
+    let removed = p.user_history.forget(clean.clone())
+    if removed {
+        p.revision += 1
+        p.history_dirty = true
+        let ctx_words = words_of(p.sentence_context)
+        let in_ctx = p.words.last == clean || p.words.prev == clean
+        for w in ctx_words { if w == clean { in_ctx = true } }
+        if in_ctx {
+            // keep only suffix after last occurrence of clean; also trim trailing matches
+            let kept = Vec.new<str>()
+            let last_idx = -1i64
+            for i in 0..ctx_words.len() {
+                if ctx_words[i] == clean { last_idx = i.to_i64() }
+            }
+            if last_idx >= 0 {
+                let i = last_idx.to_u64() + 1
+                while i < ctx_words.len() {
+                    kept.push(ctx_words[i].clone())
+                    i += 1
+                }
+            } else {
+                for i in 0..ctx_words.len() {
+                    if ctx_words[i] != clean { kept.push(ctx_words[i].clone()) }
+                }
+            }
+            // if clean was trailing, kept should exclude all occurrences after last? last_idx logic covers
+            // rebuild context
+            p.sentence_context.clear()
+            p.words.clear()
+            for w in kept {
+                p.words.shift(w.clone())
+                p.append_word(w)
+            }
+            p.buf.text = ""
+            let kw = words_of(p.sentence_context)
+            for i in 0..kw.len() {
+                if i > 0 { p.buf.text.push(" ") }
+                p.buf.text.push(kw[i])
+            }
+            if !p.buf.text.is_empty() && !p.partial.is_empty() { p.buf.text.push(" ") }
+            if !p.partial.is_empty() { p.buf.text.push(p.partial.typed) }
+            p.buf.external_prefix_len = 0
+            p.own_words = 0
+        }
+    }
+    removed
+}
+pub fn Predictor.learn_word(mut p: Predictor, word: str, count: u16) -> bool {
+    let clean = clean_word(word)
+    if !is_valid_word(clean) { return false }
+    p.revision += 1
+    let cnt = if count < 1 { 1 } else { count }
+    p.user_history.learn(clean, cnt)
+    p.history_dirty = true
+    true
+}
+pub fn Predictor.revision(p: Predictor) -> u64 { p.revision }
+pub fn Predictor.sentence_is_empty(p: Predictor) -> bool {
+    p.partial.lower.is_empty() && p.sentence_context.is_empty()
+        && !(p.boundary is .SentenceStart && !p.buf.text.is_empty())
+}
+pub fn Predictor.partial(p: Predictor) -> str { p.partial.lower.clone() }
+pub fn Predictor.typed(p: Predictor) -> str { p.partial.typed.clone() }
+pub fn Predictor.partial_is_numeric(p: Predictor) -> bool { p.buf.numeric_partial }
+pub fn Predictor.needs_leading_space(p: Predictor) -> bool { p.buf.needs_leading_space }
+priv fn prompt_of(ctx: str) -> Option<str> {
+    let t = std.text.trim_end(ctx)
+    if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+pub fn Predictor.context_prompt(p: Predictor) -> Option<str> { prompt_of(p.sentence_context) }
+pub fn Predictor.neural_prompt(p: Predictor) -> Option<str> {
+    if p.buf.numeric_partial {
+        prompt_of(p.context_after(digits_only(p.partial.lower)))
+    } else {
+        prompt_of(p.context_after(p.partial.lower))
+    }
+}
+pub fn Predictor.neural_prompt_after(p: Predictor, word: str) -> Option<str> {
+    if p.buf.numeric_partial {
+        let ctx = p.context_after(digits_only(p.partial.lower))
+        if !word.is_empty() { ctx.push(word); ctx.push(" ") }
+        prompt_of(ctx)
+    } else {
+        prompt_of(p.context_after(word))
+    }
+}
+pub fn Predictor.is_known(p: Predictor, lang: osk.language.Language, w: str) -> bool {
+    lang.known(w) || p.user_history.user_unigram_count(w) > 0
+}
+
+pub fn Predictor.followers(p: Predictor, lang: osk.language.Language) -> Vec<str> {
+    let out = lang.followers(p.sentence_context)
+    let pa: Option<u16> = .None
+    let la: Option<u16> = .None
+    if !p.words.prev.is_empty() { pa = lang.model.id_of(p.words.prev) }
+    if !p.words.last.is_empty() { la = lang.model.id_of(p.words.last) }
+    if pa is .Some(a) {
+        if la is .Some(b) {
+            if lang.model.trigram(a, b) is .Some(t) {
+                for k in 0..3u64 {
+                    if t[k] != osk.ngm.EMPTY {
+                        if lang.model.word(t[k]) is .Some(w) {
+                            if !out.contains(w) { out.push(w.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if la is .Some(b) {
+        if lang.model.bigram(b) is .Some(f) {
+            for k in 0..5u64 {
+                if f[k] != osk.ngm.EMPTY {
+                    if lang.model.word(f[k]) is .Some(w) {
+                        if !out.contains(w) { out.push(w.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    for pair in p.user_history.user_bigram_followers(p.words.last) {
+        if !out.contains(pair.0) { out.push(pair.0.clone()) }
+    }
+    out
+}
+
+priv fn neural_boost(rank: u64) -> i32 {
+    if rank <= 4 { 9000i32 - 1750i32 * rank.to_i32() }
+    else if rank > 0 { 2500i32 / rank.to_i32() }
+    else { 9000 }
+}
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let k: u64 = 0
+    while k < n && std.text.byte(a, k) == std.text.byte(b, k) { k += 1 }
+    k
+}
+priv fn stem_penalty(w: str, selected: Vec<str>) -> i32 {
+    for s in selected {
+        if common_prefix_len(w, s) >= 4 { return 500 }
+    }
+    0
+}
+priv fn take_top(mut scored: Vec<(str, i32)>) -> Vec<str> {
+    let row = Vec.new<str>()
+    while row.len() < MAX_SUGG && !scored.is_empty() {
+        let best_i: u64 = 0
+        let best_e: i32 = -2147483647
+        for i in 0..scored.len() {
+            // The stem penalty can only lower this score. Keep earlier ties.
+            if i > 0 && scored[i].1 <= best_e { continue }
+            let e = scored[i].1 - stem_penalty(scored[i].0, row)
+            if i == 0 || e > best_e { best_e = e; best_i = i }
+        }
+        let item = scored.remove(best_i) ?? ("", 0)
+        row.push(item.0)
+    }
+    row
+}
+priv fn push_sugg(mut row: Vec<str>, s: str) {
+    if row.len() < MAX_SUGG && !row.contains(s) { row.push(s.clone()) }
+}
+priv const CONVERSATION: [str; 57] = [
+    "hello", "hey", "hi", "thanks", "thank", "please", "sorry", "okay", "yes",
+    "no", "good", "morning", "night", "today", "tomorrow", "later", "soon", "time",
+    "now", "you", "your", "how", "what", "when", "where", "why", "who",
+    "can", "could", "would", "will", "should", "want", "need", "going", "know",
+    "think", "like", "have", "are", "was", "just", "really", "see", "say",
+    "send", "talk", "call", "message", "meet", "meeting", "work", "home", "back",
+    "here", "there", "help",
+]
+
+// Resolve at most eight followers once per prefix. Only the first occurrence
+// within each n-gram contributes, even if the model repeats an ID.
+priv fn add_followers(mut context: Map<str, i32>, model: osk.ngm.Model, ids: [u16], weights: [i32]) {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id == osk.ngm.EMPTY { continue }
+        let seen = false
+        for j in 0..i { if ids[j] == id { seen = true; break } }
+        if !seen && model.word(id) is .Some(w) {
+            let prior = context.lookup(w) ?? 0
+            context.insert(w.clone(), prior + weights[i])
+        }
+    }
+}
+priv fn is_one_internal_deletion(w: str, t: str) -> bool {
+    if w.len() + 1 != t.len() || t.starts_with(w) { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    let skipped = false
+    while i < w.len() && j < t.len() {
+        if std.text.byte(w, i) == std.text.byte(t, j) { i += 1; j += 1 }
+        else if !skipped { skipped = true; j += 1 }
+        else { return false }
+    }
+    i == w.len()
+}
+priv fn correction_score(p: str, c: osk.spell.Correction, base: i32, neural: Vec<str>, best: Option<i32>, full_row: bool) -> Option<i32> {
+    let swapped = osk.spell.swapped_prefix(p, c.word)
+    let score = base - c.cost.to_i32() * CORRECTION_PENALTY
+    if swapped {
+        if c.whole { score += 300 } else { score += 500 }
+    }
+    if c.whole {
+        score += WHOLE_CORRECTION_BONUS
+        if c.cost < 5 { score += 600 }
+        else if c.cost == 10 && c.word.len() == p.len() + 1 { score += 250 }
+        let rank: u64 = 0
+        let take = if neural.len() < 64 { neural.len() } else { 64 }
+        while rank < take {
+            if neural[rank] == c.word {
+                let denom = 2 * c.cost.to_i32()
+                if denom < 10 { denom = 10 }
+                score += neural_boost(rank) * 5 / denom
+                break
+            }
+            rank += 1
+        }
+    } else {
+        score -= 500
+        let delta = if c.word.len() > p.len() { c.word.len() - p.len() } else { 0 }
+        if delta <= 2 { score += 150 } else if delta <= 4 { score += 75 }
+    }
+    let margin = if swapped && c.whole { 200 } else if full_row { 2250 } else { 750 }
+    match best {
+        .Some(lit) => if score >= lit + margin { .Some(score) } else { .None }
+        .None => .Some(score)
+    }
+}
+
+pub fn Predictor.suggestions(p: Predictor, lang: osk.language.Language, neural: Vec<str>) -> Vec<str> {
+    if p.partial.lower.is_empty() || p.buf.numeric_partial {
+        p.next_words(lang, neural)
+    } else {
+        p.complete(lang, neural)
+    }
+}
+
+pub fn Predictor.continuation(p: Predictor, a: str, b: str) -> Option<str> {
+    let ctx = a.clone()
+    ctx.push(" ")
+    ctx.push(b)
+    let total: u32 = 0
+    let best_n: u32 = 0
+    let best_w = ""
+    for ph in p.user_history.phrases {
+        if ph.ctx == ctx {
+            total += ph.count.to_u32()
+            if ph.count.to_u32() >= best_n { best_n = ph.count.to_u32(); best_w = ph.word.clone() }
+        }
+    }
+    if best_n >= 2 && best_n * 4 >= total * 3 { .Some(best_w) } else { .None }
+}
+
+pub fn Predictor.sentence_start(p: Predictor) -> Vec<str> {
+    let starters: Vec<str> = ["i", "the", "we", "how", "what", "yes", "thanks"]
+    let scored = Vec.new<(str, i32)>()
+    for w in starters { scored.push((w.clone(), 100)) }
+    for u in p.user_history.unigrams {
+        let s = u.count.to_i32() * 200
+        if s > 5000 { s = 5000 }
+        let found = false
+        for i in 0..scored.len() {
+            if scored[i].0 == u.word {
+                if s > scored[i].1 { scored[i].1 = s }
+                found = true
+                break
+            }
+        }
+        if !found { scored.push((u.word.clone(), s)) }
+    }
+    take_top(mut scored)
+}
+
+pub fn Predictor.next_words(p: Predictor, lang: osk.language.Language, neural: Vec<str>) -> Vec<str> {
+    let row = Vec.new<str>()
+    let use_links = !p.buf.numeric_partial
+    if use_links {
+        if p.continuation(p.words.prev, p.words.last) is .Some(w) { push_sugg(mut row, w) }
+    }
+    let repeated = Vec.new<(u64, str, u16)>()
+    if use_links {
+        let fs = p.user_history.user_bigram_followers(p.words.last)
+        for i in 0..fs.len() {
+            if fs[i].1 >= 2 { repeated.push((i, fs[i].0.clone(), fs[i].1)) }
+        }
+        repeated.sort_by { a, b =>
+            let c = b.2.cmp(a.2)
+            if c is .Equal { b.0.cmp(a.0) } else { c }
+        }
+    }
+    let candidates = Vec.new<(str, i32)>()
+    let ni: u64 = 0
+    while ni < neural.len() && ni < 8 {
+        let w = neural[ni]
+        if is_valid_word(w) && p.is_known(lang, w) {
+            let vote = p.user_history.feedback.lookup(w) ?? 0
+            let sc = 8000i32 - 800i32 * ni.to_i32() + 220i32 * vote.to_i32()
+            candidates.push((w.clone(), sc))
+        }
+        ni += 1
+    }
+    let take_rep = if repeated.len() < 2 { repeated.len() } else { 2 }
+    for k in 0..take_rep {
+        let n = repeated[k].2
+        let extra_n = if n > 2 { if n < 6 { n - 2 } else { 4 } } else { 0 }
+        candidates.push((repeated[k].1.clone(), 7500i32 - 150i32 * k.to_i32() + 300i32 * extra_n.to_i32()))
+    }
+    candidates.sort_by { a, b => b.1.cmp(a.1) }
+    for c in candidates { push_sugg(mut row, c.0) }
+    if row.len() < MAX_SUGG {
+        let foll = Vec.new<str>()
+        if use_links {
+            for w in p.followers(lang) {
+                if is_valid_word(w) && p.is_known(lang, w) && !foll.contains(w) { foll.push(w.clone()) }
+            }
+        }
+        if foll.is_empty() || p.boundary is .SentenceStart {
+            foll = p.sentence_start()
+        }
+        for w in foll { push_sugg(mut row, w) }
+    }
+    if !p.disable_phrases && use_links && row.len() > 0 {
+        let first = row[0].clone()
+        if p.continuation(p.words.last, first) is .Some(second) {
+            let phrase = first.clone()
+            phrase.push(" ")
+            phrase.push(second)
+            if p.continuation(first, second) is .Some(third) {
+                phrase.push(" ")
+                phrase.push(third)
+            }
+            if phrase.len() <= 24 {
+                if row.len() >= MAX_SUGG { row.truncate(MAX_SUGG - 1) }
+                push_sugg(mut row, phrase)
+            }
+        }
+    }
+    row
+}
+
+pub fn Predictor.prefix_boosts(p: Predictor, lang: osk.language.Language, prefix: str, neural: Vec<str>) -> Map<str, i32> {
+    let context = Map.new<str, i32>()
+    let fol_base = if neural.is_empty() { 2000 } else { 1200 }
+    let fol_step = if neural.is_empty() { 400 } else { 200 }
+    let rank: u64 = 0
+    for w in lang.followers(p.sentence_context) {
+        if w.starts_with(prefix) && w != prefix && rank < MAX_SUGG {
+            context.insert(w.clone(), fol_base - fol_step * rank.to_i32())
+            rank += 1
+        }
+    }
+    if !neural.is_empty() {
+        let r: u64 = 0
+        let overall: u64 = 0
+        while overall < neural.len() {
+            let w = neural[overall]
+            if w.len() > prefix.len() && (prefix.is_empty() || std.text.byte(w, 0) == std.text.byte(prefix, 0)) && w.starts_with(prefix) {
+                let ok = false
+                if p.user_history.user_unigram_count(w) > 0 || lang.has_dialogue(w) { ok = true }
+                else if lang.known(w) { ok = overall < 1024 || prefix.len() >= 4 }
+                if ok {
+                    let boost = neural_boost(r)
+                    let weight = if prefix.len() == 1 { boost } else { boost * 512 / (512 + overall.to_i32()) }
+                    let cur = context.lookup(w) ?? 0
+                    context.insert(w.clone(), cur + weight)
+                    r += 1
+                    if r >= 64 { break }
+                }
+            }
+            overall += 1
+        }
+    }
+    context
+}
+
+pub fn Predictor.complete(p: Predictor, lang: osk.language.Language, neural: Vec<str>) -> Vec<str> {
+    let pref = p.partial.lower.clone()
+    if !is_valid_word(pref) || pref.len() >= WORD_LEN { return Vec.new<str>() }
+    let pa: Option<u16> = .None
+    let la: Option<u16> = .None
+    if !p.words.prev.is_empty() { pa = lang.model.id_of(p.words.prev) }
+    if !p.words.last.is_empty() { la = lang.model.id_of(p.words.last) }
+    let tri = [0u16; 3]
+    let has_tri = false
+    if pa is .Some(a) && la is .Some(b) {
+        if lang.model.trigram(a, b) is .Some(t) { tri = t; has_tri = true }
+    }
+    let bi = [0u16; 5]
+    let has_bi = false
+    if la is .Some(b) {
+        if lang.model.bigram(b) is .Some(f) { bi = f; has_bi = true }
+    }
+    // Work directly in the sorted prefix range. Keep learned extensions
+    // after lexicon entries so ties retain their original order.
+    let range = lang.prefix_range(pref)
+    let has_trusted = false
+    let has_core = false
+    for i in range.0..range.1 {
+        if lang.words[i] == pref { continue }
+        if lang.trusted[i] { has_trusted = true }
+        if lang.core[i] { has_core = true }
+        if has_trusted && has_core { break }
+    }
+    let extra_learned = Vec.new<str>()
+    let learned_in_lex = Set.new<str>()
+    for u in p.user_history.unigrams {
+        if u.word.starts_with(pref) {
+            if u.word != pref { has_trusted = true; has_core = true }
+            if lang.evidence.contains(u.word) { let _ = learned_in_lex.insert(u.word.clone()) }
+            else { extra_learned.push(u.word.clone()) }
+        }
+    }
+    let keep_short_core_only = pref.len() <= 3 && !has_core && lang.is_core(pref)
+    let trusted_ext = Vec.new<str>()
+    if pref.len() >= 4 && has_trusted {
+        for i in range.0..range.1 {
+            if lang.words[i] != pref && lang.trusted[i] { trusted_ext.push(lang.words[i].clone()) }
+        }
+        for w in extra_learned {
+            if w != pref { trusted_ext.push(w.clone()) }
+        }
+    }
+    let bonuses = p.user_history.completion_bonuses(p.words.last)
+    if p.continuation(p.words.prev, p.words.last) is .Some(w) {
+        let cur = bonuses.lookup(w) ?? 0
+        bonuses.insert(w.clone(), cur + 8000)
+    }
+    let context = p.prefix_boosts(lang, pref, neural)
+    if has_tri { add_followers(mut context, lang.model, tri, [4000, 3200, 2500]) }
+    if has_bi { add_followers(mut context, lang.model, bi, [2000, 1600, 1200, 800, 400]) }
+    for w in CONVERSATION {
+        if w.starts_with(pref) {
+            let cur = context.lookup(w) ?? 0
+            context.insert(w.clone(), cur + 450)
+        }
+    }
+    let exact = pref.clone()
+    let exact_found = false
+    let scored = Vec.with_capacity<(str, i32)>(range.1 - range.0 + extra_learned.len())
+    for i in range.0..range.1 {
+        let w = lang.words[i]
+        if w == pref { exact_found = true; continue }
+        if !learned_in_lex.contains(w) {
+            if keep_short_core_only && !lang.core[i] { continue }
+            if !lang.trusted[i] && has_trusted {
+                if pref.len() <= 3 { continue }
+                let skip = false
+                for t in trusted_ext { if is_one_internal_deletion(w, t) { skip = true; break } }
+                if skip { continue }
+            }
+        }
+        let score = lang.priors[i] + (bonuses.lookup(w) ?? 0) + (context.lookup(w) ?? 0)
+        scored.push((w.clone(), score))
+    }
+    for w in extra_learned {
+        if w == pref { exact_found = true; continue }
+        let score = lang.prior(w) + (bonuses.lookup(w) ?? 0) + (context.lookup(w) ?? 0)
+        scored.push((w.clone(), score))
+    }
+    let contra = osk.language.contraction(pref)
+    if lang.known(pref) || p.user_history.user_unigram_count(pref) >= 2 {
+        let row = take_top(mut scored)
+        if exact_found {
+            if contra is .Some(word) {
+                let kept = Vec.new<str>()
+                for w in row {
+                    if w != exact && w != word { kept.push(w.clone()) }
+                }
+                let out = Vec.new<str>()
+                out.push(exact)
+                out.push(word)
+                for w in kept { if out.len() < MAX_SUGG { out.push(w.clone()) } }
+                return out
+            } else if row.is_empty() {
+                row.push(exact)
+            }
+        }
+        return row
+    }
+    if contra is .Some(word) {
+        let prior = lang.prior(word)
+        scored.push((word.clone(), prior + 5000))
+        return take_top(mut scored)
+    }
+    let best: Option<i32> = .None
+    for sc in scored {
+        if best is .None || sc.1 > (best ?? 0) { best = .Some(sc.1) }
+    }
+    if !exact_found && scored.len() == 0 { return Vec.new<str>() }
+    if scored.len() == 0 {
+        let out = Vec.new<str>()
+        out.push(exact)
+        return out
+    }
+    let full_row = scored.len() >= MAX_SUGG
+    let learned_list = Vec.new<str>()
+    for u in p.user_history.unigrams {
+        if u.count >= 2 { learned_list.push(u.word.clone()) }
+    }
+    let corrs = osk.spell.corrections(pref, false, learned_list, lang.dictionary)
+    for c in corrs {
+        let base = lang.prior(c.word)
+        if has_tri {
+            for k in 0..3u64 {
+                if tri[k] != osk.ngm.EMPTY {
+                    if lang.model.word(tri[k]) is .Some(mw) && mw == c.word {
+                        base += if k == 0 { 4000 } else if k == 1 { 3200 } else { 2500 }
+                    }
+                }
+            }
+        }
+        if correction_score(pref, c, base, neural, best, full_row) is .Some(score) {
+            scored.push((c.word.clone(), score))
+        }
+    }
+    if scored.is_empty() {
+        let out = Vec.new<str>()
+        if exact_found { out.push(exact) }
+        return out
+    }
+    take_top(mut scored)
+}
+
+test "predictor basics" {
+    provide { std.sys.Host } {
+        let lang = osk.language.load("data")?
+        let p = Predictor.new()
+        let start = p.suggestions(lang, [])
+        assert !start.is_empty() && start.len() <= MAX_SUGG
+        let q = Predictor.new()
+        q.char('t')
+        let s = q.suggestions(lang, [])
+        assert !s.is_empty()
+        for w in s { assert w.starts_with("t") }
+        q.commit("zygote")
+        assert q.learned_words().len() > 0
+        assert q.is_learned("zygote")
+        q.reset()
+        q.commit("the")
+        assert q.context_prompt() is .Some("the")
+        q.space()
+        assert q.context_prompt() is .None
+    }
+}

@@ -1,0 +1,187 @@
+namespace osk.theme
+
+// 12 OLED-first dark color schemes for osk: 6 calm/muted + 6 vivid/crisp.
+
+pub const DEFAULT_THEME_IDX: u64 = 6
+pub const THEME_COUNT: u64 = 12
+
+pub struct Theme {
+    pub name: str
+    pub case_bg: u32
+    pub key: u32
+    pub key_hov: u32
+    pub key_mod: u32
+    pub key_txt: u32
+    pub mod_txt: u32
+    pub accent: u32
+    pub ink: u32
+    pub on_bg: u32
+    pub on_txt: u32
+    pub key_press: u32
+    pub edge: u32
+    pub close: u32
+}
+
+pub fn themes() -> Vec<Theme> {
+    let out = Vec.with_capacity<Theme>(12)
+    out.push(Theme {
+        name: "Pitch Mono",
+        case_bg: 0x000000, key: 0x0b0b0b, key_hov: 0x1d1d1d, key_mod: 0x070707,
+        key_txt: 0xffffff, mod_txt: 0x8e8e93, accent: 0xffffff, ink: 0x000000,
+        on_bg: 0x262626, on_txt: 0xffffff, key_press: 0xffffff, edge: 0x262626, close: 0xff453a,
+    })
+    out.push(Theme {
+        name: "Catppuccin",
+        case_bg: 0x000000, key: 0x14141f, key_hov: 0x24273a, key_mod: 0x0d0d16,
+        key_txt: 0xcdd6f4, mod_txt: 0x7f849c, accent: 0xcba6f7, ink: 0x11111b,
+        on_bg: 0x261f38, on_txt: 0xdcc5fb, key_press: 0xcba6f7, edge: 0x262638, close: 0xf38ba8,
+    })
+    out.push(Theme {
+        name: "Rose Dust",
+        case_bg: 0x000000, key: 0x141016, key_hov: 0x261f29, key_mod: 0x0e0b10,
+        key_txt: 0xe0d6dc, mod_txt: 0x8f7d88, accent: 0xd49ea8, ink: 0x1a0e11,
+        on_bg: 0x2d1f24, on_txt: 0xe8c4ca, key_press: 0xd49ea8, edge: 0x2b2229, close: 0xd97e8a,
+    })
+    out.push(Theme {
+        name: "Nord Slate",
+        case_bg: 0x000000, key: 0x10151e, key_hov: 0x1e2736, key_mod: 0x0b0f16,
+        key_txt: 0xd8dee9, mod_txt: 0x76859b, accent: 0x8faec9, ink: 0x0a131c,
+        on_bg: 0x1b2938, on_txt: 0xbcd3e6, key_press: 0x8faec9, edge: 0x212c3d, close: 0xc97b84,
+    })
+    out.push(Theme {
+        name: "Sage Mist",
+        case_bg: 0x080c0a, key: 0x121b16, key_hov: 0x1e2c24, key_mod: 0x0d1410,
+        key_txt: 0xd8e3db, mod_txt: 0x778c7e, accent: 0x8fb59c, ink: 0x0a140e,
+        on_bg: 0x1c2d23, on_txt: 0xb9d6c2, key_press: 0x8fb59c, edge: 0x213328, close: 0xd18181,
+    })
+    out.push(Theme {
+        name: "Sandstone",
+        case_bg: 0x0d0b09, key: 0x1a1511, key_hov: 0x2b231d, key_mod: 0x14100d,
+        key_txt: 0xe8dfd5, mod_txt: 0x948374, accent: 0xcab092, ink: 0x17110a,
+        on_bg: 0x2e251b, on_txt: 0xe2cfb6, key_press: 0xcab092, edge: 0x332922, close: 0xc97b6f,
+    })
+    out.push(Theme {
+        name: "Carbon Mint",
+        case_bg: 0x090d14, key: 0x131a26, key_hov: 0x222d40, key_mod: 0x0e141f,
+        key_txt: 0xe2eaf4, mod_txt: 0x76859e, accent: 0x2dd4bf, ink: 0x031f1b,
+        on_bg: 0x103330, on_txt: 0x5eead4, key_press: 0x2dd4bf, edge: 0x223044, close: 0xf87171,
+    })
+    out.push(Theme {
+        name: "Abyss Coral",
+        case_bg: 0x020c10, key: 0x071b22, key_hov: 0x10313d, key_mod: 0x05141a,
+        key_txt: 0xd8f3f5, mod_txt: 0x5c96a1, accent: 0xff6b6b, ink: 0x1a0606,
+        on_bg: 0x36181c, on_txt: 0xff9494, key_press: 0xff6b6b, edge: 0x123c47, close: 0xff6b6b,
+    })
+    out.push(Theme {
+        name: "Phosphor",
+        case_bg: 0x000000, key: 0x041008, key_hov: 0x0a2614, key_mod: 0x020b05,
+        key_txt: 0x39ff88, mod_txt: 0x269956, accent: 0x00e676, ink: 0x001a0b,
+        on_bg: 0x0a2e18, on_txt: 0x69ffab, key_press: 0x00e676, edge: 0x0e381e, close: 0xff5252,
+    })
+    out.push(Theme {
+        name: "Amber CRT",
+        case_bg: 0x000000, key: 0x120a02, key_hov: 0x281705, key_mod: 0x0c0601,
+        key_txt: 0xffbe55, mod_txt: 0xb37426, accent: 0xff8c00, ink: 0x1a0c00,
+        on_bg: 0x331c05, on_txt: 0xffcf7a, key_press: 0xff8c00, edge: 0x3d2408, close: 0xff5252,
+    })
+    out.push(Theme {
+        name: "Laser Rose",
+        case_bg: 0x000000, key: 0x13050c, key_hov: 0x2b0b1c, key_mod: 0x0d0308,
+        key_txt: 0xffd6e7, mod_txt: 0xb35d81, accent: 0xff2a70, ink: 0x1a020a,
+        on_bg: 0x3b0b1e, on_txt: 0xff7aa8, key_press: 0xff2a70, edge: 0x400e24, close: 0xff2a70,
+    })
+    out.push(Theme {
+        name: "Cobalt Spark",
+        case_bg: 0x030816, key: 0x091530, key_hov: 0x132752, key_mod: 0x060f24,
+        key_txt: 0xdceaff, mod_txt: 0x6285ba, accent: 0x38bdf8, ink: 0x031826,
+        on_bg: 0x0c2d4a, on_txt: 0x7dd3fc, key_press: 0x38bdf8, edge: 0x163161, close: 0xf87171,
+    })
+    out
+}
+
+pub fn theme_at(idx: u64) -> Theme {
+    let all = themes()
+    if idx < all.len() { all[idx].clone() } else { all[DEFAULT_THEME_IDX].clone() }
+}
+
+pub fn mix_rgb(a: u32, b: u32, t: f64) -> u32 {
+    let u = t.clamp(0.0, 1.0)
+    let ar = ((a >> 16) & 0xFF).to_f64()
+    let ag = ((a >> 8) & 0xFF).to_f64()
+    let ab = (a & 0xFF).to_f64()
+    let br = ((b >> 16) & 0xFF).to_f64()
+    let bg = ((b >> 8) & 0xFF).to_f64()
+    let bb = (b & 0xFF).to_f64()
+    let r = (ar + (br - ar) * u + 0.5).floor().to_u32() & 0xFF
+    let g = (ag + (bg - ag) * u + 0.5).floor().to_u32() & 0xFF
+    let bl = (ab + (bb - ab) * u + 0.5).floor().to_u32() & 0xFF
+    (r << 16) | (g << 8) | bl
+}
+
+pub fn mix_theme(a: Theme, b: Theme, t: f64) -> Theme {
+    if t <= 0.001 { return a.clone() }
+    if t >= 0.999 { return b.clone() }
+    Theme {
+        name: b.name.clone(),
+        case_bg: osk.theme.mix_rgb(a.case_bg, b.case_bg, t),
+        key: osk.theme.mix_rgb(a.key, b.key, t),
+        key_hov: osk.theme.mix_rgb(a.key_hov, b.key_hov, t),
+        key_mod: osk.theme.mix_rgb(a.key_mod, b.key_mod, t),
+        key_txt: osk.theme.mix_rgb(a.key_txt, b.key_txt, t),
+        mod_txt: osk.theme.mix_rgb(a.mod_txt, b.mod_txt, t),
+        accent: osk.theme.mix_rgb(a.accent, b.accent, t),
+        ink: osk.theme.mix_rgb(a.ink, b.ink, t),
+        on_bg: osk.theme.mix_rgb(a.on_bg, b.on_bg, t),
+        on_txt: osk.theme.mix_rgb(a.on_txt, b.on_txt, t),
+        key_press: osk.theme.mix_rgb(a.key_press, b.key_press, t),
+        edge: osk.theme.mix_rgb(a.edge, b.edge, t),
+        close: osk.theme.mix_rgb(a.close, b.close, t),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn index_by_name(name: str) -> Option<u64> {
+    let needle = ascii_lower(name.trim())
+    let all = themes()
+    for i in 0..all.len() {
+        if ascii_lower(all[i].name) == needle { return .Some(i) }
+    }
+    let alias: Option<str> = match needle {
+        "default" => .Some("Carbon Mint")
+        "abyss" | "volcanic" => .Some("Abyss Coral")
+        "catppuccin" | "catppuccin mocha" | "catppuccin oled" | "dracula" | "tokyo"
+        | "kanagawa" | "ultraviolet" => .Some("Catppuccin")
+        "gruvbox" | "espresso" => .Some("Sandstone")
+        "everforest" | "forest moss" => .Some("Sage Mist")
+        "nord" => .Some("Nord Slate")
+        "rose pine" => .Some("Rose Dust")
+        "solarized" => .Some("Cobalt Spark")
+        "solar gold" => .Some("Amber CRT")
+        "cyberpunk" => .Some("Laser Rose")
+        _ => .None
+    }
+    if alias is .Some(a) {
+        for i in 0..all.len() {
+            if all[i].name == a { return .Some(i) }
+        }
+    }
+    .None
+}
+
+test "themes count and alias lookup" {
+    let all = themes()
+    assert all.len() == THEME_COUNT
+    assert theme_at(DEFAULT_THEME_IDX).name == "Carbon Mint"
+    assert index_by_name("default") == .Some(DEFAULT_THEME_IDX)
+    assert index_by_name("Abyss") == index_by_name("Abyss Coral")
+    assert index_by_name("DRACULA") == index_by_name("Catppuccin")
+    assert index_by_name("unknown-theme") is .None
+}

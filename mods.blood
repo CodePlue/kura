@@ -1,0 +1,358 @@
+namespace osk.mods
+
+/// State of one modifier.
+@derive(Copy, Eq)
+pub enum ModKeyState { Off, Locked }
+pub fn ModKeyState.is_active(me: ModKeyState) -> bool { !(me is .Off) }
+
+pub const MOD_SHIFT: u64 = 0
+pub const MOD_CTRL: u64 = 1
+pub const MOD_ALT: u64 = 2
+pub const MOD_META: u64 = 3
+pub const NMODS: u64 = 4
+pub const HOLD_MS: u64 = 200
+pub const SUPER_DOUBLE_CLICK_MS: u64 = 280
+
+/// Modifier slot for a KEY_* code.
+pub fn mod_index(code: u16) -> Option<u64> {
+    match code {
+        osk.key.KEY_LEFTSHIFT | osk.key.KEY_RIGHTSHIFT => .Some(MOD_SHIFT)
+        osk.key.KEY_LEFTCTRL | osk.key.KEY_RIGHTCTRL => .Some(MOD_CTRL)
+        osk.key.KEY_LEFTALT | osk.key.KEY_RIGHTALT => .Some(MOD_ALT)
+        osk.key.KEY_LEFTMETA | osk.key.KEY_RIGHTMETA => .Some(MOD_META)
+        _ => .None
+    }
+}
+
+pub fn next_state(cur: ModKeyState) -> ModKeyState {
+    match cur {
+        .Off => .Locked
+        .Locked => .Off
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Casing {
+    pub shift: bool
+    pub caps: bool
+}
+pub fn Casing.new() -> Casing { Casing { shift: false, caps: false } }
+pub fn Casing.letter_upper(me: Casing) -> bool { me.shift != me.caps }
+pub fn Casing.symbol_shift(me: Casing) -> bool { me.shift }
+
+@derive(Copy, Eq)
+pub struct StickyMods {
+    pub ctrl: Option<u16>
+    pub alt: Option<u16>
+    pub meta: Option<u16>
+}
+
+pub fn StickyMods.new() -> StickyMods {
+    StickyMods { ctrl: .None, alt: .None, meta: .None }
+}
+pub fn StickyMods.is_empty(me: StickyMods) -> bool {
+    me.ctrl.is_none() && me.alt.is_none() && me.meta.is_none()
+}
+pub fn StickyMods.count(me: StickyMods) -> u64 {
+    (if me.ctrl.is_some() { 1u64 } else { 0 })
+        + (if me.alt.is_some() { 1u64 } else { 0 })
+        + (if me.meta.is_some() { 1u64 } else { 0 })
+}
+pub fn StickyMods.codes(me: StickyMods) -> [Option<u16>; 3] {
+    [me.ctrl, me.alt, me.meta]
+}
+
+
+@derive(Copy, Eq)
+pub enum LatchPress { Down { code: u16, at: u64 }, Held { code: u16 } }
+
+@derive(Copy, Eq)
+pub enum MetaTap { Down { code: u16 }, Pending { code: u16, at: u64 } }
+
+@derive(Copy, Eq)
+pub struct LatchEffect {
+    pub release: Option<u16>
+    pub press: Option<u16>
+}
+pub fn LatchEffect.none() -> LatchEffect { LatchEffect { release: .None, press: .None } }
+
+@derive(Copy, Eq)
+pub enum MomentaryClick {
+    Tap
+    Pending
+    Locked { hold: Option<u16> }
+    Unlocked { release: Option<u16> }
+}
+
+pub struct ModifierEngine {
+    state: [ModKeyState; 4]
+    code: [u16; 4]
+    held: [Option<u16>; 4]
+    caps_lock: bool
+    latch_press: Option<LatchPress>
+    meta_tap: Option<MetaTap>
+}
+
+pub fn ModifierEngine.new() -> ModifierEngine {
+    ModifierEngine {
+        state: [.Off, .Off, .Off, .Off],
+        code: [0, 0, 0, 0],
+        held: [.None, .None, .None, .None],
+        caps_lock: false,
+        latch_press: .None,
+        meta_tap: .None,
+    }
+}
+
+pub fn ModifierEngine.click(mut me: ModifierEngine, code: u16) -> LatchEffect {
+    let slot = match mod_index(code) { .Some(s) => s, .None => return LatchEffect.none() }
+    let prev_held = me.held[slot]
+    me.held[slot] = .None
+    me.state[slot] = next_state(me.state[slot])
+    me.code[slot] = code
+    match me.state[slot] {
+        .Locked => {
+            me.held[slot] = .Some(code)
+            let rel: Option<u16> = match prev_held {
+                .Some(old) if old != code => Option.Some(old)
+                _ => Option<u16>.None
+            }
+            LatchEffect { release: rel, press: .Some(code) }
+        }
+        _ => LatchEffect { release: prev_held, press: .None }
+    }
+}
+
+pub fn ModifierEngine.begin_latch_press(mut me: ModifierEngine, code: u16, now: u64) {
+    if mod_index(code).is_some() {
+        me.latch_press = .Some(.Down { code, at: now })
+    }
+}
+
+pub fn ModifierEngine.latch_hold_due(me: ModifierEngine) -> Option<u64> {
+    match me.latch_press {
+        .Some(.Down { at, .. }) => .Some(at + HOLD_MS)
+        _ => .None
+    }
+}
+
+pub fn ModifierEngine.take_hold_due(mut me: ModifierEngine, now: u64) -> LatchEffect {
+    let code = match me.latch_press {
+        .Some(.Down { code, at }) => {
+            if now < at + HOLD_MS { return LatchEffect.none() }
+            code
+        }
+        _ => return LatchEffect.none()
+    }
+    let slot = match mod_index(code) { .Some(s) => s, .None => return LatchEffect.none() }
+    me.latch_press = .Some(.Held { code })
+    me.state[slot] = .Off
+    me.code[slot] = code
+    let old = me.held[slot]
+    me.held[slot] = .Some(code)
+    match old {
+        .Some(o) if o == code => LatchEffect.none()
+        .Some(o) => LatchEffect { release: .Some(o), press: .Some(code) }
+        .None => LatchEffect { release: .None, press: .Some(code) }
+    }
+}
+
+pub fn ModifierEngine.end_latch_press(mut me: ModifierEngine) -> LatchEffect {
+    let lp = me.latch_press
+    me.latch_press = .None
+    match lp {
+        .Some(.Down { code, .. }) => me.click(code)
+        .Some(.Held { code }) => {
+            if mod_index(code) is .Some(slot) {
+                if me.held[slot] is .Some(h) && h == code {
+                    me.held[slot] = .None
+                }
+                me.state[slot] = .Off
+            }
+            LatchEffect { release: .Some(code), press: .None }
+        }
+        .None => LatchEffect.none()
+    }
+}
+
+pub fn ModifierEngine.momentary_click(mut me: ModifierEngine, code: u16, now: u64) -> MomentaryClick {
+    let slot = match mod_index(code) { .Some(s) => s, .None => return .Tap }
+    if slot == MOD_META {
+        if me.state[MOD_META].is_active() || me.held[MOD_META].is_some() {
+            let prev_held = me.held[MOD_META]
+            me.held[MOD_META] = .None
+            me.state[MOD_META] = .Off
+            me.meta_tap = .None
+            return .Unlocked { release: prev_held }
+        }
+        if me.meta_tap is .Some(.Pending { code: prev_code, at }) {
+            if prev_code == code && now < at + SUPER_DOUBLE_CLICK_MS {
+                // Keep wrap-per-tap locking instead of physically holding Meta on the
+                // backend so compositor Super+click window-move bindings cannot steal
+                // pointer clicks from the on-screen keyboard.
+                me.meta_tap = .None
+                me.state[MOD_META] = .Locked
+                me.code[MOD_META] = code
+                me.held[MOD_META] = .None
+                return .Locked { hold: .None }
+            }
+        }
+        me.meta_tap = .Some(.Down { code })
+        return .Pending
+    }
+    let prev_held = me.held[slot]
+    me.held[slot] = .None
+    me.state[slot] = next_state(me.state[slot])
+    me.code[slot] = code
+    match me.state[slot] {
+        .Locked => {
+            let hold: Option<u16> = if slot == MOD_ALT { Option.Some(code) } else { Option.None }
+            me.held[slot] = hold
+            .Locked { hold }
+        }
+        .Off => .Unlocked { release: prev_held }
+    }
+}
+
+pub fn ModifierEngine.end_meta_press(mut me: ModifierEngine, now: u64) {
+    if me.meta_tap is .Some(.Down { code }) {
+        me.meta_tap = .Some(.Pending { code, at: now })
+    }
+}
+
+pub fn ModifierEngine.meta_tap_due(me: ModifierEngine) -> Option<u64> {
+    match me.meta_tap {
+        .Some(.Pending { at, .. }) => .Some(at + SUPER_DOUBLE_CLICK_MS)
+        _ => .None
+    }
+}
+
+pub fn ModifierEngine.take_meta_tap_due(mut me: ModifierEngine, now: u64) -> Option<u16> {
+    match me.meta_tap {
+        .Some(.Pending { code, at }) => {
+            if now >= at + SUPER_DOUBLE_CLICK_MS {
+                me.meta_tap = .None
+                .Some(code)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn ModifierEngine.flush_pending_meta_tap(mut me: ModifierEngine) -> Option<u16> {
+    match me.meta_tap {
+        .Some(.Pending { code, .. }) => {
+            me.meta_tap = .None
+            .Some(code)
+        }
+        _ => .None
+    }
+}
+pub fn ModifierEngine.toggle_caps(mut me: ModifierEngine) { me.caps_lock = !me.caps_lock }
+pub fn ModifierEngine.caps_lock(me: ModifierEngine) -> bool { me.caps_lock }
+pub fn ModifierEngine.state(me: ModifierEngine, slot: u64) -> ModKeyState { me.state[slot] }
+pub fn ModifierEngine.code(me: ModifierEngine, slot: u64) -> u16 { me.code[slot] }
+
+pub fn ModifierEngine.shift_active(me: ModifierEngine) -> bool {
+    me.state[MOD_SHIFT].is_active() || (me.held[MOD_SHIFT] is .Some(_))
+}
+pub fn ModifierEngine.casing(me: ModifierEngine) -> Casing {
+    Casing { shift: me.shift_active(), caps: me.caps_lock }
+}
+pub fn ModifierEngine.tap_casing(me: ModifierEngine) -> Casing {
+    Casing {
+        shift: me.shift_active() && (me.held[MOD_SHIFT] is .None),
+        caps: me.caps_lock,
+    }
+}
+pub fn ModifierEngine.take_held(mut me: ModifierEngine, slot: u64) -> Option<u16> {
+    let old = me.held[slot]
+    me.held[slot] = .None
+    old
+}
+pub fn ModifierEngine.restore_held(mut me: ModifierEngine, slot: u64, code: u16) {
+    me.held[slot] = .Some(code)
+}
+pub fn ModifierEngine.sticky(me: ModifierEngine) -> StickyMods {
+    let ctrl: Option<u16> = if me.state[MOD_CTRL].is_active() || (me.held[MOD_CTRL] is .Some(_)) { Option.Some(me.code[MOD_CTRL]) } else { Option.None }
+    let alt: Option<u16> = if me.state[MOD_ALT].is_active() || (me.held[MOD_ALT] is .Some(_)) { Option.Some(me.code[MOD_ALT]) } else { Option.None }
+    let meta: Option<u16> = if me.state[MOD_META].is_active() || (me.held[MOD_META] is .Some(_)) { Option.Some(me.code[MOD_META]) } else { Option.None }
+    StickyMods { ctrl, alt, meta }
+}
+pub fn ModifierEngine.sticky_for_tap(me: ModifierEngine) -> StickyMods {
+    let s = me.sticky()
+    if me.held[MOD_CTRL] is .Some(_) { s.ctrl = .None }
+    if me.held[MOD_ALT] is .Some(_) { s.alt = .None }
+    if me.held[MOD_META] is .Some(_) { s.meta = .None }
+    s
+}
+pub fn ModifierEngine.release_held(mut me: ModifierEngine) -> [Option<u16>; 4] {
+    me.latch_press = .None
+    me.meta_tap = .None
+    let out = [Option<u16>.None, Option<u16>.None, Option<u16>.None, Option<u16>.None]
+    for slot in 0..NMODS {
+        out[slot] = me.held[slot]
+        me.held[slot] = .None
+        me.state[slot] = .Off
+    }
+    out
+}
+pub fn ModifierEngine.slot_visual(me: ModifierEngine, slot: u64) -> (ModKeyState, u16) {
+    if me.held[slot] is .Some(code) {
+        return (.Locked, code)
+    }
+    (me.state[slot], me.code[slot])
+}
+pub fn ModifierEngine.key_visual(me: ModifierEngine, k: osk.key.Key) -> ModKeyState {
+    match k.kind {
+        .Inject { code, click: .Caps } if code == osk.key.KEY_CAPSLOCK => {
+            if me.caps_lock { .Locked } else { .Off }
+        }
+        .Inject { code, click: .Latch | .Momentary } => {
+            if mod_index(code) is .Some(idx) {
+                let pair = me.slot_visual(idx)
+                if pair.0.is_active() && pair.1 == code { pair.0 } else { .Off }
+            } else { .Off }
+        }
+        _ => .Off
+    }
+}
+
+test "modifier transitions" {
+    assert mod_index(osk.key.KEY_LEFTSHIFT) == .Some(MOD_SHIFT)
+    assert next_state(.Off) is .Locked
+    assert next_state(.Locked) is .Off
+    let m = ModifierEngine.new()
+    m.click(osk.key.KEY_LEFTSHIFT)
+    m.click(osk.key.KEY_LEFTCTRL)
+    m.click(osk.key.KEY_LEFTCTRL)
+    m.click(osk.key.KEY_LEFTALT)
+    m.click(osk.key.KEY_LEFTMETA)
+    assert m.state(MOD_SHIFT) is .Locked
+    assert m.state(MOD_CTRL) is .Off
+    assert m.state(MOD_ALT) is .Locked
+    assert m.state(MOD_META) is .Locked
+
+    // Super tap vs double-click hold
+    let s = ModifierEngine.new()
+    assert s.momentary_click(osk.key.KEY_LEFTMETA, 100) is .Pending
+    s.end_meta_press(150)
+    assert s.meta_tap_due() == .Some(150 + SUPER_DOUBLE_CLICK_MS)
+    assert s.take_meta_tap_due(150 + SUPER_DOUBLE_CLICK_MS - 1) is .None
+    assert s.take_meta_tap_due(150 + SUPER_DOUBLE_CLICK_MS) == .Some(osk.key.KEY_LEFTMETA)
+    assert s.state(MOD_META) is .Off
+
+    assert s.momentary_click(osk.key.KEY_LEFTMETA, 1000) is .Pending
+    s.end_meta_press(1050)
+    assert s.momentary_click(osk.key.KEY_LEFTMETA, 1180) == .Locked { hold: .None }
+    assert s.state(MOD_META) is .Locked
+    assert s.sticky().meta == .Some(osk.key.KEY_LEFTMETA)
+    assert s.sticky_for_tap().meta == .Some(osk.key.KEY_LEFTMETA)
+    assert s.slot_visual(MOD_META) == (.Locked, osk.key.KEY_LEFTMETA)
+    assert s.meta_tap_due() is .None
+    assert s.momentary_click(osk.key.KEY_LEFTMETA, 1500) == .Unlocked { release: .None }
+    assert s.state(MOD_META) is .Off
+    assert s.sticky().meta is .None
+}

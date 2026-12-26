@@ -1,0 +1,130 @@
+namespace osk.preview
+
+// Reusable interactive 1-9 native preview harness for osk visual/motion experiments.
+//
+// How to use for future design explorations:
+//   1. Set DEFAULT_ACTIVE = true (or launch with `--preview [N]` / `OSK_PREVIEW=1`).
+//   2. Set EXPERIMENT_NAME, variant_label(0..9), and the styling/draw hooks below.
+//   3. Rebuild `kura` — pressing 1-9 (and 0 for baseline) on the
+//      keyboard switches variants live with a top-bar toast without injecting digits.
+//   4. Once the user picks a winner, fold it into the main renderer and set
+//      DEFAULT_ACTIVE = false.
+
+pub const DEFAULT_ACTIVE: bool = false
+pub const DEFAULT_VARIANT: u64 = 1
+pub const EXPERIMENT_NAME: str = "None"
+
+@derive(Copy, Eq)
+pub struct PreviewState {
+    pub active: bool
+    pub variant: u64
+}
+
+pub fn PreviewState.off() -> PreviewState {
+    PreviewState { active: false, variant: 0 }
+}
+
+pub fn PreviewState.from_env() -> PreviewState needs { std.sys.Env } {
+    if std.sys.Env.var("OSK_PREVIEW") is .Some(raw) {
+        let s = raw.trim()
+        if s == "0" || s == "false" || s == "off" {
+            return PreviewState.off()
+        }
+        let parsed = try { std.num.parse_u64(s)? } catch {
+            std.Malformed { .. } => DEFAULT_VARIANT
+            std.Overflow { .. } => DEFAULT_VARIANT
+        }
+        return PreviewState { active: true, variant: if parsed <= 9 { parsed } else { DEFAULT_VARIANT } }
+    }
+    if DEFAULT_ACTIVE {
+        PreviewState { active: true, variant: DEFAULT_VARIANT }
+    } else {
+        PreviewState.off()
+    }
+}
+
+pub fn PreviewState.enable(mut me: PreviewState, variant: u64) {
+    me.active = true
+    me.variant = if variant <= 9 { variant } else { DEFAULT_VARIANT }
+}
+
+pub fn PreviewState.cache_key(me: PreviewState) -> u64 {
+    if me.active { me.variant + 1 } else { 0 }
+}
+
+pub fn variant_label(variant: u64) -> str {
+    if variant == 0 { "0 · Baseline" } else { "Preview $variant/9" }
+}
+
+// Intercepts OSK number keys 0-9 while preview mode is active, returning the toast label.
+pub fn PreviewState.select_key(mut me: PreviewState, code: u16) -> Option<str> {
+    if !me.active { return .None }
+    let picked: Option<u64> = match code {
+        osk.key.KEY_0 => .Some(0)
+        osk.key.KEY_1 => .Some(1)
+        osk.key.KEY_2 => .Some(2)
+        osk.key.KEY_3 => .Some(3)
+        osk.key.KEY_4 => .Some(4)
+        osk.key.KEY_5 => .Some(5)
+        osk.key.KEY_6 => .Some(6)
+        osk.key.KEY_7 => .Some(7)
+        osk.key.KEY_8 => .Some(8)
+        osk.key.KEY_9 => .Some(9)
+        _ => .None
+    }
+    if picked is .Some(v) {
+        me.variant = v
+        return .Some(variant_label(v))
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct KeyCapOverride {
+    pub bg_rgb: u32
+    pub bd_rgb: u32
+    pub bd_alpha: f64
+    pub bw: f64
+}
+
+pub fn keycap_style(
+    p: PreviewState,
+    _is_mod: bool,
+    _is_enter: bool,
+    _is_active: bool,
+    bg_rgb: u32,
+    bd_rgb: u32,
+    bw: f64,
+    _t: osk.theme.Theme,
+) -> KeyCapOverride {
+    let _ = p
+    KeyCapOverride { bg_rgb, bd_rgb, bd_alpha: 1.0, bw }
+}
+
+pub fn draw_keycap_overlay(
+    _g: osk.gfx.Canvas,
+    _p: PreviewState,
+    _kr: osk.geometry.Rect,
+    _key_r: f64,
+    _is_mod: bool,
+    _is_enter: bool,
+    _is_active: bool,
+    _alpha: f64,
+    _t: osk.theme.Theme,
+) needs { osk.platform.Native } {
+}
+
+test "preview state selects 0-9 when active and ignores when inactive" {
+    let off = PreviewState.off()
+    assert off.select_key(osk.key.KEY_3) is .None
+    assert off.cache_key() == 0
+
+    let on = PreviewState { active: true, variant: 1 }
+    assert on.cache_key() == 2
+    assert on.select_key(osk.key.KEY_5) is .Some(_)
+    assert on.variant == 5
+    assert on.cache_key() == 6
+    assert on.select_key(osk.key.KEY_0) is .Some(_)
+    assert on.variant == 0
+    assert on.select_key(osk.key.KEY_A) is .None
+}

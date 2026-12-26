@@ -1,0 +1,1524 @@
+namespace osk.win32
+
+// Pure-Blood Windows platform integration (zero C source files, zero third-party DLLs):
+// - Evdev KEY_* -> Win32 VK/ScanCode translation + SendInput (keystrokes & Unicode)
+// - Non-activating per-pixel-alpha layered overlay window (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+// - WinMM 16 kHz mono microphone capture (CALLBACK_EVENT, zero COM)
+// - Win32 Event wakeup, Named Pipe IPC for osk-voice daemon, foreground app detection
+// - Win32 SetupAPI + HID transport for VIA keyboards
+
+priv const INPUT_KEYBOARD: u32 = 1
+priv const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001
+priv const KEYEVENTF_KEYUP: u32 = 0x0002
+priv const KEYEVENTF_UNICODE: u32 = 0x0004
+priv const KEYEVENTF_SCANCODE: u32 = 0x0008
+priv const MAPVK_VK_TO_VSC: u32 = 0
+
+priv const WS_POPUP: u32 = 0x80000000u32
+priv const WS_EX_TOPMOST: u32 = 0x00000008u32
+priv const WS_EX_TRANSPARENT: u32 = 0x00000020u32
+priv const WS_EX_TOOLWINDOW: u32 = 0x00000080u32
+priv const WS_EX_LAYERED: u32 = 0x00080000u32
+priv const WS_EX_NOACTIVATE: u32 = 0x08000000u32
+
+priv const SW_HIDE: i32 = 0
+priv const SW_SHOWNOACTIVATE: i32 = 4
+priv const HWND_TOPMOST: i64 = -1
+priv const HWND_NOTOPMOST: i64 = -2
+priv const SWP_NOSIZE: u32 = 0x0001
+priv const SWP_NOMOVE: u32 = 0x0002
+priv const SWP_NOZORDER: u32 = 0x0004
+priv const SWP_NOACTIVATE: u32 = 0x0010
+priv const SWP_SHOWWINDOW: u32 = 0x0040
+
+priv const ULW_ALPHA: u32 = 0x00000002
+priv const AC_SRC_OVER: u8 = 0
+priv const AC_SRC_ALPHA: u8 = 1
+priv const DIB_RGB_COLORS: u32 = 0
+priv const BI_RGB: u32 = 0
+
+priv const GWLP_USERDATA: i32 = -21
+priv const GWL_STYLE: i32 = -16
+priv const ES_PASSWORD: u64 = 0x0020u64
+priv const MONITOR_DEFAULTTOPRIMARY: u32 = 1
+priv const IDC_ARROW: u64 = 32512
+priv const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: i64 = -4
+priv const SPI_GETWORKAREA: u32 = 0x0030
+
+priv const SM_XVIRTUALSCREEN: i32 = 76
+priv const SM_YVIRTUALSCREEN: i32 = 77
+priv const SM_CXVIRTUALSCREEN: i32 = 78
+priv const SM_CYVIRTUALSCREEN: i32 = 79
+priv const WM_DESTROY: u32 = 0x0002
+priv const WM_CLOSE: u32 = 0x0010
+priv const WM_MOUSEACTIVATE: u32 = 0x0021
+priv const WM_NCHITTEST: u32 = 0x0084
+priv const WM_MOUSEMOVE: u32 = 0x0200
+priv const WM_LBUTTONDOWN: u32 = 0x0201
+priv const WM_LBUTTONUP: u32 = 0x0202
+priv const WM_RBUTTONDOWN: u32 = 0x0204
+priv const WM_RBUTTONUP: u32 = 0x0205
+priv const WM_MBUTTONDOWN: u32 = 0x0207
+priv const WM_MBUTTONUP: u32 = 0x0208
+priv const WM_MOUSEWHEEL: u32 = 0x020A
+priv const WM_CAPTURECHANGED: u32 = 0x0215
+priv const WM_POINTERUPDATE: u32 = 0x0245
+priv const WM_POINTERDOWN: u32 = 0x0246
+priv const WM_POINTERUP: u32 = 0x0247
+priv const WM_POINTERLEAVE: u32 = 0x024A
+priv const WM_POINTERCAPTURECHANGED: u32 = 0x024C
+priv const WM_MOUSELEAVE: u32 = 0x02A3
+priv const WM_DPICHANGED: u32 = 0x02E0
+
+priv const MA_NOACTIVATE: i64 = 3
+priv const HTCLIENT: i64 = 1
+priv const HTTRANSPARENT: i64 = -1
+priv const TME_LEAVE: u32 = 0x00000002
+priv const PM_REMOVE: u32 = 0x0001
+priv const QS_ALLINPUT: u32 = 0x04FF
+priv const INFINITE_MS: u32 = 0xFFFFFFFFu32
+priv const WAIT_OBJECT_0: u32 = 0
+
+priv const BTN_LEFT_CODE: f64 = 272.0
+priv const BTN_RIGHT_CODE: f64 = 273.0
+priv const BTN_MIDDLE_CODE: f64 = 274.0
+
+// Ring-buffer layout in unmanaged WinEventBuf (2624 bytes)
+priv const EVBUF_CAP: u64 = 64
+priv const EVBUF_HDR_BYTES: u64 = 64
+priv const EVBUF_SLOT_BYTES: u64 = 40
+priv const EVBUF_TOTAL_BYTES: u64 = 64 + 64 * 40
+
+priv const OFF_HEAD: u64 = 0
+priv const OFF_TAIL: u64 = 4
+priv const OFF_SCALE_120: u64 = 8
+priv const OFF_CLICK_THROUGH: u64 = 12
+priv const OFF_TRACKING: u64 = 16
+priv const OFF_HAS_SCREEN: u64 = 20
+priv const OFF_LAST_SX: u64 = 24
+priv const OFF_LAST_SY: u64 = 28
+priv const OFF_BUTTONS: u64 = 32
+priv const OFF_ACTIVE_PTR: u64 = 36
+priv const OFF_PTR_SX: u64 = 40
+priv const OFF_PTR_SY: u64 = 44
+priv const OFF_DPI_DIRTY: u64 = 48
+
+// WinMM constants
+priv const WAVE_FORMAT_PCM: u16 = 1
+priv const WAVE_MAPPER: u32 = 0xFFFFFFFFu32
+priv const CALLBACK_EVENT: u32 = 0x00050000u32
+priv const WHDR_DONE: u32 = 0x00000001u32
+priv const WINMM_NBUF: u64 = 16
+priv const WINMM_SAMPLES: u64 = 480
+priv const WINMM_BUF_BYTES: u64 = 480 * 2 // 960 bytes (30 ms @ 16 kHz mono 16-bit)
+priv const WAVEHDR_BYTES: u64 = 48
+
+// Kernel32 / Named Pipe / Process / HID constants
+priv const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const GENERIC_READ: u32 = 0x80000000u32
+priv const GENERIC_WRITE: u32 = 0x40000000u32
+priv const FILE_SHARE_READ_WRITE: u32 = 0x00000003u32
+priv const OPEN_EXISTING: u32 = 3
+priv const FILE_FLAG_OVERLAPPED: u32 = 0x40000000u32
+priv const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000u32
+priv const PIPE_ACCESS_DUPLEX: u32 = 0x00000003u32
+priv const PIPE_TYPE_BYTE: u32 = 0x00000000u32
+priv const PIPE_WAIT: u32 = 0x00000000u32
+priv const ERROR_BROKEN_PIPE: u32 = 109
+priv const ERROR_NO_DATA: u32 = 232
+priv const ERROR_PIPE_CONNECTED: u32 = 535
+priv const ERROR_IO_PENDING: u32 = 997
+priv const HID_TIMEOUT_MS: u32 = 250
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const DIGCF_PRESENT_INTERFACE: u32 = 0x00000012u32 // DIGCF_PRESENT (0x2) | DIGCF_DEVICEINTERFACE (0x10)
+priv const HIDP_STATUS_SUCCESS: i32 = 0x00110000
+
+// =========================================================================
+// Section 1: Linux evdev KEY_* -> Win32 (VK, ScanCode, Extended) mapping
+// =========================================================================
+
+@derive(Copy, Eq)
+pub struct WinKeySpec {
+    pub vk: u16
+    pub scan: u16
+    pub extended: bool
+}
+
+pub fn evdev_to_win_key(code: u16) -> Option<WinKeySpec> {
+    // Letters, digits, punctuation, primary row keys (IBM Set 1 scancodes match evdev 1..88!)
+    match code {
+        1 => .Some(WinKeySpec { vk: 0x1B, scan: 0x01, extended: false }) // KEY_ESC
+        2 => .Some(WinKeySpec { vk: 0x31, scan: 0x02, extended: false }) // 1
+        3 => .Some(WinKeySpec { vk: 0x32, scan: 0x03, extended: false }) // 2
+        4 => .Some(WinKeySpec { vk: 0x33, scan: 0x04, extended: false }) // 3
+        5 => .Some(WinKeySpec { vk: 0x34, scan: 0x05, extended: false }) // 4
+        6 => .Some(WinKeySpec { vk: 0x35, scan: 0x06, extended: false }) // 5
+        7 => .Some(WinKeySpec { vk: 0x36, scan: 0x07, extended: false }) // 6
+        8 => .Some(WinKeySpec { vk: 0x37, scan: 0x08, extended: false }) // 7
+        9 => .Some(WinKeySpec { vk: 0x38, scan: 0x09, extended: false }) // 8
+        10 => .Some(WinKeySpec { vk: 0x39, scan: 0x0A, extended: false }) // 9
+        11 => .Some(WinKeySpec { vk: 0x30, scan: 0x0B, extended: false }) // 0
+        12 => .Some(WinKeySpec { vk: 0xBD, scan: 0x0C, extended: false }) // VK_OEM_MINUS
+        13 => .Some(WinKeySpec { vk: 0xBB, scan: 0x0D, extended: false }) // VK_OEM_PLUS (=)
+        14 => .Some(WinKeySpec { vk: 0x08, scan: 0x0E, extended: false }) // VK_BACK
+        15 => .Some(WinKeySpec { vk: 0x09, scan: 0x0F, extended: false }) // VK_TAB
+        16 => .Some(WinKeySpec { vk: 0x51, scan: 0x10, extended: false }) // Q
+        17 => .Some(WinKeySpec { vk: 0x57, scan: 0x11, extended: false }) // W
+        18 => .Some(WinKeySpec { vk: 0x45, scan: 0x12, extended: false }) // E
+        19 => .Some(WinKeySpec { vk: 0x52, scan: 0x13, extended: false }) // R
+        20 => .Some(WinKeySpec { vk: 0x54, scan: 0x14, extended: false }) // T
+        21 => .Some(WinKeySpec { vk: 0x59, scan: 0x15, extended: false }) // Y
+        22 => .Some(WinKeySpec { vk: 0x55, scan: 0x16, extended: false }) // U
+        23 => .Some(WinKeySpec { vk: 0x49, scan: 0x17, extended: false }) // I
+        24 => .Some(WinKeySpec { vk: 0x4F, scan: 0x18, extended: false }) // O
+        25 => .Some(WinKeySpec { vk: 0x50, scan: 0x19, extended: false }) // P
+        26 => .Some(WinKeySpec { vk: 0xDB, scan: 0x1A, extended: false }) // [
+        27 => .Some(WinKeySpec { vk: 0xDD, scan: 0x1B, extended: false }) // ]
+        28 => .Some(WinKeySpec { vk: 0x0D, scan: 0x1C, extended: false }) // VK_RETURN
+        29 => .Some(WinKeySpec { vk: 0xA2, scan: 0x1D, extended: false }) // VK_LCONTROL
+        30 => .Some(WinKeySpec { vk: 0x41, scan: 0x1E, extended: false }) // A
+        31 => .Some(WinKeySpec { vk: 0x53, scan: 0x1F, extended: false }) // S
+        32 => .Some(WinKeySpec { vk: 0x44, scan: 0x20, extended: false }) // D
+        33 => .Some(WinKeySpec { vk: 0x46, scan: 0x21, extended: false }) // F
+        34 => .Some(WinKeySpec { vk: 0x47, scan: 0x22, extended: false }) // G
+        35 => .Some(WinKeySpec { vk: 0x48, scan: 0x23, extended: false }) // H
+        36 => .Some(WinKeySpec { vk: 0x4A, scan: 0x24, extended: false }) // J
+        37 => .Some(WinKeySpec { vk: 0x4B, scan: 0x25, extended: false }) // K
+        38 => .Some(WinKeySpec { vk: 0x4C, scan: 0x26, extended: false }) // L
+        39 => .Some(WinKeySpec { vk: 0xBA, scan: 0x27, extended: false }) // ;
+        40 => .Some(WinKeySpec { vk: 0xDE, scan: 0x28, extended: false }) // '
+        41 => .Some(WinKeySpec { vk: 0xC0, scan: 0x29, extended: false }) // `
+        42 => .Some(WinKeySpec { vk: 0xA0, scan: 0x2A, extended: false }) // VK_LSHIFT
+        43 => .Some(WinKeySpec { vk: 0xDC, scan: 0x2B, extended: false }) // \
+        44 => .Some(WinKeySpec { vk: 0x5A, scan: 0x2C, extended: false }) // Z
+        45 => .Some(WinKeySpec { vk: 0x58, scan: 0x2D, extended: false }) // X
+        46 => .Some(WinKeySpec { vk: 0x43, scan: 0x2E, extended: false }) // C
+        47 => .Some(WinKeySpec { vk: 0x56, scan: 0x2F, extended: false }) // V
+        48 => .Some(WinKeySpec { vk: 0x42, scan: 0x30, extended: false }) // B
+        49 => .Some(WinKeySpec { vk: 0x4E, scan: 0x31, extended: false }) // N
+        50 => .Some(WinKeySpec { vk: 0x4D, scan: 0x32, extended: false }) // M
+        51 => .Some(WinKeySpec { vk: 0xBC, scan: 0x33, extended: false }) // ,
+        52 => .Some(WinKeySpec { vk: 0xBE, scan: 0x34, extended: false }) // .
+        53 => .Some(WinKeySpec { vk: 0xBF, scan: 0x35, extended: false }) // /
+        54 => .Some(WinKeySpec { vk: 0xA1, scan: 0x36, extended: false }) // VK_RSHIFT
+        55 => .Some(WinKeySpec { vk: 0x6A, scan: 0x37, extended: false }) // VK_MULTIPLY (KP*)
+        56 => .Some(WinKeySpec { vk: 0xA4, scan: 0x38, extended: false }) // VK_LMENU (LAlt)
+        57 => .Some(WinKeySpec { vk: 0x20, scan: 0x39, extended: false }) // VK_SPACE
+        58 => .Some(WinKeySpec { vk: 0x14, scan: 0x3A, extended: false }) // VK_CAPITAL
+        59 => .Some(WinKeySpec { vk: 0x70, scan: 0x3B, extended: false }) // F1
+        60 => .Some(WinKeySpec { vk: 0x71, scan: 0x3C, extended: false }) // F2
+        61 => .Some(WinKeySpec { vk: 0x72, scan: 0x3D, extended: false }) // F3
+        62 => .Some(WinKeySpec { vk: 0x73, scan: 0x3E, extended: false }) // F4
+        63 => .Some(WinKeySpec { vk: 0x74, scan: 0x3F, extended: false }) // F5
+        64 => .Some(WinKeySpec { vk: 0x75, scan: 0x40, extended: false }) // F6
+        65 => .Some(WinKeySpec { vk: 0x76, scan: 0x41, extended: false }) // F7
+        66 => .Some(WinKeySpec { vk: 0x77, scan: 0x42, extended: false }) // F8
+        67 => .Some(WinKeySpec { vk: 0x78, scan: 0x43, extended: false }) // F9
+        68 => .Some(WinKeySpec { vk: 0x79, scan: 0x44, extended: false }) // F10
+        69 => .Some(WinKeySpec { vk: 0x90, scan: 0x45, extended: true })  // VK_NUMLOCK
+        70 => .Some(WinKeySpec { vk: 0x91, scan: 0x46, extended: false }) // VK_SCROLL
+        71 => .Some(WinKeySpec { vk: 0x67, scan: 0x47, extended: false }) // KP7
+        72 => .Some(WinKeySpec { vk: 0x68, scan: 0x48, extended: false }) // KP8
+        73 => .Some(WinKeySpec { vk: 0x69, scan: 0x49, extended: false }) // KP9
+        74 => .Some(WinKeySpec { vk: 0x6D, scan: 0x4A, extended: false }) // VK_SUBTRACT (KP-)
+        75 => .Some(WinKeySpec { vk: 0x64, scan: 0x4B, extended: false }) // KP4
+        76 => .Some(WinKeySpec { vk: 0x65, scan: 0x4C, extended: false }) // KP5
+        77 => .Some(WinKeySpec { vk: 0x66, scan: 0x4D, extended: false }) // KP6
+        78 => .Some(WinKeySpec { vk: 0x6B, scan: 0x4E, extended: false }) // VK_ADD (KP+)
+        79 => .Some(WinKeySpec { vk: 0x61, scan: 0x4F, extended: false }) // KP1
+        80 => .Some(WinKeySpec { vk: 0x62, scan: 0x50, extended: false }) // KP2
+        81 => .Some(WinKeySpec { vk: 0x63, scan: 0x51, extended: false }) // KP3
+        82 => .Some(WinKeySpec { vk: 0x60, scan: 0x52, extended: false }) // KP0
+        83 => .Some(WinKeySpec { vk: 0x6E, scan: 0x53, extended: false }) // VK_DECIMAL (KP.)
+        87 => .Some(WinKeySpec { vk: 0x7A, scan: 0x57, extended: false }) // F11
+        88 => .Some(WinKeySpec { vk: 0x7B, scan: 0x58, extended: false }) // F12
+        96 => .Some(WinKeySpec { vk: 0x0D, scan: 0x1C, extended: true })  // KPENTER
+        97 => .Some(WinKeySpec { vk: 0xA3, scan: 0x1D, extended: true })  // VK_RCONTROL
+        98 => .Some(WinKeySpec { vk: 0x6F, scan: 0x35, extended: true })  // VK_DIVIDE (KP/)
+        99 => .Some(WinKeySpec { vk: 0x2C, scan: 0x37, extended: true })  // VK_SNAPSHOT (PrintScreen)
+        100 => .Some(WinKeySpec { vk: 0xA5, scan: 0x38, extended: true }) // VK_RMENU (RAlt)
+        102 => .Some(WinKeySpec { vk: 0x24, scan: 0x47, extended: true }) // VK_HOME
+        103 => .Some(WinKeySpec { vk: 0x26, scan: 0x48, extended: true }) // VK_UP
+        104 => .Some(WinKeySpec { vk: 0x21, scan: 0x49, extended: true }) // VK_PRIOR (PageUp)
+        105 => .Some(WinKeySpec { vk: 0x25, scan: 0x4B, extended: true }) // VK_LEFT
+        106 => .Some(WinKeySpec { vk: 0x27, scan: 0x4D, extended: true }) // VK_RIGHT
+        107 => .Some(WinKeySpec { vk: 0x23, scan: 0x4F, extended: true }) // VK_END
+        108 => .Some(WinKeySpec { vk: 0x28, scan: 0x50, extended: true }) // VK_DOWN
+        109 => .Some(WinKeySpec { vk: 0x22, scan: 0x51, extended: true }) // VK_NEXT (PageDown)
+        110 => .Some(WinKeySpec { vk: 0x2D, scan: 0x52, extended: true }) // VK_INSERT
+        111 => .Some(WinKeySpec { vk: 0x2E, scan: 0x53, extended: true }) // VK_DELETE
+        113 => .Some(WinKeySpec { vk: 0xAD, scan: 0x00, extended: true }) // VK_VOLUME_MUTE
+        114 => .Some(WinKeySpec { vk: 0xAE, scan: 0x00, extended: true }) // VK_VOLUME_DOWN
+        115 => .Some(WinKeySpec { vk: 0xAF, scan: 0x00, extended: true }) // VK_VOLUME_UP
+        117 => .Some(WinKeySpec { vk: 0xBB, scan: 0x0D, extended: false }) // KPEQUAL
+        119 => .Some(WinKeySpec { vk: 0x13, scan: 0x45, extended: false }) // VK_PAUSE
+        125 => .Some(WinKeySpec { vk: 0x5B, scan: 0x5B, extended: true }) // VK_LWIN
+        126 => .Some(WinKeySpec { vk: 0x5C, scan: 0x5C, extended: true }) // VK_RWIN
+        163 => .Some(WinKeySpec { vk: 0xB0, scan: 0x00, extended: true }) // VK_MEDIA_NEXT_TRACK
+        164 => .Some(WinKeySpec { vk: 0xB3, scan: 0x00, extended: true }) // VK_MEDIA_PLAY_PAUSE
+        165 => .Some(WinKeySpec { vk: 0xB1, scan: 0x00, extended: true }) // VK_MEDIA_PREV_TRACK
+        _ => .None
+    }
+}
+
+// =========================================================================
+// Section 2: Win32 SendInput key & Unicode injection
+// =========================================================================
+
+pub fn adjust_brightness(delta_pct: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    let fg = osk.platform.Native.win_get_foreground_window()
+    let hmon = osk.platform.Native.win_monitor_from_window(fg, MONITOR_DEFAULTTOPRIMARY)
+    if hmon == 0 { return }
+    let count = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_get_num_physical_monitors(hmon, mut count) == 0 || count.val == 0 { return }
+    let n = std.num.min(count.val, 4u32)
+    let mons = [osk.platform.WinPhysicalMonitor { handle: 0, desc: [0u16; 128] }; 4]
+    if osk.platform.Native.win_get_physical_monitors(hmon, n, mut mons) == 0 { return }
+    for i in 0..n.to_u64() {
+        let min_b = osk.platform.U32Slot { val: 0 }
+        let cur_b = osk.platform.U32Slot { val: 0 }
+        let max_b = osk.platform.U32Slot { val: 100 }
+        if osk.platform.Native.win_get_monitor_brightness(mons[i].handle, mut min_b, mut cur_b, mut max_b) != 0 {
+            let span = (if max_b.val > min_b.val { max_b.val - min_b.val } else { 100u32 }).to_i32()
+            let raw_step = (span * delta_pct) / 100
+            let step = if delta_pct < 0 {
+                std.num.min(raw_step, -1i32)
+            } else {
+                std.num.max(raw_step, 1i32)
+            }
+            let next = std.num.clamp(cur_b.val.to_i32() + step, min_b.val.to_i32(), max_b.val.to_i32()).to_u32()
+            let _ = osk.platform.Native.win_set_monitor_brightness(mons[i].handle, next)
+        }
+    }
+    let _ = osk.platform.Native.win_destroy_physical_monitors(n, mons)
+}
+
+pub fn send_key(code: u16, press: bool) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    if code == osk.key.KEY_BRIGHTNESSDOWN {
+        if press { adjust_brightness(-10) }
+        return
+    }
+    if code == osk.key.KEY_BRIGHTNESSUP {
+        if press { adjust_brightness(10) }
+        return
+    }
+    let spec = match evdev_to_win_key(code) {
+        .Some(s) => s
+        .None => return
+    }
+    let flags: u32 = 0
+    if spec.extended { flags = flags | KEYEVENTF_EXTENDEDKEY }
+    if !press { flags = flags | KEYEVENTF_KEYUP }
+    let scan = if spec.scan != 0 {
+        spec.scan
+    } else {
+        (osk.platform.Native.win_map_virtual_key_w(spec.vk.to_u32(), MAPVK_VK_TO_VSC) & 0xFFFF).to_u16()
+    }
+    let inp = osk.platform.WinKeyInput {
+        input_type: INPUT_KEYBOARD,
+        pad0: 0,
+        w_vk: spec.vk,
+        w_scan: scan,
+        dw_flags: flags,
+        time: 0,
+        pad1: 0,
+        dw_extra_info: 0,
+        union_pad: 0,
+    }
+    let arr: [osk.platform.WinKeyInput; 1] = [inp]
+    let _ = osk.platform.Native.win_send_input(1, arr, 40)
+}
+
+pub fn send_unicode_text(text: str) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return false }
+    if text.is_empty() { return true }
+    let units = osk.platform.to_utf16_nul(text)
+    if units.len() <= 1 { return true }
+    let n_units = units.len() - 1
+    let events = Vec.with_capacity<osk.platform.WinKeyInput>(n_units * 2)
+    for i in 0..n_units {
+        let u = units[i]
+        events.push(osk.platform.WinKeyInput {
+            input_type: INPUT_KEYBOARD,
+            pad0: 0,
+            w_vk: 0,
+            w_scan: u,
+            dw_flags: KEYEVENTF_UNICODE,
+            time: 0,
+            pad1: 0,
+            dw_extra_info: 0,
+            union_pad: 0,
+        })
+        events.push(osk.platform.WinKeyInput {
+            input_type: INPUT_KEYBOARD,
+            pad0: 0,
+            w_vk: 0,
+            w_scan: u,
+            dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+            time: 0,
+            pad1: 0,
+            dw_extra_info: 0,
+            union_pad: 0,
+        })
+    }
+    let sent = osk.platform.Native.win_send_input(events.len().to_u32(), events.view_of(), 40)
+    sent == events.len().to_u32()
+}
+
+// =========================================================================
+// Section 3: Unmanaged ring-buffer helpers & WndProc callback
+// =========================================================================
+
+priv fn raw_rd_u32(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(off).to_u32()
+        | (p.read_at(off + 1).to_u32() << 8)
+        | (p.read_at(off + 2).to_u32() << 16)
+        | (p.read_at(off + 3).to_u32() << 24)
+}
+
+priv fn raw_wr_u32(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.write_at(off + 0, (v & 0xFF).to_u8())
+    p.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    p.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    p.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn raw_rd_u64(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    raw_rd_u32(p, off).to_u64() | (raw_rd_u32(p, off + 4).to_u64() << 32)
+}
+
+priv fn raw_wr_u64(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    raw_wr_u32(p, off, (v & 0xFFFFFFFFu64).to_u32())
+    raw_wr_u32(p, off + 4, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn raw_wr_f64(p: std.ffi.MutPtr<u8>, off: u64, v: f64) needs { std.Unsafe } {
+    raw_wr_u64(p, off, std.f64.to_bits(v))
+}
+
+priv fn raw_rd_f64(p: std.ffi.MutPtr<u8>, off: u64) -> f64 needs { std.Unsafe } {
+    std.f64.from_bits(raw_rd_u64(p, off))
+}
+
+priv fn evbuf_push(buf_addr: u64, kind: i32, a: f64, b: f64, c: f64, d: f64) needs { std.Unsafe } {
+    if buf_addr == 0 { return }
+    let p = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+    let head = raw_rd_u32(p, OFF_HEAD).to_u64()
+    let tail = raw_rd_u32(p, OFF_TAIL).to_u64()
+    let next_tail = (tail + 1) % EVBUF_CAP
+    if next_tail == head {
+        // Drop oldest on overflow so recent input is never lost
+        raw_wr_u32(p, OFF_HEAD, ((head + 1) % EVBUF_CAP).to_u32())
+    }
+    let off = EVBUF_HDR_BYTES + tail * EVBUF_SLOT_BYTES
+    raw_wr_u32(p, off, kind.to_u32())
+    raw_wr_f64(p, off + 8, a)
+    raw_wr_f64(p, off + 16, b)
+    raw_wr_f64(p, off + 24, c)
+    raw_wr_f64(p, off + 32, d)
+    raw_wr_u32(p, OFF_TAIL, next_tail.to_u32())
+}
+
+priv fn evbuf_has_events(buf_addr: u64) -> bool needs { std.Unsafe } {
+    if buf_addr == 0 { return false }
+    let p = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+    raw_rd_u32(p, OFF_HEAD) != raw_rd_u32(p, OFF_TAIL)
+}
+
+priv fn evbuf_pop(buf_addr: u64) -> Option<osk.wayland.HostEvent> needs { std.Unsafe } {
+    if buf_addr == 0 { return .None }
+    let p = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+    let head = raw_rd_u32(p, OFF_HEAD).to_u64()
+    let tail = raw_rd_u32(p, OFF_TAIL).to_u64()
+    if head == tail { return .None }
+    let off = EVBUF_HDR_BYTES + head * EVBUF_SLOT_BYTES
+    let kind = raw_rd_u32(p, off).to_i32()
+    let a = raw_rd_f64(p, off + 8)
+    let b = raw_rd_f64(p, off + 16)
+    let c = raw_rd_f64(p, off + 24)
+    let d = raw_rd_f64(p, off + 32)
+    raw_wr_u32(p, OFF_HEAD, ((head + 1) % EVBUF_CAP).to_u32())
+    .Some(osk.wayland.HostEvent { kind, a, b, c, d })
+}
+
+priv fn lparam_x(lp: i64) -> f64 {
+    (lp & 0xFFFF).to_u16().to_i16().to_f64()
+}
+
+priv fn lparam_y(lp: i64) -> f64 {
+    ((lp >> 16) & 0xFFFF).to_u16().to_i16().to_f64()
+}
+
+priv fn wndproc_inner(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return 0 }
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE
+    }
+    let buf_addr = osk.platform.Native.win_get_window_long_ptr_w(hwnd, GWLP_USERDATA)
+    if buf_addr == 0 {
+        return osk.platform.Native.win_def_window_proc_w(hwnd, msg, wp, lp)
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+    if msg == WM_NCHITTEST {
+        let ct = raw_rd_u32(p, OFF_CLICK_THROUGH)
+        return if ct != 0 { HTTRANSPARENT } else { HTCLIENT }
+    }
+    let sc120 = raw_rd_u32(p, OFF_SCALE_120).to_i32()
+    let scale = (if sc120 < 60 { 120i32 } else { sc120 }).to_f64() / 120.0
+
+    if msg == WM_MOUSEMOVE {
+        if raw_rd_u32(p, OFF_TRACKING) == 0 {
+            let tme = osk.platform.WinTrackMouseEvent {
+                cb_size: 24,
+                dw_flags: TME_LEAVE,
+                hwnd_track: hwnd,
+                dw_hover_time: 0,
+                pad: 0,
+            }
+            let _ = osk.platform.Native.win_track_mouse_event(mut tme)
+            raw_wr_u32(p, OFF_TRACKING, 1)
+        }
+        let lx = lparam_x(lp) / scale
+        let ly = lparam_y(lp) / scale
+        let pt = osk.platform.WinPoint { x: 0, y: 0 }
+        if osk.platform.Native.win_get_cursor_pos(mut pt) != 0 {
+            let had = raw_rd_u32(p, OFF_HAS_SCREEN) != 0
+            let prev_x = raw_rd_u32(p, OFF_LAST_SX).to_i32()
+            let prev_y = raw_rd_u32(p, OFF_LAST_SY).to_i32()
+            raw_wr_u32(p, OFF_HAS_SCREEN, 1)
+            raw_wr_u32(p, OFF_LAST_SX, pt.x.to_u32())
+            raw_wr_u32(p, OFF_LAST_SY, pt.y.to_u32())
+            if had && raw_rd_u32(p, OFF_BUTTONS) != 0 {
+                let dx = (pt.x - prev_x).to_f64() / scale
+                let dy = (pt.y - prev_y).to_f64() / scale
+                if dx != 0.0 || dy != 0.0 {
+                    evbuf_push(buf_addr, 4, dx, dy, 0.0, 0.0)
+                }
+            }
+        }
+        evbuf_push(buf_addr, 1, lx, ly, 0.0, 0.0)
+        return 0
+    }
+    if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+        let btn = if msg == WM_LBUTTONDOWN { BTN_LEFT_CODE }
+            else if msg == WM_RBUTTONDOWN { BTN_RIGHT_CODE }
+            else { BTN_MIDDLE_CODE }
+        let bit: u32 = if msg == WM_LBUTTONDOWN { 1 } else if msg == WM_RBUTTONDOWN { 2 } else { 4 }
+        let cur_b = raw_rd_u32(p, OFF_BUTTONS)
+        if cur_b == 0 { let _ = osk.platform.Native.win_set_capture(hwnd) }
+        raw_wr_u32(p, OFF_BUTTONS, cur_b | bit)
+        let pt = osk.platform.WinPoint { x: 0, y: 0 }
+        if osk.platform.Native.win_get_cursor_pos(mut pt) != 0 {
+            raw_wr_u32(p, OFF_HAS_SCREEN, 1)
+            raw_wr_u32(p, OFF_LAST_SX, pt.x.to_u32())
+            raw_wr_u32(p, OFF_LAST_SY, pt.y.to_u32())
+        }
+        let lx = lparam_x(lp) / scale
+        let ly = lparam_y(lp) / scale
+        evbuf_push(buf_addr, 2, btn, 1.0, lx, ly)
+        return 0
+    }
+    if msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP {
+        let btn = if msg == WM_LBUTTONUP { BTN_LEFT_CODE }
+            else if msg == WM_RBUTTONUP { BTN_RIGHT_CODE }
+            else { BTN_MIDDLE_CODE }
+        let bit: u32 = if msg == WM_LBUTTONUP { 1 } else if msg == WM_RBUTTONUP { 2 } else { 4 }
+        let next_b = raw_rd_u32(p, OFF_BUTTONS) & (0xFFFFFFFFu32 ^ bit)
+        raw_wr_u32(p, OFF_BUTTONS, next_b)
+        if next_b == 0 { let _ = osk.platform.Native.win_release_capture() }
+        let lx = lparam_x(lp) / scale
+        let ly = lparam_y(lp) / scale
+        evbuf_push(buf_addr, 2, btn, 0.0, lx, ly)
+        return 0
+    }
+    if msg == WM_POINTERDOWN {
+        let pid = (wp & 0xFFFF).to_u32()
+        let cur = raw_rd_u32(p, OFF_ACTIVE_PTR)
+        if cur == 0 {
+            raw_wr_u32(p, OFF_ACTIVE_PTR, pid)
+            let sx = lparam_x(lp).to_i32()
+            let sy = lparam_y(lp).to_i32()
+            raw_wr_u32(p, OFF_PTR_SX, sx.to_u32())
+            raw_wr_u32(p, OFF_PTR_SY, sy.to_u32())
+            let pt = osk.platform.WinPoint { x: sx, y: sy }
+            let _ = osk.platform.Native.win_screen_to_client(hwnd, mut pt)
+            let lx = pt.x.to_f64() / scale
+            let ly = pt.y.to_f64() / scale
+            evbuf_push(buf_addr, 1, lx, ly, 0.0, 0.0)
+            evbuf_push(buf_addr, 2, BTN_LEFT_CODE, 1.0, lx, ly)
+        }
+        return 0
+    }
+    if msg == WM_POINTERUPDATE {
+        let pid = (wp & 0xFFFF).to_u32()
+        if raw_rd_u32(p, OFF_ACTIVE_PTR) == pid && pid != 0 {
+            let sx = lparam_x(lp).to_i32()
+            let sy = lparam_y(lp).to_i32()
+            let prev_sx = raw_rd_u32(p, OFF_PTR_SX).to_i32()
+            let prev_sy = raw_rd_u32(p, OFF_PTR_SY).to_i32()
+            raw_wr_u32(p, OFF_PTR_SX, sx.to_u32())
+            raw_wr_u32(p, OFF_PTR_SY, sy.to_u32())
+            let dx = (sx - prev_sx).to_f64() / scale
+            let dy = (sy - prev_sy).to_f64() / scale
+            if dx != 0.0 || dy != 0.0 {
+                evbuf_push(buf_addr, 4, dx, dy, 0.0, 0.0)
+            }
+            let pt = osk.platform.WinPoint { x: sx, y: sy }
+            let _ = osk.platform.Native.win_screen_to_client(hwnd, mut pt)
+            evbuf_push(buf_addr, 1, pt.x.to_f64() / scale, pt.y.to_f64() / scale, 0.0, 0.0)
+        }
+        return 0
+    }
+    if msg == WM_POINTERUP || msg == WM_POINTERCAPTURECHANGED || msg == WM_POINTERLEAVE {
+        let pid = (wp & 0xFFFF).to_u32()
+        if raw_rd_u32(p, OFF_ACTIVE_PTR) == pid && pid != 0 {
+            raw_wr_u32(p, OFF_ACTIVE_PTR, 0)
+            if msg == WM_POINTERCAPTURECHANGED || msg == WM_POINTERLEAVE {
+                evbuf_push(buf_addr, 3, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                let pt = osk.platform.WinPoint { x: lparam_x(lp).to_i32(), y: lparam_y(lp).to_i32() }
+                let _ = osk.platform.Native.win_screen_to_client(hwnd, mut pt)
+                evbuf_push(buf_addr, 2, BTN_LEFT_CODE, 0.0, pt.x.to_f64() / scale, pt.y.to_f64() / scale)
+                evbuf_push(buf_addr, 3, 0.0, 0.0, 0.0, 0.0)
+            }
+        }
+        return 0
+    }
+    if msg == WM_CAPTURECHANGED {
+        if raw_rd_u32(p, OFF_BUTTONS) != 0 {
+            raw_wr_u32(p, OFF_BUTTONS, 0)
+            raw_wr_u32(p, OFF_HAS_SCREEN, 0)
+            evbuf_push(buf_addr, 3, 0.0, 0.0, 0.0, 0.0)
+        }
+        return 0
+    }
+    if msg == WM_MOUSELEAVE {
+        raw_wr_u32(p, OFF_TRACKING, 0)
+        raw_wr_u32(p, OFF_HAS_SCREEN, 0)
+        evbuf_push(buf_addr, 3, 0.0, 0.0, 0.0, 0.0)
+        return 0
+    }
+    if msg == WM_MOUSEWHEEL {
+        let wheel = ((wp >> 16) & 0xFFFF).to_u16().to_i16().to_f64()
+        let dy = -(wheel / 120.0) * 30.0
+        evbuf_push(buf_addr, 6, dy, 0.0, 0.0, 0.0)
+        return 0
+    }
+    if msg == WM_DPICHANGED {
+        let dpi = (wp & 0xFFFF).to_i32()
+        if dpi >= 48 && dpi <= 480 {
+            let new_sc = (dpi * 120 + 48) / 96
+            raw_wr_u32(p, OFF_SCALE_120, new_sc.to_u32())
+            raw_wr_u32(p, OFF_DPI_DIRTY, 1)
+        }
+        return 0
+    }
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        evbuf_push(buf_addr, 7, 0.0, 0.0, 0.0, 0.0)
+        return 0
+    }
+    osk.platform.Native.win_def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+@c_fn("osk_win_wndproc")
+pub fn wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { osk.platform.Native, std.Unsafe } {
+        wndproc_inner(hwnd, msg, wp, lp)
+    }
+}
+
+// =========================================================================
+// Section 4: WinHost — per-pixel alpha layered non-activating overlay
+// =========================================================================
+
+pub struct WinHost {
+    pub hwnd: u64
+    pub evbuf: u64
+    pub gdip_token: u64
+    pub mem_dc: u64
+    pub dib_bmp: u64
+    pub old_bmp: u64
+    pub dib_bits: u64
+    pub dib_w: i32
+    pub dib_h: i32
+    pub pos_x: i32
+    pub pos_y: i32
+    pub width: i32
+    pub height: i32
+    pub scale_120: i32
+    pub on_top: bool
+    pub click_through: bool
+    pub anchored_bottom: bool
+    pub margin_bottom: i32
+    pub frame_pending: bool
+    pub shown: bool
+}
+
+priv fn ensure_win_class() -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return false }
+    let _ = osk.platform.Native.win_set_process_dpi_awareness_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    let inst = osk.platform.Native.win_get_module_handle_w(0)
+    let cls = osk.platform.to_utf16_nul("KuraOverlayWindow")
+    let wndproc_addr = std.ffi.CFn.raw(osk.platform.Native.win_wndproc_ptr())
+    let cursor = osk.platform.Native.win_load_cursor_w(0, IDC_ARROW)
+    let cls_ptr = cls.view_of()
+    let nbytes = cls_ptr.len() * 2
+    let raw = osk.platform.Native.c_malloc(nbytes)
+    if raw.is_null() { return false }
+    defer { osk.platform.Native.c_free(raw.raw()) }
+    for i in 0..cls_ptr.len() {
+        let u = cls_ptr[i]
+        raw.write_at(i * 2, (u & 0xFF).to_u8())
+        raw.write_at(i * 2 + 1, ((u >> 8) & 0xFF).to_u8())
+    }
+    let wc = osk.platform.WinWndClassExW {
+        cb_size: 80,
+        style: 0,
+        lpfn_wnd_proc: wndproc_addr,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: inst,
+        h_icon: 0,
+        h_cursor: cursor,
+        hbr_background: 0,
+        lpsz_menu_name: 0,
+        lpsz_class_name: raw.raw(),
+        h_icon_sm: 0,
+    }
+    let _ = osk.platform.Native.win_register_class_ex_w(wc)
+    true
+}
+
+priv fn WinHost.ensure_dib(mut me: WinHost, bw: i32, bh: i32) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return false }
+    if bw <= 0 || bh <= 0 { return false }
+    if me.dib_bmp != 0 && me.dib_w == bw && me.dib_h == bh { return true }
+    if me.mem_dc != 0 && me.old_bmp != 0 {
+        let _ = osk.platform.Native.win_select_object(me.mem_dc, me.old_bmp)
+        me.old_bmp = 0
+    }
+    if me.dib_bmp != 0 {
+        let _ = osk.platform.Native.win_delete_object(me.dib_bmp)
+        me.dib_bmp = 0
+        me.dib_bits = 0
+    }
+    if me.mem_dc == 0 {
+        let sdc = osk.platform.Native.win_get_dc(0)
+        me.mem_dc = osk.platform.Native.win_create_compatible_dc(sdc)
+        let _ = osk.platform.Native.win_release_dc(0, sdc)
+        if me.mem_dc == 0 { return false }
+    }
+    let bmi = osk.platform.WinBitmapInfoHeader {
+        bi_size: 40,
+        bi_width: bw,
+        bi_height: -bh, // top-down DIB
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: BI_RGB,
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    }
+    let bits = osk.platform.PtrSlot { ptr: 0 }
+    let bmp = osk.platform.Native.win_create_dib_section(me.mem_dc, bmi, DIB_RGB_COLORS, mut bits, 0, 0)
+    if bmp == 0 || bits.ptr == 0 {
+        if bmp != 0 { let _ = osk.platform.Native.win_delete_object(bmp) }
+        return false
+    }
+    me.old_bmp = osk.platform.Native.win_select_object(me.mem_dc, bmp)
+    me.dib_bmp = bmp
+    me.dib_bits = bits.ptr
+    me.dib_w = bw
+    me.dib_h = bh
+    true
+}
+
+priv fn init_window(
+    w: i32,
+    h: i32,
+    px: i32,
+    py: i32,
+    on_top: bool,
+    click_through: bool,
+    anchored_bottom: bool,
+    margin_bottom: i32,
+) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return .None }
+    if !ensure_win_class() { return .None }
+    let inst = osk.platform.Native.win_get_module_handle_w(0)
+    let cls = osk.platform.to_utf16_nul("KuraOverlayWindow")
+    let title = osk.platform.to_utf16_nul("Kura")
+    let ex: u32 = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    if on_top { ex = ex | WS_EX_TOPMOST }
+    if click_through { ex = ex | WS_EX_TRANSPARENT }
+
+    let hwnd = osk.platform.Native.win_create_window_ex_w(
+        ex, cls.view_of(), title.view_of(), WS_POPUP,
+        px, py, w, h, 0, 0, inst, 0,
+    )
+    if hwnd == 0 { return .None }
+
+    let dpi = osk.platform.Native.win_get_dpi_for_window(hwnd).to_i32()
+    let sc120 = if dpi >= 48 && dpi <= 480 { (dpi * 120 + 48) / 96 } else { 120i32 }
+
+    let evbuf_ptr = osk.platform.Native.c_malloc(EVBUF_TOTAL_BYTES)
+    if evbuf_ptr.is_null() {
+        let _ = osk.platform.Native.win_destroy_window(hwnd)
+        return .None
+    }
+    for i in 0..EVBUF_TOTAL_BYTES { evbuf_ptr.write_at(i, 0u8) }
+    raw_wr_u32(evbuf_ptr, OFF_SCALE_120, sc120.to_u32())
+    raw_wr_u32(evbuf_ptr, OFF_CLICK_THROUGH, if click_through { 1u32 } else { 0u32 })
+    let _ = osk.platform.Native.win_set_window_long_ptr_w(hwnd, GWLP_USERDATA, evbuf_ptr.raw())
+
+    let scale = sc120.to_f64() / 120.0
+    let phys_w = std.num.max((w.to_f64() * scale).round().to_i32(), 1i32)
+    let phys_h = std.num.max((h.to_f64() * scale).round().to_i32(), 1i32)
+    let x: i32 = 0
+    let y: i32 = 0
+    if anchored_bottom {
+        let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
+        let phys_mb = (margin_bottom.to_f64() * scale).round().to_i32()
+        x = work.left + ((work.right - work.left) - phys_w) / 2
+        y = work.bottom - phys_h - phys_mb
+    } else {
+        let raw_x = (px.to_f64() * scale).round().to_i32()
+        let raw_y = (py.to_f64() * scale).round().to_i32()
+        let vx = osk.platform.Native.win_get_system_metrics(SM_XVIRTUALSCREEN)
+        let vy = osk.platform.Native.win_get_system_metrics(SM_YVIRTUALSCREEN)
+        let vw = osk.platform.Native.win_get_system_metrics(SM_CXVIRTUALSCREEN)
+        let vh = osk.platform.Native.win_get_system_metrics(SM_CYVIRTUALSCREEN)
+        let vr = if vw > 0 { vx + vw } else { 1920 }
+        let vb = if vh > 0 { vy + vh } else { 1080 }
+        let max_x = std.num.max(vr - phys_w, vx)
+        let max_y = std.num.max(vb - phys_h, vy)
+        x = std.num.clamp(raw_x, vx, max_x)
+        y = std.num.clamp(raw_y, vy, max_y)
+    }
+    let _ = osk.platform.Native.win_set_window_pos(
+        hwnd, 0, x, y, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE
+    )
+    let gdip_token = osk.gfx.startup_gdiplus()
+
+    .Some(WinHost {
+        hwnd,
+        evbuf: evbuf_ptr.raw(),
+        gdip_token,
+        mem_dc: 0,
+        dib_bmp: 0,
+        old_bmp: 0,
+        dib_bits: 0,
+        dib_w: 0,
+        dib_h: 0,
+        pos_x: x,
+        pos_y: y,
+        width: w,
+        height: h,
+        scale_120: sc120,
+        on_top,
+        click_through,
+        anchored_bottom,
+        margin_bottom,
+        frame_pending: false,
+        shown: false,
+    })
+}
+
+pub fn WinHost.init(w: i32, h: i32, px: i32, py: i32, on_top: bool) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
+    init_window(w, h, px, py, on_top, false, false, 0)
+}
+
+pub fn WinHost.init_anchored(w: i32, h: i32, margin_bottom: i32, click_through: bool) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
+    init_window(w, h, 0, 0, true, click_through, true, margin_bottom)
+}
+
+pub fn WinHost.take_dpi_dirty(mut me: WinHost) -> bool needs { std.Unsafe } {
+    if me.evbuf == 0 { return false }
+    let p = std.ffi.MutPtr<u8>.from_raw(me.evbuf)
+    if raw_rd_u32(p, OFF_DPI_DIRTY) != 0 {
+        raw_wr_u32(p, OFF_DPI_DIRTY, 0)
+        me.sync_scale()
+        return true
+    }
+    false
+}
+
+pub fn WinHost.sync_scale(mut me: WinHost) needs { std.Unsafe } {
+    if me.evbuf != 0 {
+        let p = std.ffi.MutPtr<u8>.from_raw(me.evbuf)
+        let sc = raw_rd_u32(p, OFF_SCALE_120).to_i32()
+        if sc >= 60 { me.scale_120 = sc }
+    }
+}
+
+pub fn WinHost.set_layer(mut me: WinHost, on_top: bool) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 { return }
+    me.on_top = on_top
+    let after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST }
+    let _ = osk.platform.Native.win_set_window_pos(
+        me.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    )
+}
+
+pub fn WinHost.set_geometry(mut me: WinHost, px: i32, py: i32, w: i32, h: i32) needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 { return }
+    me.sync_scale()
+    let scale = me.scale_120.to_f64() / 120.0
+    me.width = w
+    me.height = h
+    if me.anchored_bottom {
+        let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
+        let phys_w = (w.to_f64() * scale).round().to_i32()
+        let phys_h = (h.to_f64() * scale).round().to_i32()
+        let phys_mb = (me.margin_bottom.to_f64() * scale).round().to_i32()
+        me.pos_x = work.left + ((work.right - work.left) - phys_w) / 2
+        me.pos_y = work.bottom - phys_h - phys_mb
+    } else {
+        me.pos_x = (px.to_f64() * scale).round().to_i32()
+        me.pos_y = (py.to_f64() * scale).round().to_i32()
+    }
+    let phys_w = std.num.max((w.to_f64() * scale).round().to_i32(), 1i32)
+    let phys_h = std.num.max((h.to_f64() * scale).round().to_i32(), 1i32)
+    let _ = osk.platform.Native.win_set_window_pos(
+        me.hwnd, 0, me.pos_x, me.pos_y, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE
+    )
+}
+
+pub fn WinHost.begin_frame(mut me: WinHost) -> Option<osk.gfx.Canvas> needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 { return .None }
+    me.sync_scale()
+    let scale = me.scale_120.to_f64() / 120.0
+    let bw = std.num.max((me.width.to_f64() * scale).round().to_i32(), 1i32)
+    let bh = std.num.max((me.height.to_f64() * scale).round().to_i32(), 1i32)
+    if !me.ensure_dib(bw, bh) { return .None }
+    osk.gfx.Canvas.attach_win32_dib(me.dib_bits, bw, bh, bw * 4, scale)
+}
+
+pub fn WinHost.end_frame(mut me: WinHost, _anim: bool) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 || me.mem_dc == 0 { return }
+    let sdc = osk.platform.Native.win_get_dc(0)
+    let pt_dst = osk.platform.WinPoint { x: me.pos_x, y: me.pos_y }
+    let sz = osk.platform.WinSize { cx: me.dib_w, cy: me.dib_h }
+    let pt_src = osk.platform.WinPoint { x: 0, y: 0 }
+    let blend = osk.platform.WinBlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0,
+        source_constant_alpha: 255,
+        alpha_format: AC_SRC_ALPHA,
+    }
+    let _ = osk.platform.Native.win_update_layered_window(
+        me.hwnd, sdc, pt_dst, sz, me.mem_dc, pt_src, 0, blend, ULW_ALPHA
+    )
+    let _ = osk.platform.Native.win_release_dc(0, sdc)
+    if !me.shown {
+        let _ = osk.platform.Native.win_show_window(me.hwnd, SW_SHOWNOACTIVATE)
+        me.set_layer(me.on_top)
+        me.shown = true
+    }
+}
+
+pub fn WinHost.pump_messages(mut me: WinHost) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    let msg = osk.platform.WinMsg {
+        hwnd: 0, message: 0, pad0: 0, w_param: 0, l_param: 0, time: 0, pt_x: 0, pt_y: 0, pad1: 0,
+    }
+    while osk.platform.Native.win_peek_message_w(mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+        let _ = osk.platform.Native.win_translate_message(msg)
+        let _ = osk.platform.Native.win_dispatch_message_w(msg)
+    }
+}
+
+pub fn WinHost.next_event(mut me: WinHost) -> Option<osk.wayland.HostEvent> needs { osk.platform.Native, std.Unsafe } {
+    me.pump_messages()
+    evbuf_pop(me.evbuf)
+}
+
+pub fn WinHost.poll(mut me: WinHost, timeout_ms: i32, wake_handle: u64) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return false }
+    me.pump_messages()
+    if evbuf_has_events(me.evbuf) { return true }
+    let ms = if timeout_ms < 0 { INFINITE_MS } else { timeout_ms.to_u32() }
+    if wake_handle != 0 {
+        let hs: [u64; 1] = [wake_handle]
+        let _ = osk.platform.Native.win_msg_wait_for_multiple_objects(1, hs, 0, ms, QS_ALLINPUT)
+    } else {
+        let _ = osk.platform.Native.win_msg_wait_none(0, 0, 0, ms, QS_ALLINPUT)
+    }
+    me.pump_messages()
+    true
+}
+
+pub fn WinHost.destroy(mut me: WinHost) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    if me.hwnd != 0 {
+        let _ = osk.platform.Native.win_set_window_long_ptr_w(me.hwnd, GWLP_USERDATA, 0)
+        let _ = osk.platform.Native.win_destroy_window(me.hwnd)
+        me.hwnd = 0
+    }
+    if me.mem_dc != 0 {
+        if me.old_bmp != 0 {
+            let _ = osk.platform.Native.win_select_object(me.mem_dc, me.old_bmp)
+            me.old_bmp = 0
+        }
+        let _ = osk.platform.Native.win_delete_dc(me.mem_dc)
+        me.mem_dc = 0
+    }
+    if me.dib_bmp != 0 {
+        let _ = osk.platform.Native.win_delete_object(me.dib_bmp)
+        me.dib_bmp = 0
+        me.dib_bits = 0
+    }
+    if me.evbuf != 0 {
+        osk.platform.Native.c_free(me.evbuf)
+        me.evbuf = 0
+    }
+    if me.gdip_token != 0 {
+        osk.gfx.shutdown_gdiplus(me.gdip_token)
+        me.gdip_token = 0
+    }
+}
+
+// =========================================================================
+// Section 5: WinMM 16 kHz mono microphone capture (winmm.dll)
+// =========================================================================
+
+@derive(Copy)
+pub struct WinAudioIn {
+    pub hwi: u64
+    pub event: u64
+    pub mem: u64 // unmanaged block holding 4 WAVEHDRs (192 B) + 4 PCM buffers (3840 B)
+    pub next_buf: u64
+}
+
+pub fn WinAudioIn.none() -> WinAudioIn {
+    WinAudioIn { hwi: 0, event: 0, mem: 0, next_buf: 0 }
+}
+
+priv fn match_wave_device(source: str) -> u32 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || source.is_empty() { return WAVE_MAPPER }
+    let want = std.text.ascii_lower_str(source)
+    let count = osk.platform.Native.win_wave_in_get_num_devs()
+    for i in 0..count {
+        let caps = osk.platform.WinWaveInCapsW {
+            w_mid: 0, w_pid: 0, v_driver_version: 0,
+            sz_pname: [0u16; 32], dw_formats: 0, w_channels: 0, w_reserved1: 0,
+        }
+        if osk.platform.Native.win_wave_in_get_dev_caps_w(i.to_u64(), mut caps, 80) == 0 {
+            let name = std.text.ascii_lower_str(osk.platform.from_utf16(caps.sz_pname))
+            if name.contains(want) { return i }
+        }
+    }
+    WAVE_MAPPER
+}
+
+pub fn WinAudioIn.open(source: str) -> Option<WinAudioIn> needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return .None }
+    let ev = osk.platform.Native.win_create_event_w(0, 0, 0, 0)
+    if ev == 0 { return .None }
+    let fmt = osk.platform.WinWaveFormatEx {
+        w_format_tag: WAVE_FORMAT_PCM,
+        n_channels: 1,
+        n_samples_per_sec: 16000,
+        n_avg_bytes_per_sec: 32000,
+        n_block_align: 2,
+        w_bits_per_sample: 16,
+        cb_size: 0,
+        pad: 0,
+    }
+    let dev_id = match_wave_device(source)
+    let hwi_slot = osk.platform.PtrSlot { ptr: 0 }
+    if osk.platform.Native.win_wave_in_open(mut hwi_slot, dev_id, fmt, ev, 0, CALLBACK_EVENT) != 0 || hwi_slot.ptr == 0 {
+        let _ = osk.platform.Native.win_close_handle(ev)
+        return .None
+    }
+    let hwi = hwi_slot.ptr
+    let hdr_area = WINMM_NBUF * WAVEHDR_BYTES
+    let total = hdr_area + WINMM_NBUF * WINMM_BUF_BYTES
+    let mem = osk.platform.Native.c_malloc(total)
+    if mem.is_null() {
+        let _ = osk.platform.Native.win_wave_in_close(hwi)
+        let _ = osk.platform.Native.win_close_handle(ev)
+        return .None
+    }
+    for i in 0..total { mem.write_at(i, 0u8) }
+    let base = mem.raw()
+    for i in 0..WINMM_NBUF {
+        let hdr_off = i * WAVEHDR_BYTES
+        let data_addr = base + hdr_area + i * WINMM_BUF_BYTES
+        raw_wr_u64(mem, hdr_off + 0, data_addr) // lpData
+        raw_wr_u32(mem, hdr_off + 8, WINMM_BUF_BYTES.to_u32()) // dwBufferLength
+        let hdr_addr = base + hdr_off
+        if osk.platform.Native.win_wave_in_prepare_header(hwi, hdr_addr, WAVEHDR_BYTES.to_u32()) != 0
+            || osk.platform.Native.win_wave_in_add_buffer(hwi, hdr_addr, WAVEHDR_BYTES.to_u32()) != 0 {
+            let _ = osk.platform.Native.win_wave_in_reset(hwi)
+            for j in 0..(i + 1) {
+                let _ = osk.platform.Native.win_wave_in_unprepare_header(hwi, base + j * WAVEHDR_BYTES, WAVEHDR_BYTES.to_u32())
+            }
+            let _ = osk.platform.Native.win_wave_in_close(hwi)
+            let _ = osk.platform.Native.win_close_handle(ev)
+            osk.platform.Native.c_free(base)
+            return .None
+        }
+    }
+    if osk.platform.Native.win_wave_in_start(hwi) != 0 {
+        let _ = osk.platform.Native.win_wave_in_reset(hwi)
+        for j in 0..WINMM_NBUF {
+            let _ = osk.platform.Native.win_wave_in_unprepare_header(hwi, base + j * WAVEHDR_BYTES, WAVEHDR_BYTES.to_u32())
+        }
+        let _ = osk.platform.Native.win_wave_in_close(hwi)
+        let _ = osk.platform.Native.win_close_handle(ev)
+        osk.platform.Native.c_free(base)
+        return .None
+    }
+    .Some(WinAudioIn { hwi, event: ev, mem: base, next_buf: 0 })
+}
+
+pub fn WinAudioIn.read_chunk(mut me: WinAudioIn, mut frame: [f32]) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.hwi == 0 || me.mem == 0 { return false }
+    let p = std.ffi.MutPtr<u8>.from_raw(me.mem)
+    let hdr_area = WINMM_NBUF * WAVEHDR_BYTES
+    let idx = me.next_buf % WINMM_NBUF
+    let hdr_off = idx * WAVEHDR_BYTES
+    // Wait until buffer idx has WHDR_DONE set (up to 5 s safety timeout)
+    let tries: u64 = 0
+    while (raw_rd_u32(p, hdr_off + 24) & WHDR_DONE) == 0 {
+        if tries >= 50 { return false }
+        let _ = osk.platform.Native.win_wait_for_single_object(me.event, 100)
+        tries += 1
+    }
+    let data_off = hdr_area + idx * WINMM_BUF_BYTES
+    let recorded = (raw_rd_u32(p, hdr_off + 12).to_u64()) / 2
+    let n = if frame.len() < WINMM_SAMPLES { frame.len() } else { WINMM_SAMPLES }
+    let avail = if recorded < n { recorded } else { n }
+    for s in 0..avail {
+        let lo = p.read_at(data_off + s * 2).to_u16()
+        let hi = p.read_at(data_off + s * 2 + 1).to_u16()
+        let sample = (lo | (hi << 8)).to_i16()
+        frame[s] = sample.to_f32() / 32768.0f32
+    }
+    for s in avail..n {
+        frame[s] = 0.0f32
+    }
+    // Clear WHDR_DONE and re-queue buffer
+    let cur_flags = raw_rd_u32(p, hdr_off + 24) & (0xFFFFFFFFu32 ^ WHDR_DONE)
+    raw_wr_u32(p, hdr_off + 24, cur_flags)
+    raw_wr_u32(p, hdr_off + 12, 0)
+    if osk.platform.Native.win_wave_in_add_buffer(me.hwi, me.mem + hdr_off, WAVEHDR_BYTES.to_u32()) != 0 {
+        return false
+    }
+    me.next_buf = (idx + 1) % WINMM_NBUF
+    true
+}
+
+pub fn WinAudioIn.close(mut me: WinAudioIn) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    if me.hwi != 0 {
+        let _ = osk.platform.Native.win_wave_in_stop(me.hwi)
+        let _ = osk.platform.Native.win_wave_in_reset(me.hwi)
+        if me.mem != 0 {
+            for j in 0..WINMM_NBUF {
+                let _ = osk.platform.Native.win_wave_in_unprepare_header(me.hwi, me.mem + j * WAVEHDR_BYTES, WAVEHDR_BYTES.to_u32())
+            }
+        }
+        let _ = osk.platform.Native.win_wave_in_close(me.hwi)
+        me.hwi = 0
+    }
+    if me.event != 0 {
+        let _ = osk.platform.Native.win_close_handle(me.event)
+        me.event = 0
+    }
+    if me.mem != 0 {
+        osk.platform.Native.c_free(me.mem)
+        me.mem = 0
+    }
+}
+
+// =========================================================================
+// Section 6: Wakeup Event, Named Pipe IPC & Foreground App Name
+// =========================================================================
+
+pub fn wake_create() -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return 0 }
+    osk.platform.Native.win_create_event_w(0, 1, 0, 0) // manual-reset
+}
+
+pub fn wake_signal(h: u64) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    let _ = osk.platform.Native.win_set_event(h)
+}
+
+pub fn wake_reset(h: u64) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    let _ = osk.platform.Native.win_reset_event(h)
+}
+
+pub fn wake_wait(h: u64, timeout_ms: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    let ms = if timeout_ms < 0 { INFINITE_MS } else { timeout_ms.to_u32() }
+    let _ = osk.platform.Native.win_wait_for_single_object(h, ms)
+}
+
+pub fn wake_close(h: u64) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    let _ = osk.platform.Native.win_close_handle(h)
+}
+
+pub fn pipe_path() -> str needs { std.sys.Env } {
+    if osk.platform.env_var_compat("KURA_VOICE_PIPE", "OSK_VOICE_PIPE") is .Some(v) {
+        return v
+    }
+    "\\\\.\\pipe\\kura-voice"
+}
+
+pub fn send_pipe_cmd(path: str, cmd: str) -> Option<str> needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return .None }
+    let wp = osk.platform.to_utf16_nul(path)
+    let h = osk.platform.Native.win_create_file_w(wp.view_of(), GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0)
+    if h == 0 || h == INVALID_HANDLE {
+        if osk.platform.Native.win_wait_named_pipe_w(wp.view_of(), 500) == 0 { return .None }
+        h = osk.platform.Native.win_create_file_w(wp.view_of(), GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0)
+        if h == 0 || h == INVALID_HANDLE { return .None }
+    }
+    defer { let _ = osk.platform.Native.win_close_handle(h) }
+    let req = std.bytes.Bytes.with_capacity(cmd.len() + 1)
+    req.push_str(cmd)
+    req.push_byte('\n')
+    let written = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_write_file(h, req.view_of(), req.len().to_u32(), mut written, 0) == 0 {
+        return .None
+    }
+    let _ = osk.platform.Native.win_flush_file_buffers(h)
+    let buf = [0u8; 256]
+    let got = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_read_file(h, mut buf, 256, mut got, 0) == 0 || got.val == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(got.val.to_u64())
+    out.push_bytes(buf[..got.val.to_u64()])
+    let s = try { out.into_str()? } catch { std.Malformed { .. } => "" }
+    .Some(s.trim().clone())
+}
+
+pub fn create_pipe_server(path: str) -> u64 needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let wp = osk.platform.to_utf16_nul(path)
+    let h = osk.platform.Native.win_create_named_pipe_w(
+        wp.view_of(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 512, 512, 0, 0
+    )
+    if h == INVALID_HANDLE { 0u64 } else { h }
+}
+
+// Returns (status, cmd): 1 = command read, 0 = client disconnected cleanly, -1 = fatal pipe error.
+pub fn pipe_accept_and_read(pipe: u64) -> (i32, str) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || pipe == 0 { return (-1, "") }
+    if osk.platform.Native.win_connect_named_pipe(pipe, 0) == 0 {
+        let err = osk.platform.Native.win_get_last_error()
+        if err != ERROR_PIPE_CONNECTED {
+            let _ = osk.platform.Native.win_disconnect_named_pipe(pipe)
+            if err == ERROR_NO_DATA || err == ERROR_BROKEN_PIPE { return (0, "") }
+            return (-1, "")
+        }
+    }
+    let buf = [0u8; 256]
+    let got = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_read_file(pipe, mut buf, 256, mut got, 0) == 0 || got.val == 0 {
+        let _ = osk.platform.Native.win_disconnect_named_pipe(pipe)
+        return (0, "")
+    }
+    let out = std.bytes.Bytes.with_capacity(got.val.to_u64())
+    out.push_bytes(buf[..got.val.to_u64()])
+    let s = try { out.into_str()? } catch { std.Malformed { .. } => "" }
+    (1, s.trim().clone())
+}
+
+pub fn pipe_reply_and_disconnect(pipe: u64, reply: str) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || pipe == 0 { return }
+    let msg = std.bytes.Bytes.with_capacity(reply.len() + 1)
+    msg.push_str(reply)
+    msg.push_byte('\n')
+    let written = osk.platform.U32Slot { val: 0 }
+    let _ = osk.platform.Native.win_write_file(pipe, msg.view_of(), msg.len().to_u32(), mut written, 0)
+    let _ = osk.platform.Native.win_flush_file_buffers(pipe)
+    let _ = osk.platform.Native.win_disconnect_named_pipe(pipe)
+}
+
+pub fn current_exe_path() -> str needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return "" }
+    let buf = [0u16; 512]
+    let len = osk.platform.Native.win_get_module_file_name_w(0, mut buf, 512)
+    if len == 0 || len >= 512 { return "" }
+    osk.platform.from_utf16(buf[..len.to_u64()])
+}
+
+pub fn show_error_dialog(msg: str) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    let wmsg = osk.platform.to_utf16_nul(msg)
+    let wcap = osk.platform.to_utf16_nul("Kura")
+    let _ = osk.platform.Native.win_message_box_w(0, wmsg.view_of(), wcap.view_of(), 0x10u32) // MB_ICONERROR
+}
+
+pub fn launch_detached(exe_path: str) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || exe_path.is_empty() { return false }
+    let wop = osk.platform.to_utf16_nul("open")
+    let wexe = osk.platform.to_utf16_nul(exe_path)
+    osk.platform.Native.win_shell_execute_w(0, wop.view_of(), wexe.view_of(), 0, 0, 1) > 32
+}
+
+// Hide the auto-spawned console window when launched by double-clicking osk.exe
+// in Windows Explorer, while keeping stdout intact when invoked from a terminal.
+pub fn hide_owned_console() needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    let hwnd = osk.platform.Native.win_get_console_window()
+    if hwnd == 0 { return }
+    let pids = [0u32; 4]
+    let count = osk.platform.Native.win_get_console_process_list(mut pids, 4)
+    if count == 1 {
+        let _ = osk.platform.Native.win_show_window(hwnd, SW_HIDE)
+    }
+}
+
+pub fn download_url_to_file(url: str, dest: str) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return false }
+    let wurl = osk.platform.to_utf16_nul(url)
+    let wdest = osk.platform.to_utf16_nul(dest)
+    osk.platform.Native.win_url_download_to_file_w(0, wurl.view_of(), wdest.view_of(), 0, 0) == 0
+}
+
+priv fn is_edit_class_name(cls: str) -> bool {
+    let lower = std.text.ascii_lower_str(cls)
+    lower == "edit" || lower.contains("richedit")
+}
+
+// ES_PASSWORD (0x0020) only applies to Win32 Edit/RichEdit controls; checking it on
+// arbitrary window classes causes false-positive blocking in browsers/terminals/UI apps.
+// Returns (foreground_hwnd, focused_child_hwnd, is_password_control).
+pub fn focus_state() -> (u64, u64, bool) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return (0u64, 0u64, false) }
+    let fg = osk.platform.Native.win_get_foreground_window()
+    if fg == 0 { return (0u64, 0u64, false) }
+    let pid = osk.platform.U32Slot { val: 0 }
+    let tid = osk.platform.Native.win_get_window_thread_process_id(fg, mut pid)
+    let focus = fg
+    if tid != 0 {
+        let info = osk.platform.WinGuiThreadInfo {
+            cb_size: 72,
+            flags: 0,
+            hwnd_active: 0,
+            hwnd_focus: 0,
+            hwnd_capture: 0,
+            hwnd_menu_owner: 0,
+            hwnd_move_size: 0,
+            hwnd_caret: 0,
+            rc_caret: osk.platform.WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+        }
+        if osk.platform.Native.win_get_gui_thread_info(tid, mut info) != 0 && info.hwnd_focus != 0 {
+            focus = info.hwnd_focus
+        }
+    }
+    let is_pw = false
+    let cbuf = [0u16; 64]
+    let clen = osk.platform.Native.win_get_class_name_w(focus, mut cbuf, 64)
+    if clen > 0 && clen < 64 {
+        let cname = osk.platform.from_utf16(cbuf[..clen.to_u64()])
+        if is_edit_class_name(cname) {
+            let style = osk.platform.Native.win_get_window_long_ptr_w(focus, GWL_STYLE)
+            is_pw = (style & ES_PASSWORD) != 0
+        }
+    }
+    (fg, focus, is_pw)
+}
+
+priv fn exe_basename_from_path(full: str) -> str {
+    let bs: [u8] = full
+    let last_sep: i64 = -1
+    for i in 0..bs.len() {
+        if bs[i] == '\\' || bs[i] == '/' { last_sep = i.to_i64() }
+    }
+    let base = if last_sep >= 0 { full[(last_sep + 1).to_u64()..].clone() } else { full.clone() }
+    let lower = std.text.ascii_lower_str(base)
+    if lower.ends_with(".exe") {
+        return lower[..lower.len() - 4].clone()
+    }
+    lower
+}
+
+pub fn focused_app_name() -> str needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return "" }
+    let fg = osk.platform.Native.win_get_foreground_window()
+    if fg == 0 { return "" }
+    let pid = osk.platform.U32Slot { val: 0 }
+    let _ = osk.platform.Native.win_get_window_thread_process_id(fg, mut pid)
+    if pid.val == 0 { return "" }
+    let proc = osk.platform.Native.win_open_process(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.val)
+    if proc == 0 { return "" }
+    defer { let _ = osk.platform.Native.win_close_handle(proc) }
+    let buf = [0u16; 260]
+    let len = osk.platform.U32Slot { val: 260 }
+    if osk.platform.Native.win_query_full_process_image_name_w(proc, 0, mut buf, mut len) == 0 || len.val == 0 {
+        return ""
+    }
+    let full = osk.platform.from_utf16(buf[..len.val.to_u64()])
+    exe_basename_from_path(full)
+}
+
+// =========================================================================
+// Section 7: Windows HID transport for VIA keyboards (setupapi + hid)
+// =========================================================================
+
+pub struct WinHidDevice {
+    pub handle: u64
+    pub path: str
+}
+
+pub fn enumerate_via_hid() -> Vec<str> needs { osk.platform.Native } {
+    let out = Vec.new<str>()
+    if !(std.os.target() is .Windows) { return out }
+    let guid = osk.platform.WinGuid { data1: 0, data2: 0, data3: 0, data4: [0u8; 8] }
+    osk.platform.Native.win_hid_get_guid(mut guid)
+    let info = osk.platform.Native.win_setup_di_get_class_devs_w(guid, 0, 0, DIGCF_PRESENT_INTERFACE)
+    if info == 0 || info == INVALID_HANDLE { return out }
+    defer { let _ = osk.platform.Native.win_setup_di_destroy_device_info_list(info) }
+    let idx: u32 = 0
+    loop {
+        let ifdata = osk.platform.WinSpDevInterfaceData {
+            cb_size: 32,
+            interface_class_guid: guid,
+            flags: 0,
+            reserved: 0,
+        }
+        if osk.platform.Native.win_setup_di_enum_device_interfaces(info, 0, guid, idx, mut ifdata) == 0 {
+            break
+        }
+        idx += 1
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize (u32 = 8 on x64) at offset 0, DevicePath (WCHAR[]) at offset 4
+        let dbuf = [0u8; 1024]
+        dbuf[0] = 8u8 // sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) on x64
+        let req = osk.platform.U32Slot { val: 0 }
+        if osk.platform.Native.win_setup_di_get_device_interface_detail_w(info, ifdata, mut dbuf, 1024, mut req, 0) == 0 {
+            continue
+        }
+        let wchars = Vec.with_capacity<u16>(256)
+        let off: u64 = 4
+        while off + 1 < 1024 {
+            let u = dbuf[off].to_u16() | (dbuf[off + 1].to_u16() << 8)
+            if u == 0 { break }
+            wchars.push(u)
+            off += 2
+        }
+        wchars.push(0u16)
+        let path_str = osk.platform.from_utf16(wchars.view_of())
+        let h = osk.platform.Native.win_create_file_w(
+            wchars.view_of(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE, 0, OPEN_EXISTING, 0, 0
+        )
+        if h == 0 || h == INVALID_HANDLE { continue }
+        let ppd = osk.platform.PtrSlot { ptr: 0 }
+        let is_via = false
+        if osk.platform.Native.win_hid_get_preparsed_data(h, mut ppd) != 0 && ppd.ptr != 0 {
+            let caps = osk.platform.WinHidpCaps { words: [0u16; 32] }
+            if osk.platform.Native.win_hidp_get_caps(ppd.ptr, mut caps) == HIDP_STATUS_SUCCESS {
+                // caps.words[0] = Usage (0x61), caps.words[1] = UsagePage (0xFF60)
+                if caps.words[1] == 0xFF60u16 && caps.words[0] == 0x0061u16 {
+                    is_via = true
+                }
+            }
+            let _ = osk.platform.Native.win_hid_free_preparsed_data(ppd.ptr)
+        }
+        let _ = osk.platform.Native.win_close_handle(h)
+        if is_via { out.push(move path_str) }
+    }
+    out
+}
+
+pub fn WinHidDevice.open(path: str) -> Result<WinHidDevice, str> needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return .Err("Win32 HID unavailable on this OS") }
+    let wp = osk.platform.to_utf16_nul(path)
+    let h = osk.platform.Native.win_create_file_w(
+        wp.view_of(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ_WRITE, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0
+    )
+    if h == 0 || h == INVALID_HANDLE { return .Err("failed to open HID device $path") }
+    .Ok(WinHidDevice { handle: h, path: path.clone() })
+}
+
+pub fn WinHidDevice.exchange(me: WinHidDevice, req: [u8; 33]) -> Result<[u8; 33], str> needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || me.handle == 0 { return .Err("HID device closed") }
+    let ev = osk.platform.Native.win_create_event_w(0, 1, 0, 0)
+    if ev == 0 { return .Err("HID event failed") }
+    defer { let _ = osk.platform.Native.win_close_handle(ev) }
+
+    let w_ov = osk.platform.WinOverlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev }
+    let written = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_write_file_ov(me.handle, req, 33, mut written, mut w_ov) == 0 {
+        if osk.platform.Native.win_get_last_error() != ERROR_IO_PENDING {
+            return .Err("HID write failed")
+        }
+        if osk.platform.Native.win_wait_for_single_object(ev, HID_TIMEOUT_MS) != WAIT_OBJECT_0 {
+            let _ = osk.platform.Native.win_cancel_io_ex(me.handle, w_ov)
+            let _ = osk.platform.Native.win_get_overlapped_result(me.handle, w_ov, mut written, 1)
+            return .Err("HID write timed out")
+        }
+        if osk.platform.Native.win_get_overlapped_result(me.handle, w_ov, mut written, 0) == 0 {
+            return .Err("HID write failed")
+        }
+    }
+
+    let _ = osk.platform.Native.win_reset_event(ev)
+    let r_ov = osk.platform.WinOverlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev }
+    let resp = [0u8; 33]
+    let got = osk.platform.U32Slot { val: 0 }
+    if osk.platform.Native.win_read_file_ov(me.handle, mut resp, 33, mut got, mut r_ov) == 0 {
+        if osk.platform.Native.win_get_last_error() != ERROR_IO_PENDING {
+            return .Err("HID read failed")
+        }
+        if osk.platform.Native.win_wait_for_single_object(ev, HID_TIMEOUT_MS) != WAIT_OBJECT_0 {
+            let _ = osk.platform.Native.win_cancel_io_ex(me.handle, r_ov)
+            let _ = osk.platform.Native.win_get_overlapped_result(me.handle, r_ov, mut got, 1)
+            return .Err("HID read timed out")
+        }
+        if osk.platform.Native.win_get_overlapped_result(me.handle, r_ov, mut got, 0) == 0 || got.val == 0 {
+            return .Err("HID read failed")
+        }
+    } else if got.val == 0 {
+        return .Err("HID read empty")
+    }
+    .Ok(resp)
+}
+
+pub fn WinHidDevice.close(mut me: WinHidDevice) needs { osk.platform.Native } {
+    if std.os.target() is .Windows && me.handle != 0 {
+        let _ = osk.platform.Native.win_close_handle(me.handle)
+        me.handle = 0
+    }
+}
+
+test "evdev to win32 key mapping covers core keys, modifiers, arrows, media" {
+    // Letters, digits, space, enter, backspace
+    assert evdev_to_win_key(osk.key.KEY_A) == .Some(WinKeySpec { vk: 0x41, scan: 0x1E, extended: false })
+    assert evdev_to_win_key(osk.key.KEY_Z) == .Some(WinKeySpec { vk: 0x5A, scan: 0x2C, extended: false })
+    assert evdev_to_win_key(osk.key.KEY_SPACE) == .Some(WinKeySpec { vk: 0x20, scan: 0x39, extended: false })
+    assert evdev_to_win_key(osk.key.KEY_ENTER) == .Some(WinKeySpec { vk: 0x0D, scan: 0x1C, extended: false })
+    assert evdev_to_win_key(osk.key.KEY_BACKSPACE) == .Some(WinKeySpec { vk: 0x08, scan: 0x0E, extended: false })
+    // Modifiers (left vs right extended)
+    assert evdev_to_win_key(osk.key.KEY_LEFTCTRL) == .Some(WinKeySpec { vk: 0xA2, scan: 0x1D, extended: false })
+    assert evdev_to_win_key(osk.key.KEY_RIGHTCTRL) == .Some(WinKeySpec { vk: 0xA3, scan: 0x1D, extended: true })
+    assert evdev_to_win_key(osk.key.KEY_LEFTMETA) == .Some(WinKeySpec { vk: 0x5B, scan: 0x5B, extended: true })
+    // Arrows & Nav
+    assert evdev_to_win_key(osk.key.KEY_UP) == .Some(WinKeySpec { vk: 0x26, scan: 0x48, extended: true })
+    assert evdev_to_win_key(osk.key.KEY_DELETE) == .Some(WinKeySpec { vk: 0x2E, scan: 0x53, extended: true })
+    // Media keys
+    assert evdev_to_win_key(osk.key.KEY_MUTE) == .Some(WinKeySpec { vk: 0xAD, scan: 0x00, extended: true })
+    assert evdev_to_win_key(osk.key.KEY_PLAYPAUSE) == .Some(WinKeySpec { vk: 0xB3, scan: 0x00, extended: true })
+    // Unknown returns None
+    assert evdev_to_win_key(9999) is .None
+
+    // UTF-8 non-ASCII paths must never trap on byte-vs-char slicing
+    assert exe_basename_from_path("C:\\Users\\José\\Pokémon\\MyApp.EXE") == "myapp"
+    assert exe_basename_from_path("D:/日本語/エディタ.exe") == "エディタ"
+    assert is_edit_class_name("Edit") && is_edit_class_name("RICHEDIT50W")
+    assert !is_edit_class_name("Chrome_WidgetWin_1") && !is_edit_class_name("CASCADIA_HOSTING_WINDOW_CLASS")
+}

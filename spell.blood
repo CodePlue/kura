@@ -1,0 +1,263 @@
+namespace osk.spell
+
+/// Edit costs in tenths of an edit.
+pub const MAX_CANDIDATES: u64 = 40
+pub const SUB: u16 = 10
+pub const SUB_NEAR: u16 = 5
+pub const INDEL: u16 = 10
+pub const INDEL_DOUBLE: u16 = 4
+pub const SWAP: u16 = 5
+pub const FIRST_LETTER: u16 = 5
+pub const MAX_TYPED: u64 = 31
+
+pub fn max_cost(len: u64) -> u16 {
+    if len <= 2 { 0 }
+    else if len <= 4 { 10 }
+    else if len <= 7 { 18 }
+    else { 25 }
+}
+
+// QWERTY centres in quarter-key units, indexed by letter a..z. Each
+// substitution in the edit-distance loop needs two of these lookups.
+priv const KEY_X: [i32; 26] = [1,19,11,9,8,13,17,21,28,25,29,33,27,23,32,36,0,12,5,16,24,15,4,7,20,3]
+priv const KEY_Y: [i32; 26] = [4,8,8,4,0,4,4,4,0,4,4,4,8,8,0,0,0,0,4,0,0,8,0,8,0,8]
+
+pub fn near(a: u8, b: u8) -> bool {
+    if a < 'a' || a > 'z' || b < 'a' || b > 'z' { return false }
+    let i = (a - 'a').to_u64()
+    let j = (b - 'a').to_u64()
+    let dx = KEY_X[i] - KEY_X[j]
+    let dy = KEY_Y[i] - KEY_Y[j]
+    dx * dx + dy * dy <= 25 // floor(1.6 * 4²)
+}
+
+priv fn del_cost(typed: str, i: u64, word: str, j: u64) -> u16 {
+    let c = std.text.byte(typed, i)
+    let doubled = (i > 0 && std.text.byte(typed, i - 1) == c)
+        || (j > 0 && std.text.byte(word, j - 1) == c)
+    if doubled { INDEL_DOUBLE } else { INDEL }
+}
+
+priv fn ins_cost(word: str, j: u64) -> u16 {
+    if j > 0 && std.text.byte(word, j - 1) == std.text.byte(word, j) { INDEL_DOUBLE } else { INDEL }
+}
+
+// Each column depends only on the prefix ending at that byte. Adjacent
+// dictionary words often share several columns, including rejected prefixes.
+@derive(Copy)
+priv struct Column {
+    costs: [u16; 32]
+    best: Option<u16>
+    over: u64
+}
+
+priv fn start_columns(typed: str) -> Vec<Column> {
+    let first = Column { costs: [0u16; 32], best: .None, over: 0 }
+    for i in 1..=typed.len() {
+        let penalty: u16 = if i == 1 { FIRST_LETTER } else { 0 }
+        first.costs[i] = first.costs[i - 1] + del_cost(typed, i - 1, "", 0) + penalty
+    }
+    let cols = Vec.with_capacity<Column>(typed.len() + 3)
+    cols.push(first)
+    cols
+}
+
+priv fn extend_cost(typed: str, word: str, limit: u16, mut cols: Vec<Column>) -> Option<(u16, bool)> {
+    let n = typed.len()
+    let wn = word.len()
+    let j = cols.len() - 1
+    // Two over-limit columns rule out a recovery by transposition.
+    while j < wn && cols[j].over < 2 {
+        j += 1
+        let b = std.text.byte(word, j - 1)
+        let first: u16 = if j == 1 { FIRST_LETTER } else { 0 }
+        let insertion = ins_cost(word, j - 1)
+        let col = [0u16; 32]
+        let prev = cols[j - 1]
+        col[0] = prev.costs[0] + insertion + first
+        let mn = col[0]
+        for i in 1..=n {
+            let a = std.text.byte(typed, i - 1)
+            let sub: u16 = if a == b { 0 } else {
+                let base = if near(a, b) { SUB_NEAR } else { SUB }
+                if i == 1 && j == 1 { base + FIRST_LETTER } else { base }
+            }
+            let v = prev.costs[i - 1] + sub
+            let d = col[i - 1] + del_cost(typed, i - 1, word, j)
+            if d < v { v = d }
+            let ins = prev.costs[i] + insertion
+            if ins < v { v = ins }
+            if i >= 2 && j >= 2 && a == std.text.byte(word, j - 2) && std.text.byte(typed, i - 2) == b {
+                let sw = cols[j - 2].costs[i - 2] + SWAP
+                if sw < v { v = sw }
+            }
+            col[i] = v
+            if v < mn { mn = v }
+        }
+        let best = prev.best
+        if col[n] <= limit && col[n] <= (best ?? limit) { best = .Some(col[n]) }
+        let over = if mn > limit { prev.over + 1 } else { 0 }
+        cols.push(Column { costs: col, best, over })
+    }
+    if cols[j].best is .Some(best) {
+        return .Some((best, j == wn && cols[j].costs[n] == best))
+    }
+    .None
+}
+
+/// Cost of turning typed into a leading part of word, or all of it.
+pub fn cost(typed: str, word: str, limit: u16) -> Option<(u16, bool)> {
+    let n = typed.len()
+    if n == 0 || n > MAX_TYPED || word.is_empty() || word.len() + (limit / INDEL_DOUBLE).to_u64() < n {
+        return .None
+    }
+    let cols = start_columns(typed)
+    extend_cost(typed, word, limit, mut cols)
+}
+
+pub fn plausible_start(typed: str, word: str) -> bool {
+    if typed.len() == 0 || word.len() == 0 { return false }
+    let t0 = std.text.byte(typed, 0)
+    let w0 = std.text.byte(word, 0)
+    t0 == w0 || near(t0, w0) || (typed.len() > 1 && std.text.byte(typed, 1) == w0)
+}
+
+pub fn swapped_prefix(typed: str, word: str) -> bool {
+    if word.len() < typed.len() { return false }
+    let n = typed.len()
+    let i: u64 = 0
+    let found = false
+    while i < n {
+        if std.text.byte(typed, i) != std.text.byte(word, i) {
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found { return false }
+    if i + 1 >= n { return false }
+    if std.text.byte(typed, i) != std.text.byte(word, i + 1) { return false }
+    if std.text.byte(typed, i + 1) != std.text.byte(word, i) { return false }
+    let k = i + 2
+    while k < n {
+        if std.text.byte(typed, k) != std.text.byte(word, k) { return false }
+        k += 1
+    }
+    true
+}
+
+@derive(Eq)
+pub struct Correction {
+    pub word: str
+    pub cost: u16
+    pub whole: bool
+}
+
+priv fn collect_matches(partial: str, limit: u16, words: [str], mut out: Vec<Correction>) {
+    if words.len() == 0 { return }
+    let cols = start_columns(partial)
+    let previous: u64 = 0
+    for i in 0..words.len() {
+        let w = words[i]
+        if !plausible_start(partial, w) || w.starts_with(partial)
+            || w.len() + (limit / INDEL_DOUBLE).to_u64() < partial.len() { continue }
+        let shared: u64 = 0
+        while shared + 1 < cols.len() && shared < w.len()
+            && std.text.byte(w, shared) == std.text.byte(words[previous], shared) {
+            shared += 1
+        }
+        cols.truncate(shared + 1)
+        previous = i
+        if extend_cost(partial, w, limit, mut cols) is .Some(cp) {
+            out.push(Correction { word: w.clone(), cost: cp.0, whole: cp.1 })
+        }
+    }
+}
+
+/// Corrections for partial given a dictionary and optional extra learned words.
+pub fn corrections(partial: str, known: bool, extra: [str], dictionary: [str]) -> Vec<Correction> {
+    let tlen = partial.len()
+    let limit = max_cost(tlen)
+    if known && limit > SWAP { limit = SWAP }
+    if limit == 0 || tlen > MAX_TYPED { return Vec.new<Correction>() }
+    let out = Vec.new<Correction>()
+    collect_matches(partial, limit, dictionary, mut out)
+    collect_matches(partial, limit, extra, mut out)
+    out.sort_by { a, b =>
+        let c = a.cost.cmp(b.cost)
+        if c is .Equal {
+            if a.whole == b.whole { std.Ordering.Equal }
+            else if a.whole { std.Ordering.Less }
+            else { std.Ordering.Greater }
+        } else { c }
+    }
+    let kept = Vec.new<Correction>()
+    let whole_count: u64 = 0
+    let pref_count: u64 = 0
+    for c in out {
+        if c.whole {
+            if whole_count < MAX_CANDIDATES / 2 {
+                whole_count += 1
+                kept.push(c.clone())
+            }
+        } else {
+            if pref_count < MAX_CANDIDATES / 2 {
+                pref_count += 1
+                kept.push(c.clone())
+            }
+        }
+    }
+    kept
+}
+
+test "shared spelling columns match independent costs across prefix branches" {
+    let words: Vec<str> = ["calendar", "calendars", "calender", "cal", "call", "calm", "calendar", "czzzz", "czzzy", "ca"]
+    for partial in ["calen", "calned", "calendr", "calender", "calendarr"] {
+        let limit = max_cost(partial.len())
+        let matches = Vec.new<Correction>()
+        collect_matches(partial, limit, words, mut matches)
+        let expected = Vec.new<Correction>()
+        for w in words {
+            if w.starts_with(partial) { continue }
+            if cost(partial, w, limit) is .Some(cp) {
+                expected.push(Correction { word: w.clone(), cost: cp.0, whole: cp.1 })
+            }
+        }
+        assert matches == expected
+    }
+}
+
+test "swap is one edit" {
+    assert cost("teh", "the", 30) == .Some((SWAP, true))
+}
+test "neighbor key is cheap" {
+    assert cost("hellp", "hello", 30) == .Some((SUB_NEAR, true))
+    assert cost("hezlo", "hello", 30) == .Some((SUB, true))
+}
+test "double letters are cheap" {
+    assert cost("untill", "until", 30) == .Some((INDEL_DOUBLE, true))
+    assert cost("ocur", "occur", 30) == .Some((INDEL_DOUBLE, true))
+}
+test "misspelled prefix matches" {
+    assert cost("recie", "receive", 30) == .Some((SWAP, false))
+}
+test "far words rejected" {
+    assert cost("zzzz", "hello", max_cost(4)) is .None
+}
+test "corrections find common fixes" {
+    let dict: Vec<str> = ["the", "receive", "because", "weird", "from"]
+    let got = corrections("teh", false, [], dict)
+    let has = false
+    for c in got {
+        if c.word == "the" { has = true }
+    }
+    assert has
+    let got2 = corrections("form", true, [], dict)
+    let has_from = false
+    for c in got2 {
+        assert c.cost <= SWAP
+        if c.word == "from" { has_from = true }
+    }
+    assert has_from
+    assert corrections("te", false, [], dict).is_empty()
+}

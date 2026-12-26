@@ -1,0 +1,1917 @@
+namespace osk.infer_cohere
+
+// Pure-Blood Cohere Transcribe 2 / Nano (FastConformer + GQA Decoder) ASR engine.
+// Built on the reusable `infer_ops` + `infer_mel` + `infer_format` inference stack.
+// Zero C/C++ dependencies; supports F32, F16, Q8_0, Q6_K, Q5_0, and Q4_K GGUFs.
+
+@derive(Copy)
+pub struct CohereHParams {
+    pub vocab_size: u64
+    pub enc_layers: u64
+    pub enc_d: u64
+    pub enc_heads: u64
+    pub enc_hd: u64
+    pub enc_ffn: u64
+    pub conv_k: u64
+    pub sub_ch: u64
+    pub enc_eps: f32
+    pub enc_rope_theta: f32
+    pub ff_scale: f32
+    pub dec_layers: u64
+    pub dec_d: u64
+    pub dec_heads: u64
+    pub dec_kv_heads: u64
+    pub dec_hd: u64
+    pub dec_ffn: u64
+    pub dec_eps: f32
+    pub dec_rope_theta: f32
+    pub max_length: u64
+    pub sample_rate: u64
+    pub n_mels: u64
+    pub n_fft: u64
+    pub hop_length: u64
+    pub win_length: u64
+    pub preemphasis: f32
+    pub dither: f32
+}
+
+pub struct EncBlockWeights {
+    pub ff1_norm: Vec<f32>
+    pub ff1_gate_w: osk.infer_ops.TensorDesc
+    pub ff1_gate_b: osk.infer_ops.TensorDesc
+    pub ff1_up_w: osk.infer_ops.TensorDesc
+    pub ff1_up_b: osk.infer_ops.TensorDesc
+    pub ff1_down_w: osk.infer_ops.TensorDesc
+    pub ff1_down_b: osk.infer_ops.TensorDesc
+
+    pub attn_norm: Vec<f32>
+    pub attn_q_w: osk.infer_ops.TensorDesc
+    pub attn_k_w: osk.infer_ops.TensorDesc
+    pub attn_v_w: osk.infer_ops.TensorDesc
+    pub attn_q_norm: Vec<f32>
+    pub attn_k_norm: Vec<f32>
+    pub attn_out_w: osk.infer_ops.TensorDesc
+    pub attn_out_b: osk.infer_ops.TensorDesc
+
+    pub conv_norm: Vec<f32>
+    pub conv_pw1_w: osk.infer_ops.TensorDesc
+    pub conv_pw1_b: osk.infer_ops.TensorDesc
+    pub conv_dw_w_kc: Vec<f32> // BatchNorm folded + transposed [k, channels] at load time
+    pub conv_dw_b: Vec<f32>    // BatchNorm folded at load time
+    pub conv_pw2_w: osk.infer_ops.TensorDesc
+    pub conv_pw2_b: osk.infer_ops.TensorDesc
+
+    pub ff2_norm: Vec<f32>
+    pub ff2_gate_w: osk.infer_ops.TensorDesc
+    pub ff2_gate_b: osk.infer_ops.TensorDesc
+    pub ff2_up_w: osk.infer_ops.TensorDesc
+    pub ff2_up_b: osk.infer_ops.TensorDesc
+    pub ff2_down_w: osk.infer_ops.TensorDesc
+    pub ff2_down_b: osk.infer_ops.TensorDesc
+}
+
+pub struct DecBlockWeights {
+    pub attn_norm: Vec<f32>
+    pub attn_q_w: osk.infer_ops.TensorDesc
+    pub attn_k_w: osk.infer_ops.TensorDesc
+    pub attn_v_w: osk.infer_ops.TensorDesc
+    pub attn_o_w: osk.infer_ops.TensorDesc
+    pub attn_q_norm: Vec<f32>
+    pub attn_k_norm: Vec<f32>
+
+    pub cross_norm: Vec<f32>
+    pub cross_q_w: osk.infer_ops.TensorDesc
+    pub cross_k_w: osk.infer_ops.TensorDesc
+    pub cross_v_w: osk.infer_ops.TensorDesc
+    pub cross_o_w: osk.infer_ops.TensorDesc
+    pub cross_q_norm: Vec<f32>
+    pub cross_k_norm: Vec<f32>
+
+    pub ffn_norm: Vec<f32>
+    pub ffn_gate_w: osk.infer_ops.TensorDesc
+    pub ffn_up_w: osk.infer_ops.TensorDesc
+    pub ffn_down_w: osk.infer_ops.TensorDesc
+}
+
+pub struct CohereModel {
+    pub file: osk.infer_format.GgufFile
+    pub hp: CohereHParams
+    pub fe_mel_fb: Vec<f32>
+    pub fe_window: Vec<f32>
+
+    // 8x Conv2d depthwise-separable subsampling stem
+    pub pre_w0: Vec<f32>
+    pub pre_b0: Vec<f32>
+    pub pre_w2: Vec<f32>
+    pub pre_b2: Vec<f32>
+    pub pre_w3: Vec<f32>
+    pub pre_b3: Vec<f32>
+    pub pre_w5: Vec<f32>
+    pub pre_b5: Vec<f32>
+    pub pre_w6: Vec<f32>
+    pub pre_b6: Vec<f32>
+    pub pre_out_w: osk.infer_ops.TensorDesc
+    pub pre_out_b: osk.infer_ops.TensorDesc
+
+    pub enc_blocks: Vec<EncBlockWeights>
+    pub enc_out_norm: Vec<f32>
+    pub enc_bridge_w: osk.infer_ops.TensorDesc
+
+    pub dec_emb_w: osk.infer_ops.TensorDesc
+    pub dec_blocks: Vec<DecBlockWeights>
+    pub dec_out_norm: Vec<f32>
+
+    // Precomputed RoPE cos/sin tables (built once at load time)
+    pub enc_rope: osk.infer_ops.RopeCache
+    pub dec_rope: osk.infer_ops.RopeCache
+
+    // Prompt & special token IDs resolved from vocabulary
+    pub tok_sp: u64
+    pub tok_soc: u64
+    pub tok_sot: u64
+    pub tok_pnc: u64
+    pub tok_clean: u64
+    pub tok_verbatim: u64
+    pub tok_en: u64
+    pub tok_eos: u64
+    pub tok_nospeech: u64
+}
+
+priv fn req_t(tensors: view Map<str, osk.infer_ops.TensorDesc>, name: str) -> Result<osk.infer_ops.TensorDesc, str> {
+    match tensors.lookup(name) {
+        .Some(d) => .Ok(d)
+        .None => .Err("missing Cohere tensor: $name")
+    }
+}
+
+priv fn find_token_id(tokens: view Vec<str>, target: str, fallback: u64) -> u64 {
+    for i in 0..tokens.len() {
+        if tokens[i] == target { return i }
+    }
+    fallback
+}
+
+priv fn fold_bn_into_dw_kc(
+    dw_w: view Vec<f32>,
+    dw_b: view Vec<f32>,
+    bn_w: view Vec<f32>,
+    bn_b: view Vec<f32>,
+    bn_mean: view Vec<f32>,
+    bn_var: view Vec<f32>,
+    channels: u64,
+    k: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    // Store weights transposed as [k, channels] so depthwise_conv1d_kc_silu_par does contiguous AVX2 FMAs!
+    let out_w = alloc_zeros(channels * k)
+    let out_b = Vec.with_capacity<f32>(channels)
+    for c in 0..channels {
+        let scale = bn_w[c] / (bn_var[c] + 1e-5f32).sqrt()
+        let base = c * k
+        for j in 0..k {
+            out_w[j * channels + c] = dw_w[base + j] * scale
+        }
+        out_b.push((dw_b[c] - bn_mean[c]) * scale + bn_b[c])
+    }
+    (out_w, out_b)
+}
+
+priv struct ParsedCohere {
+    pub hp: CohereHParams
+    pub fe_mel_fb: Vec<f32>
+    pub fe_window: Vec<f32>
+    pub pre_w0: Vec<f32>
+    pub pre_b0: Vec<f32>
+    pub pre_w2: Vec<f32>
+    pub pre_b2: Vec<f32>
+    pub pre_w3: Vec<f32>
+    pub pre_b3: Vec<f32>
+    pub pre_w5: Vec<f32>
+    pub pre_b5: Vec<f32>
+    pub pre_w6: Vec<f32>
+    pub pre_b6: Vec<f32>
+    pub pre_out_w: osk.infer_ops.TensorDesc
+    pub pre_out_b: osk.infer_ops.TensorDesc
+    pub enc_blocks: Vec<EncBlockWeights>
+    pub enc_out_norm: Vec<f32>
+    pub enc_bridge_w: osk.infer_ops.TensorDesc
+    pub dec_emb_w: osk.infer_ops.TensorDesc
+    pub dec_blocks: Vec<DecBlockWeights>
+    pub dec_out_norm: Vec<f32>
+    pub enc_rope: osk.infer_ops.RopeCache
+    pub dec_rope: osk.infer_ops.RopeCache
+    pub tok_sp: u64
+    pub tok_soc: u64
+    pub tok_sot: u64
+    pub tok_pnc: u64
+    pub tok_clean: u64
+    pub tok_verbatim: u64
+    pub tok_en: u64
+    pub tok_eos: u64
+    pub tok_nospeech: u64
+}
+
+priv fn parse_cohere_weights(file: view osk.infer_format.GgufFile) -> Result<ParsedCohere, str> {
+    let kp = "cohere_transcribe_v2."
+    let enc_d = file.meta_u64.lookup("${kp}encoder.d_model") ?? 768u64
+    let enc_heads = file.meta_u64.lookup("${kp}encoder.n_heads") ?? 8u64
+    let enc_hd = file.meta_u64.lookup("${kp}encoder.head_dim") ?? (enc_d / enc_heads)
+    let dec_d = file.meta_u64.lookup("${kp}decoder.d_model") ?? 1024u64
+    let dec_heads = file.meta_u64.lookup("${kp}decoder.n_heads") ?? 8u64
+    let dec_hd = file.meta_u64.lookup("${kp}decoder.head_dim") ?? (dec_d / dec_heads)
+    let hp = CohereHParams {
+        vocab_size: file.meta_u64.lookup("${kp}vocab_size") ?? file.tokens.len(),
+        enc_layers: file.meta_u64.lookup("${kp}encoder.n_layers") ?? 24u64,
+        enc_d,
+        enc_heads,
+        enc_hd,
+        enc_ffn: file.meta_u64.lookup("${kp}encoder.ffn_dim") ?? 2304u64,
+        conv_k: file.meta_u64.lookup("${kp}encoder.conv_kernel") ?? 9u64,
+        sub_ch: file.meta_u64.lookup("${kp}encoder.subsampling_channels") ?? 256u64,
+        enc_eps: file.meta_f32.lookup("${kp}encoder.rms_norm_eps") ?? 2.44140625e-10f32,
+        enc_rope_theta: file.meta_f32.lookup("${kp}encoder.rope_theta") ?? 10000.0f32,
+        ff_scale: file.meta_f32.lookup("${kp}encoder.ff_residual_scale") ?? 0.5f32,
+        dec_layers: file.meta_u64.lookup("${kp}decoder.n_layers") ?? 4u64,
+        dec_d,
+        dec_heads,
+        dec_kv_heads: file.meta_u64.lookup("${kp}decoder.n_kv_heads") ?? 4u64,
+        dec_hd,
+        dec_ffn: file.meta_u64.lookup("${kp}decoder.ffn_dim") ?? 3072u64,
+        dec_eps: file.meta_f32.lookup("${kp}decoder.rms_norm_eps") ?? 2.44140625e-10f32,
+        dec_rope_theta: file.meta_f32.lookup("${kp}decoder.rope_theta") ?? 10000.0f32,
+        max_length: file.meta_u64.lookup("${kp}decoder.max_length") ?? 512u64,
+        sample_rate: file.meta_u64.lookup("${kp}audio.sample_rate") ?? 16000u64,
+        n_mels: file.meta_u64.lookup("${kp}audio.n_mels") ?? 128u64,
+        n_fft: file.meta_u64.lookup("${kp}audio.n_fft") ?? 512u64,
+        hop_length: file.meta_u64.lookup("${kp}audio.hop_length") ?? 160u64,
+        win_length: file.meta_u64.lookup("${kp}audio.win_length") ?? 400u64,
+        preemphasis: file.meta_f32.lookup("${kp}audio.preemphasis") ?? 0.97f32,
+        dither: file.meta_f32.lookup("${kp}audio.dither") ?? 1e-5f32,
+    }
+
+    let data = file.map.view_of()
+
+    let fe_mel_fb = match file.tensors.lookup("fe.mel_fb") {
+        .Some(td) => osk.infer_ops.load_tensor_f32(data, td)
+        .None => Vec.new<f32>()
+    }
+    let fe_window = match file.tensors.lookup("fe.window") {
+        .Some(td) => osk.infer_ops.load_tensor_f32(data, td)
+        .None => Vec.new<f32>()
+    }
+
+    let pre_w0 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.0.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_b0 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.0.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_w2 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.2.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_b2 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.2.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_w3 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.3.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_b3 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.3.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_w5 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.5.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_b5 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.5.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_w6 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.6.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_b6 = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.pre.conv.6.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let pre_out_w = match req_t(file.tensors, "enc.pre.out.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pre_out_b = match req_t(file.tensors, "enc.pre.out.bias") { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let enc_blocks = Vec.with_capacity<EncBlockWeights>(hp.enc_layers)
+    for i in 0..hp.enc_layers {
+        let p = "enc.blk.$i."
+        let dw_w_raw = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.dw.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let dw_b_raw = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.dw.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let bn_w = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.bn.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let bn_b = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.bn.bias") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let bn_mean = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.bn.mean") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let bn_var = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.bn.var") { .Ok(v) => v, .Err(e) => return .Err(e) })
+        let folded = fold_bn_into_dw_kc(dw_w_raw, dw_b_raw, bn_w, bn_b, bn_mean, bn_var, hp.enc_d, hp.conv_k)
+        enc_blocks.push(EncBlockWeights {
+            ff1_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}ff1.norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            ff1_gate_w: match req_t(file.tensors, "${p}ff1.gate.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff1_gate_b: match req_t(file.tensors, "${p}ff1.gate.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff1_up_w: match req_t(file.tensors, "${p}ff1.up.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff1_up_b: match req_t(file.tensors, "${p}ff1.up.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff1_down_w: match req_t(file.tensors, "${p}ff1.down.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff1_down_b: match req_t(file.tensors, "${p}ff1.down.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+
+            attn_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn.norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            attn_q_w: match req_t(file.tensors, "${p}attn.q.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_k_w: match req_t(file.tensors, "${p}attn.k.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_v_w: match req_t(file.tensors, "${p}attn.v.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_q_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn.q_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            attn_k_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn.k_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            attn_out_w: match req_t(file.tensors, "${p}attn.out.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_out_b: match req_t(file.tensors, "${p}attn.out.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+
+            conv_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}conv.norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            conv_pw1_w: match req_t(file.tensors, "${p}conv.pw1.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            conv_pw1_b: match req_t(file.tensors, "${p}conv.pw1.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            conv_dw_w_kc: move folded.0,
+            conv_dw_b: move folded.1,
+            conv_pw2_w: match req_t(file.tensors, "${p}conv.pw2.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            conv_pw2_b: match req_t(file.tensors, "${p}conv.pw2.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+
+            ff2_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}ff2.norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            ff2_gate_w: match req_t(file.tensors, "${p}ff2.gate.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff2_gate_b: match req_t(file.tensors, "${p}ff2.gate.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff2_up_w: match req_t(file.tensors, "${p}ff2.up.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff2_up_b: match req_t(file.tensors, "${p}ff2.up.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff2_down_w: match req_t(file.tensors, "${p}ff2.down.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ff2_down_b: match req_t(file.tensors, "${p}ff2.down.bias") { .Ok(v) => v, .Err(e) => return .Err(e) },
+        })
+    }
+
+    let enc_out_norm = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "enc.out_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+    let enc_bridge_w = match req_t(file.tensors, "enc.bridge.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dec_emb_w = match req_t(file.tensors, "dec.emb.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let dec_blocks = Vec.with_capacity<DecBlockWeights>(hp.dec_layers)
+    for i in 0..hp.dec_layers {
+        let p = "dec.blk.$i."
+        dec_blocks.push(DecBlockWeights {
+            attn_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            attn_q_w: match req_t(file.tensors, "${p}attn_q.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_k_w: match req_t(file.tensors, "${p}attn_k.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_v_w: match req_t(file.tensors, "${p}attn_v.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_o_w: match req_t(file.tensors, "${p}attn_o.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            attn_q_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn_q_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            attn_k_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}attn_k_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+
+            cross_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}cross_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            cross_q_w: match req_t(file.tensors, "${p}cross_q.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            cross_k_w: match req_t(file.tensors, "${p}cross_k.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            cross_v_w: match req_t(file.tensors, "${p}cross_v.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            cross_o_w: match req_t(file.tensors, "${p}cross_o.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            cross_q_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}cross_q_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            cross_k_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}cross_k_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+
+            ffn_norm: osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "${p}ffn_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) }),
+            ffn_gate_w: match req_t(file.tensors, "${p}ffn_gate.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ffn_up_w: match req_t(file.tensors, "${p}ffn_up.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+            ffn_down_w: match req_t(file.tensors, "${p}ffn_down.weight") { .Ok(v) => v, .Err(e) => return .Err(e) },
+        })
+    }
+
+    let dec_out_norm = osk.infer_ops.load_tensor_f32(data, match req_t(file.tensors, "dec.out_norm.weight") { .Ok(v) => v, .Err(e) => return .Err(e) })
+
+    let enc_rope = osk.infer_ops.build_rope_cache(1024, hp.enc_hd, hp.enc_rope_theta)
+    let dec_rope = osk.infer_ops.build_rope_cache(hp.max_length + 64, hp.dec_hd, hp.dec_rope_theta)
+
+    let tok_sp = file.meta_u64.lookup("${kp}decoder.start_token_id") ?? find_token_id(file.tokens, "\u{2581}", 13764u64)
+    let tok_soc = find_token_id(file.tokens, "<|startofcontext|>", 7u64)
+    let tok_sot = find_token_id(file.tokens, "<|startoftranscript|>", 4u64)
+    let tok_pnc = find_token_id(file.tokens, "<|pnc|>", 5u64)
+    let tok_clean = find_token_id(file.tokens, "<|clean|>", 222u64)
+    let tok_verbatim = find_token_id(file.tokens, "<|verbatim|>", 221u64)
+    let tok_en = find_token_id(file.tokens, "<|en|>", 62u64)
+    let tok_eos = find_token_id(file.tokens, "<|endoftext|>", 3u64)
+    let tok_nospeech = find_token_id(file.tokens, "<|nospeech|>", 1u64)
+
+    .Ok(ParsedCohere {
+        hp,
+        fe_mel_fb, fe_window,
+        pre_w0, pre_b0, pre_w2, pre_b2, pre_w3, pre_b3, pre_w5, pre_b5, pre_w6, pre_b6,
+        pre_out_w, pre_out_b,
+        enc_blocks, enc_out_norm, enc_bridge_w,
+        dec_emb_w, dec_blocks, dec_out_norm,
+        enc_rope, dec_rope,
+        tok_sp, tok_soc, tok_sot, tok_pnc, tok_clean, tok_verbatim, tok_en, tok_eos, tok_nospeech,
+    })
+}
+
+pub fn load_cohere_from_gguf(move file: osk.infer_format.GgufFile) -> Result<CohereModel, str> {
+    let p = match parse_cohere_weights(file) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = try { std.ReadMap.close(move file.map)? } catch { std.os.Errno { .. } => {} }
+            return .Err(e)
+        }
+    }
+    .Ok(CohereModel {
+        file: move file,
+        hp: p.hp,
+        fe_mel_fb: move p.fe_mel_fb, fe_window: move p.fe_window,
+        pre_w0: move p.pre_w0, pre_b0: move p.pre_b0,
+        pre_w2: move p.pre_w2, pre_b2: move p.pre_b2,
+        pre_w3: move p.pre_w3, pre_b3: move p.pre_b3,
+        pre_w5: move p.pre_w5, pre_b5: move p.pre_b5,
+        pre_w6: move p.pre_w6, pre_b6: move p.pre_b6,
+        pre_out_w: p.pre_out_w, pre_out_b: p.pre_out_b,
+        enc_blocks: move p.enc_blocks, enc_out_norm: move p.enc_out_norm, enc_bridge_w: p.enc_bridge_w,
+        dec_emb_w: p.dec_emb_w, dec_blocks: move p.dec_blocks, dec_out_norm: move p.dec_out_norm,
+        enc_rope: move p.enc_rope, dec_rope: move p.dec_rope,
+        tok_sp: p.tok_sp, tok_soc: p.tok_soc, tok_sot: p.tok_sot, tok_pnc: p.tok_pnc,
+        tok_clean: p.tok_clean, tok_verbatim: p.tok_verbatim, tok_en: p.tok_en,
+        tok_eos: p.tok_eos, tok_nospeech: p.tok_nospeech,
+    })
+}
+
+pub fn load_cohere(path: str) -> Result<CohereModel, str> needs { std.os.Libc } {
+    let f = match osk.infer_format.load_gguf(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    load_cohere_from_gguf(move f)
+}
+
+pub fn CohereModel.close(move me: CohereModel) {
+    let _ = try { std.ReadMap.close(move me.file.map)? } catch { std.os.Errno { .. } => {} }
+}
+
+priv fn alloc_zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0f32) }
+    v
+}
+
+priv fn rms_norm_seq(mut out: [f32], x: [f32], seq_len: u64, w: [f32], dim: u64, eps: f32) {
+    for t in 0..seq_len {
+        osk.infer_ops.rms_norm_vec(mut out, t * dim, x, t * dim, w, dim, eps)
+    }
+}
+
+priv fn conv2d_out_dim(in_d: u64) -> u64 {
+    if in_d == 0 { 0u64 } else { (in_d + 2 - 3) / 2 + 1 }
+}
+
+@derive(Copy)
+pub struct TranscribeProfile {
+    pub n_enc_frames: u64
+    pub n_gen_tokens: u64
+    pub mel_us: u64
+    pub stem_us: u64
+    pub enc_ff_us: u64
+    pub enc_attn_us: u64
+    pub enc_conv_us: u64
+    pub enc_bridge_us: u64
+    pub cross_kv_us: u64
+    pub dec_prefill_us: u64
+    pub dec_layers_us: u64
+    pub dec_lm_head_us: u64
+}
+
+pub fn TranscribeProfile.empty() -> TranscribeProfile {
+    TranscribeProfile {
+        n_enc_frames: 0, n_gen_tokens: 0,
+        mel_us: 0, stem_us: 0, enc_ff_us: 0, enc_attn_us: 0, enc_conv_us: 0, enc_bridge_us: 0,
+        cross_kv_us: 0, dec_prefill_us: 0, dec_layers_us: 0, dec_lm_head_us: 0,
+    }
+}
+
+pub fn TranscribeProfile.format(me: TranscribeProfile) -> str {
+    let enc_tot = me.mel_us + me.stem_us + me.enc_ff_us + me.enc_attn_us + me.enc_conv_us + me.enc_bridge_us
+    let dec_tot = me.cross_kv_us + me.dec_prefill_us + me.dec_layers_us + me.dec_lm_head_us
+    "frames=${me.n_enc_frames} toks=${me.n_gen_tokens} | mel=${me.mel_us / 1000}ms stem=${me.stem_us / 1000}ms enc_ff=${me.enc_ff_us / 1000}ms enc_attn=${me.enc_attn_us / 1000}ms enc_conv=${me.enc_conv_us / 1000}ms bridge=${me.enc_bridge_us / 1000}ms (enc=${enc_tot / 1000}ms) | xkv=${me.cross_kv_us / 1000}ms prefill=${me.dec_prefill_us / 1000}ms dec_blk=${me.dec_layers_us / 1000}ms lm_head=${me.dec_lm_head_us / 1000}ms (dec=${dec_tot / 1000}ms)"
+}
+
+// Run FastConformer stem + layers `0..n_layers`. When `n_layers == hp.enc_layers`,
+// also applies final RMSNorm + bridge projection -> [T_enc, dec_d].
+priv fn CohereModel.encode_prefix_profiled(
+    me: view CohereModel,
+    pcm16k: [f32],
+    n_layers: u64,
+    apply_bridge: bool,
+    mut prof: TranscribeProfile,
+) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let t_s0 = std.perf.now_ns()
+    let hp = me.hp
+    let mel_cfg = osk.infer_mel.MelConfig {
+        sample_rate: hp.sample_rate,
+        n_fft: hp.n_fft,
+        win_length: hp.win_length,
+        hop_length: hp.hop_length,
+        n_mels: hp.n_mels,
+        pre_emphasis: hp.preemphasis,
+        dither: hp.dither,
+        pad_zero: true,
+        drop_last_frame: true,
+        symmetric_hann: true,
+        norm: .FeatureNormLn,
+    }
+    let mel_pair = osk.infer_mel.compute_mel_time_major_par(
+        pcm16k,
+        mel_cfg,
+        me.fe_mel_fb.view_of(),
+        me.fe_window.view_of(),
+    )
+    let t_s1 = std.perf.now_ns()
+    prof.mel_us = (t_s1 - t_s0) / 1000
+    let mel = mel_pair.0
+    let t0 = mel_pair.1
+    let f0 = hp.n_mels
+    if t0 < 8 {
+        return (Vec.new<f32>(), 0u64)
+    }
+
+    let sc = hp.sub_ch
+    // Stage 0: Fused Conv2d(1 -> sc, k=3, s=2, p=1) + SiLU
+    let t1 = conv2d_out_dim(t0)
+    let f1 = conv2d_out_dim(f0)
+    let x1 = alloc_zeros(sc * t1 * f1)
+    osk.infer_ops.conv2d_3x3_s2p1_silu_par(
+        mut x1.slice_mut(0, sc * t1 * f1),
+        mel.view_of(),
+        t0, f0, sc,
+        me.pre_w0.view_of(), me.pre_b0.view_of(),
+    )
+
+    // Stage 1: Depthwise Conv2d(sc, k=3, s=2, p=1) -> Fused Pointwise Conv2d(sc -> sc, k=1) + SiLU
+    let t2 = conv2d_out_dim(t1)
+    let f2 = conv2d_out_dim(f1)
+    let x2 = alloc_zeros(sc * t2 * f2)
+    osk.infer_ops.depthwise_conv2d_nchw_par(
+        mut x2.slice_mut(0, sc * t2 * f2),
+        x1.view_of(),
+        sc, t1, f1, 3, 3, 2, 1,
+        me.pre_w2.view_of(), me.pre_b2.view_of(),
+    )
+    let x3 = alloc_zeros(sc * t2 * f2)
+    osk.infer_ops.pointwise_conv2d_silu_nchw_par(
+        mut x3.slice_mut(0, sc * t2 * f2),
+        x2.view_of(),
+        sc, t2 * f2, sc,
+        me.pre_w3.view_of(), me.pre_b3.view_of(),
+    )
+
+    // Stage 2: Depthwise Conv2d(sc, k=3, s=2, p=1) -> Fused Pointwise Conv2d(sc -> sc, k=1) + SiLU
+    let t3 = conv2d_out_dim(t2)
+    let f3 = conv2d_out_dim(f2)
+    let x4 = alloc_zeros(sc * t3 * f3)
+    osk.infer_ops.depthwise_conv2d_nchw_par(
+        mut x4.slice_mut(0, sc * t3 * f3),
+        x3.view_of(),
+        sc, t2, f2, 3, 3, 2, 1,
+        me.pre_w5.view_of(), me.pre_b5.view_of(),
+    )
+    let x5 = alloc_zeros(sc * t3 * f3)
+    osk.infer_ops.pointwise_conv2d_silu_nchw_par(
+        mut x5.slice_mut(0, sc * t3 * f3),
+        x4.view_of(),
+        sc, t3 * f3, sc,
+        me.pre_w6.view_of(), me.pre_b6.view_of(),
+    )
+
+    // Parallel reshape [C, T3, F3] -> [T3, C * F3] where feature idx = c * F3 + f
+    let flat_dim = sc * f3
+    let flat = alloc_zeros(t3 * flat_dim)
+    let x5_v = x5.view_of()
+    let rs_chunk: u64 = if t3 >= 32 { 4 } else { 1 }
+    std.tasks.par_for_chunks_mut(mut flat.slice_mut(0, t3 * flat_dim), rs_chunk * flat_dim) { ci, mut slice =>
+        let ts0 = ci * rs_chunk
+        let nt = slice.len() / flat_dim
+        for dt in 0..nt {
+            let t = ts0 + dt
+            let dst = dt * flat_dim
+            for c in 0..sc {
+                let src = (c * t3 + t) * f3
+                let co = dst + c * f3
+                for f in 0..f3 {
+                    slice[co + f] = x5_v[src + f]
+                }
+            }
+        }
+    }
+
+    let data = me.file.map.view_of()
+    let seq = t3
+    let d = hp.enc_d
+    let ffn = hp.enc_ffn
+    let max_out_t_cols = if ffn > d * 3 { ffn } else { d * 3 }
+    let out_t = alloc_zeros(max_out_t_cols * seq)
+
+    let x = alloc_zeros(seq * d)
+    osk.infer_ops.linear_seq_scratch_par(
+        mut x.slice_mut(0, seq * d),
+        mut out_t.slice_mut(0, d * seq),
+        flat.view_of(), seq, data, me.pre_out_w, .Some(me.pre_out_b),
+    )
+    let t_s2 = std.perf.now_ns()
+    prof.stem_us = (t_s2 - t_s1) / 1000
+    prof.n_enc_frames = seq
+
+    // Ensure RoPE cache covers seq_len (usually already covered by 1024-entry load-time table)
+    let dyn_rope = if seq > me.enc_rope.max_pos {
+        osk.infer_ops.build_rope_cache(seq, hp.enc_hd, hp.enc_rope_theta)
+    } else {
+        osk.infer_ops.RopeCache { cos: Vec.new<f32>(), sin: Vec.new<f32>(), max_pos: 0, half_dim: 0 }
+    }
+    let rope_ref: view osk.infer_ops.RopeCache = if seq > me.enc_rope.max_pos { dyn_rope } else { me.enc_rope }
+
+    // Reusable scratch buffers across all FastConformer blocks (ZERO per-layer heap allocs!)
+    let h = alloc_zeros(seq * d)
+    let ff_g = alloc_zeros(seq * ffn)
+    let tmp = alloc_zeros(seq * d)
+    let q = alloc_zeros(seq * d)
+    let k = alloc_zeros(seq * d)
+    let v = alloc_zeros(seq * d)
+    let kt = alloc_zeros(seq * d)
+    let vt = alloc_zeros(seq * d)
+    let glu_buf = alloc_zeros(seq * d)
+    let dw_buf = alloc_zeros(seq * d)
+    let pad_k = (hp.conv_k - 1) / 2
+
+    let ff_ns: u64 = 0
+    let attn_ns: u64 = 0
+    let conv_ns: u64 = 0
+    let run_layers = if n_layers < hp.enc_layers { n_layers } else { hp.enc_layers }
+
+    for il in 0..run_layers {
+        let blk = me.enc_blocks[il]
+
+        // 1. Macaron FF1 (0.5 residual) — Fused Gate+Up+SwiGLU in L1!
+        let tb0 = std.perf.now_ns()
+        osk.infer_ops.rms_norm_seq_par(mut h.slice_mut(0, seq * d), x.view_of(), seq, blk.ff1_norm.view_of(), d, hp.enc_eps)
+        osk.infer_ops.ffn_gate_up_swiglu_seq_par(
+            mut ff_g.slice_mut(0, seq * ffn),
+            mut out_t.slice_mut(0, ffn * seq),
+            h.view_of(), seq, data,
+            blk.ff1_gate_w, .Some(blk.ff1_gate_b),
+            blk.ff1_up_w, .Some(blk.ff1_up_b),
+        )
+        osk.infer_ops.linear_seq_scratch_par(
+            mut tmp.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * seq),
+            ff_g.view_of(), seq, data, blk.ff1_down_w, .Some(blk.ff1_down_b),
+        )
+        osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, seq * d), tmp.view_of(), hp.ff_scale, seq * d)
+
+        // 2. Self-Attention — Fused QKV + Fused QK-Norm+Cached-RoPE + Zero-Alloc MHA!
+        let tb1 = std.perf.now_ns()
+        ff_ns += tb1 - tb0
+        osk.infer_ops.rms_norm_seq_par(mut h.slice_mut(0, seq * d), x.view_of(), seq, blk.attn_norm.view_of(), d, hp.enc_eps)
+        osk.infer_ops.linear_seq_qkv_par(
+            mut q.slice_mut(0, seq * d),
+            mut k.slice_mut(0, seq * d),
+            mut v.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * 3 * seq),
+            h.view_of(), seq, data,
+            blk.attn_q_w, blk.attn_k_w, blk.attn_v_w,
+        )
+        osk.infer_ops.qk_norm_rope_cached_par(mut q.slice_mut(0, seq * d), seq, hp.enc_heads, hp.enc_hd, 0, blk.attn_q_norm.view_of(), hp.enc_eps, rope_ref)
+        osk.infer_ops.qk_norm_rope_cached_par(mut k.slice_mut(0, seq * d), seq, hp.enc_heads, hp.enc_hd, 0, blk.attn_k_norm.view_of(), hp.enc_eps, rope_ref)
+        osk.infer_ops.attn_encoder_scratch_par(
+            mut tmp.slice_mut(0, seq * d),
+            mut kt.slice_mut(0, seq * d),
+            mut vt.slice_mut(0, seq * d),
+            q.view_of(), k.view_of(), v.view_of(),
+            seq, hp.enc_heads, hp.enc_hd,
+        )
+        osk.infer_ops.linear_seq_scratch_par(
+            mut h.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * seq),
+            tmp.view_of(), seq, data, blk.attn_out_w, .Some(blk.attn_out_b),
+        )
+        osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, seq * d), h.view_of(), 1.0f32, seq * d)
+
+        // 3. Conformer Convolution Module: RMSNorm -> Fused(pw1+GLU) -> Fused(AVX2 dw+SiLU) -> pw2
+        let tb2 = std.perf.now_ns()
+        attn_ns += tb2 - tb1
+        osk.infer_ops.rms_norm_seq_par(mut h.slice_mut(0, seq * d), x.view_of(), seq, blk.conv_norm.view_of(), d, hp.enc_eps)
+        osk.infer_ops.conv_pw1_glu_seq_par(
+            mut glu_buf.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * seq),
+            h.view_of(), seq, data, blk.conv_pw1_w, .Some(blk.conv_pw1_b),
+        )
+        osk.infer_ops.depthwise_conv1d_kc_silu_par(
+            mut dw_buf.slice_mut(0, seq * d),
+            glu_buf.view_of(),
+            seq, d, hp.conv_k, pad_k,
+            blk.conv_dw_w_kc.view_of(),
+            blk.conv_dw_b.view_of(),
+        )
+        osk.infer_ops.linear_seq_scratch_par(
+            mut tmp.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * seq),
+            dw_buf.view_of(), seq, data, blk.conv_pw2_w, .Some(blk.conv_pw2_b),
+        )
+        osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, seq * d), tmp.view_of(), 1.0f32, seq * d)
+
+        // 4. Macaron FF2 (0.5 residual) — Fused Gate+Up+SwiGLU in L1!
+        let tb3 = std.perf.now_ns()
+        conv_ns += tb3 - tb2
+        osk.infer_ops.rms_norm_seq_par(mut h.slice_mut(0, seq * d), x.view_of(), seq, blk.ff2_norm.view_of(), d, hp.enc_eps)
+        osk.infer_ops.ffn_gate_up_swiglu_seq_par(
+            mut ff_g.slice_mut(0, seq * ffn),
+            mut out_t.slice_mut(0, ffn * seq),
+            h.view_of(), seq, data,
+            blk.ff2_gate_w, .Some(blk.ff2_gate_b),
+            blk.ff2_up_w, .Some(blk.ff2_up_b),
+        )
+        osk.infer_ops.linear_seq_scratch_par(
+            mut tmp.slice_mut(0, seq * d),
+            mut out_t.slice_mut(0, d * seq),
+            ff_g.view_of(), seq, data, blk.ff2_down_w, .Some(blk.ff2_down_b),
+        )
+        osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, seq * d), tmp.view_of(), hp.ff_scale, seq * d)
+        ff_ns += std.perf.now_ns() - tb3
+    }
+    prof.enc_ff_us = ff_ns / 1000
+    prof.enc_attn_us = attn_ns / 1000
+    prof.enc_conv_us = conv_ns / 1000
+
+    if !apply_bridge {
+        return (x, seq)
+    }
+
+    // Final encoder RMSNorm + bridge projection (768 -> 1024)
+    let tb_br = std.perf.now_ns()
+    osk.infer_ops.rms_norm_seq_par(mut h.slice_mut(0, seq * d), x.view_of(), seq, me.enc_out_norm.view_of(), d, hp.enc_eps)
+    let mem = alloc_zeros(seq * hp.dec_d)
+    let br_t = alloc_zeros(hp.dec_d * seq)
+    osk.infer_ops.linear_seq_scratch_par(
+        mut mem.slice_mut(0, seq * hp.dec_d),
+        mut br_t.slice_mut(0, hp.dec_d * seq),
+        h.view_of(), seq, data, me.enc_bridge_w, .None,
+    )
+    prof.enc_bridge_us = (std.perf.now_ns() - tb_br) / 1000
+    (mem, seq)
+}
+
+// Run full FastConformer encoder + bridge -> [T_enc, dec_d]
+pub fn CohereModel.encode(me: view CohereModel, pcm16k: [f32]) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let prof = TranscribeProfile.empty()
+    me.encode_profiled(pcm16k, mut prof)
+}
+
+pub fn CohereModel.encode_profiled(me: view CohereModel, pcm16k: [f32], mut prof: TranscribeProfile) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    me.encode_prefix_profiled(pcm16k, me.hp.enc_layers, true, mut prof)
+}
+
+// Detokenize SentencePiece tokens: drop `<|...|>` control tokens and turn `▁` (U+2581) into space.
+pub fn detokenize_sp(tokens: view Vec<str>, ids: [u64]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(ids.len() * 6)
+    for i in 0..ids.len() {
+        let tid = ids[i]
+        if tid >= tokens.len() { continue }
+        let piece = tokens[tid]
+        if piece.len() >= 4 && piece.starts_with("<|") && piece.ends_with("|>") {
+            continue
+        }
+        for c in piece.chars() {
+            let cp: u32 = c
+            if cp == 0x2581 {
+                raw.push_byte(' ')
+            } else {
+                let _ = raw.push_scalar(cp)
+            }
+        }
+    }
+    let s = try { raw.into_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+// Greedy autoregressive transcription using Cohere Transcribe 2 / Nano.
+// `clean = true` uses `<|clean|>` (removes filler disfluencies); `false` uses `<|verbatim|>`.
+pub fn CohereModel.transcribe(
+    me: view CohereModel,
+    pcm16k: [f32],
+    max_new_tokens: u64,
+    clean: bool,
+) -> str needs { std.tasks.Tasks } {
+    let prof = TranscribeProfile.empty()
+    me.transcribe_profiled(pcm16k, max_new_tokens, clean, mut prof)
+}
+
+// Resolve short opt-in vocabulary hints once per recording. Ignore phrases
+// with no complete SentencePiece path and never select control tokens.
+priv fn hint_path(tokens: view Vec<str>, phrase: str) -> Vec<u64> {
+    let target = ""
+    for word in phrase.split(" ") {
+        if !word.is_empty() { target.push("▁"); target.push(word) }
+    }
+    let ids = Vec.new<u64>()
+    let pos: u64 = 0
+    while pos < target.len() {
+        let best: u64 = 0
+        let size: u64 = 0
+        for i in 0..tokens.len() {
+            let piece = tokens[i]
+            if piece.len() > size && !piece.starts_with("<") && target[pos..].starts_with(piece) {
+                best = i
+                size = piece.len()
+            }
+        }
+        if size == 0 || ids.len() >= 16 { return Vec.new<u64>() }
+        ids.push(best)
+        pos += size
+    }
+    ids
+}
+
+// Only promote a competing token within a small margin of the unmodified
+// winner. Matching a longer prefix permits a slightly larger margin.
+priv fn prefer_hint(paths: view Vec<Vec<u64>>, prev: [u64], logits: [f32], winner: u64) -> u64 {
+    let choice = winner
+    let score = logits[winner]
+    for pi in 0..paths.len() {
+        let ids = paths[pi].view_of()
+        for k in 0..ids.len() {
+            if k > prev.len() { break }
+            let id = ids[k]
+            if id >= logits.len() { continue }
+            let bonus = if k == 0 { 0.15f32 } else { 0.45f32 }
+            if logits[id] + bonus <= score { continue }
+            let matches = true
+            for j in 0..k {
+                if prev[prev.len() - k + j] != ids[j] { matches = false; break }
+            }
+            if matches {
+                score = logits[id] + bonus
+                choice = id
+            }
+        }
+    }
+    choice
+}
+
+// Greedy autoregressive token decode with optional `forced_prefix` tokens batched into prefill.
+// Returns the full sequence `[forced_prefix..., newly_generated...]`.
+pub fn CohereModel.transcribe_tokens_with_prefix(
+    me: view CohereModel,
+    pcm16k: [f32],
+    forced_prefix: [u64],
+    hints: view Vec<Vec<u64>>,
+    max_new_tokens: u64,
+    clean: bool,
+    mut prof: TranscribeProfile,
+) -> Vec<u64> needs { std.tasks.Tasks } {
+    let enc_pair = me.encode_profiled(pcm16k, mut prof)
+    let mem = enc_pair.0
+    let t_enc = enc_pair.1
+    if t_enc == 0 { return Vec.new<u64>() }
+
+    let hp = me.hp
+    let data = me.file.map.view_of()
+    let d = hp.dec_d
+    let n_q = hp.dec_heads
+    let n_kv = hp.dec_kv_heads
+    let hd = hp.dec_hd
+    let kv_dim = n_kv * hd
+    let ffn = hp.dec_ffn
+
+    // Precompute cross-attention K (with QK-RMSNorm, no RoPE) and V for all decoder layers
+    // Layout per layer: [n_q, t_enc, hd] so `attn_gqa_step` reads contiguous slices.
+    let tx0 = std.perf.now_ns()
+    let cross_k = Vec.with_capacity<Vec<f32>>(hp.dec_layers)
+    let cross_v = Vec.with_capacity<Vec<f32>>(hp.dec_layers)
+    let tmp_ck = alloc_zeros(t_enc * d)
+    let tmp_cv = alloc_zeros(t_enc * d)
+    let xkv_t = alloc_zeros(t_enc * d)
+    for il in 0..hp.dec_layers {
+        let dl = me.dec_blocks[il]
+        osk.infer_ops.linear_seq_scratch_par(mut tmp_ck.slice_mut(0, t_enc * d), mut xkv_t.slice_mut(0, t_enc * d), mem.view_of(), t_enc, data, dl.cross_k_w, .None)
+        osk.infer_ops.qk_rms_norm_inplace(mut tmp_ck.slice_mut(0, t_enc * d), t_enc, n_q, hd, dl.cross_k_norm.view_of(), hp.dec_eps)
+        osk.infer_ops.linear_seq_scratch_par(mut tmp_cv.slice_mut(0, t_enc * d), mut xkv_t.slice_mut(0, t_enc * d), mem.view_of(), t_enc, data, dl.cross_v_w, .None)
+
+        let ck_h = alloc_zeros(n_q * t_enc * hd)
+        let cv_h = alloc_zeros(n_q * t_enc * hd)
+        let tck_v = tmp_ck.view_of()
+        let tcv_v = tmp_cv.view_of()
+        let head_stride = t_enc * hd
+        std.tasks.par_for_chunks_mut(mut ck_h.slice_mut(0, n_q * head_stride), head_stride) { h_i, mut slice =>
+            for t in 0..t_enc {
+                let src = t * d + h_i * hd
+                let dst = t * hd
+                for j in 0..hd { slice[dst + j] = tck_v[src + j] }
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut cv_h.slice_mut(0, n_q * head_stride), head_stride) { h_i, mut slice =>
+            for t in 0..t_enc {
+                let src = t * d + h_i * hd
+                let dst = t * hd
+                for j in 0..hd { slice[dst + j] = tcv_v[src + j] }
+            }
+        }
+        cross_k.push(move ck_h)
+        cross_v.push(move cv_h)
+    }
+    prof.cross_kv_us = (std.perf.now_ns() - tx0) / 1000
+
+    // 6-token prompt + optional streaming forced prefix tokens batched into ONE prefill pass!
+    let mode_tok = if clean { me.tok_clean } else { me.tok_verbatim }
+    let prefill_toks = Vec.with_capacity<u64>(6 + forced_prefix.len())
+    prefill_toks.push(me.tok_sp)
+    prefill_toks.push(me.tok_soc)
+    prefill_toks.push(me.tok_sot)
+    prefill_toks.push(me.tok_pnc)
+    prefill_toks.push(mode_tok)
+    prefill_toks.push(me.tok_en)
+    let prefix_limit = if hp.max_length > 8 { hp.max_length - 8 } else { 0u64 }
+    let n_forced = if forced_prefix.len() < prefix_limit { forced_prefix.len() } else { prefix_limit }
+    for i in 0..n_forced { prefill_toks.push(forced_prefix[i]) }
+
+    let n_prefill = prefill_toks.len()
+    let rem_cap = if hp.max_length > n_forced { hp.max_length - n_forced } else { 0u64 }
+    let gen_cap = if max_new_tokens == 0 { rem_cap } else if max_new_tokens > rem_cap { rem_cap } else { max_new_tokens }
+    let max_seq = n_prefill + gen_cap
+
+    let dyn_dec_rope = if max_seq > me.dec_rope.max_pos {
+        osk.infer_ops.build_rope_cache(max_seq, hd, hp.dec_rope_theta)
+    } else {
+        osk.infer_ops.RopeCache { cos: Vec.new<f32>(), sin: Vec.new<f32>(), max_pos: 0, half_dim: 0 }
+    }
+    let dec_rope_ref: view osk.infer_ops.RopeCache = if max_seq > me.dec_rope.max_pos { dyn_dec_rope } else { me.dec_rope }
+
+    // Self-attention KV caches: [dec_layers][n_kv * max_seq * hd]
+    let self_k = Vec.with_capacity<Vec<f32>>(hp.dec_layers)
+    let self_v = Vec.with_capacity<Vec<f32>>(hp.dec_layers)
+    for _ in 0..hp.dec_layers {
+        self_k.push(alloc_zeros(n_kv * max_seq * hd))
+        self_v.push(alloc_zeros(n_kv * max_seq * hd))
+    }
+
+    let emb_row_b = osk.infer_ops.dtype_row_bytes(me.dec_emb_w.dtype, d)
+    let generated = Vec.with_capacity<u64>(n_forced + gen_cap)
+    for i in 0..n_forced { generated.push(forced_prefix[i]) }
+    let logits = alloc_zeros(hp.vocab_size)
+
+    // Batched prompt + prefix prefill via 3x4 AVX2 GEMM!
+    let tp0 = std.perf.now_ns()
+    let px = alloc_zeros(n_prefill * d)
+    for p_i in 0..n_prefill {
+        osk.infer_ops.dequant_row_into(
+            mut px.slice_mut(0, n_prefill * d),
+            p_i * d,
+            data,
+            me.dec_emb_w.dtype,
+            me.dec_emb_w.offset + prefill_toks[p_i] * emb_row_b,
+            d,
+        )
+    }
+    let ph = alloc_zeros(n_prefill * d)
+    let pq = alloc_zeros(n_prefill * d)
+    let pk = alloc_zeros(n_prefill * kv_dim)
+    let pv = alloc_zeros(n_prefill * kv_dim)
+    let patt = alloc_zeros(n_prefill * d)
+    let pproj = alloc_zeros(n_prefill * d)
+    let pff = alloc_zeros(n_prefill * ffn)
+    let p_out_t = alloc_zeros(ffn * n_prefill)
+    for il in 0..hp.dec_layers {
+        let dl = me.dec_blocks[il]
+        // 1. Batched causal GQA Self-Attention
+        rms_norm_seq(mut ph.slice_mut(0, n_prefill * d), px.view_of(), n_prefill, dl.attn_norm.view_of(), d, hp.dec_eps)
+        osk.infer_ops.linear_seq_scratch_par(mut pq.slice_mut(0, n_prefill * d), mut p_out_t.slice_mut(0, d * n_prefill), ph.view_of(), n_prefill, data, dl.attn_q_w, .None)
+        osk.infer_ops.linear_seq_scratch_par(mut pk.slice_mut(0, n_prefill * kv_dim), mut p_out_t.slice_mut(0, kv_dim * n_prefill), ph.view_of(), n_prefill, data, dl.attn_k_w, .None)
+        osk.infer_ops.linear_seq_scratch_par(mut pv.slice_mut(0, n_prefill * kv_dim), mut p_out_t.slice_mut(0, kv_dim * n_prefill), ph.view_of(), n_prefill, data, dl.attn_v_w, .None)
+        osk.infer_ops.qk_norm_rope_cached_par(mut pq.slice_mut(0, n_prefill * d), n_prefill, n_q, hd, 0, dl.attn_q_norm.view_of(), hp.dec_eps, dec_rope_ref)
+        osk.infer_ops.qk_norm_rope_cached_par(mut pk.slice_mut(0, n_prefill * kv_dim), n_prefill, n_kv, hd, 0, dl.attn_k_norm.view_of(), hp.dec_eps, dec_rope_ref)
+        let sk_m = self_k[il].slice_mut(0, n_kv * max_seq * hd)
+        let sv_m = self_v[il].slice_mut(0, n_kv * max_seq * hd)
+        let pkv = pk.view_of(); let pvv = pv.view_of()
+        for p_i in 0..n_prefill {
+            for kvh in 0..n_kv {
+                let dst = (kvh * max_seq + p_i) * hd
+                let src = p_i * kv_dim + kvh * hd
+                for j in 0..hd { sk_m[dst + j] = pkv[src + j]; sv_m[dst + j] = pvv[src + j] }
+            }
+        }
+        for p_i in 0..n_prefill {
+            osk.infer_ops.attn_gqa_step(
+                mut patt.slice_mut(p_i * d, (p_i + 1) * d),
+                pq.view_of()[(p_i * d)..((p_i + 1) * d)],
+                self_k[il].view_of(),
+                self_v[il].view_of(),
+                p_i + 1, max_seq, n_q, n_kv, hd,
+            )
+        }
+        osk.infer_ops.linear_seq_scratch_par(mut pproj.slice_mut(0, n_prefill * d), mut p_out_t.slice_mut(0, d * n_prefill), patt.view_of(), n_prefill, data, dl.attn_o_w, .None)
+        osk.infer_ops.add_scaled_inplace(mut px.slice_mut(0, n_prefill * d), pproj.view_of(), 1.0f32, n_prefill * d)
+
+        // 2. Batched Cross-Attention
+        rms_norm_seq(mut ph.slice_mut(0, n_prefill * d), px.view_of(), n_prefill, dl.cross_norm.view_of(), d, hp.dec_eps)
+        osk.infer_ops.linear_seq_scratch_par(mut pq.slice_mut(0, n_prefill * d), mut p_out_t.slice_mut(0, d * n_prefill), ph.view_of(), n_prefill, data, dl.cross_q_w, .None)
+        osk.infer_ops.qk_rms_norm_inplace(mut pq.slice_mut(0, n_prefill * d), n_prefill, n_q, hd, dl.cross_q_norm.view_of(), hp.dec_eps)
+        for p_i in 0..n_prefill {
+            osk.infer_ops.attn_gqa_step(
+                mut patt.slice_mut(p_i * d, (p_i + 1) * d),
+                pq.view_of()[(p_i * d)..((p_i + 1) * d)],
+                cross_k[il].view_of(),
+                cross_v[il].view_of(),
+                t_enc, t_enc, n_q, n_q, hd,
+            )
+        }
+        osk.infer_ops.linear_seq_scratch_par(mut pproj.slice_mut(0, n_prefill * d), mut p_out_t.slice_mut(0, d * n_prefill), patt.view_of(), n_prefill, data, dl.cross_o_w, .None)
+        osk.infer_ops.add_scaled_inplace(mut px.slice_mut(0, n_prefill * d), pproj.view_of(), 1.0f32, n_prefill * d)
+
+        // 3. Batched Fused SwiGLU FFN
+        rms_norm_seq(mut ph.slice_mut(0, n_prefill * d), px.view_of(), n_prefill, dl.ffn_norm.view_of(), d, hp.dec_eps)
+        osk.infer_ops.ffn_gate_up_swiglu_seq_par(
+            mut pff.slice_mut(0, n_prefill * ffn),
+            mut p_out_t.slice_mut(0, ffn * n_prefill),
+            ph.view_of(), n_prefill, data,
+            dl.ffn_gate_w, .None, dl.ffn_up_w, .None,
+        )
+        osk.infer_ops.linear_seq_scratch_par(mut pproj.slice_mut(0, n_prefill * d), mut p_out_t.slice_mut(0, d * n_prefill), pff.view_of(), n_prefill, data, dl.ffn_down_w, .None)
+        osk.infer_ops.add_scaled_inplace(mut px.slice_mut(0, n_prefill * d), pproj.view_of(), 1.0f32, n_prefill * d)
+    }
+    let prefill_ns = std.perf.now_ns() - tp0
+
+    let x = alloc_zeros(d)
+    let h = alloc_zeros(d)
+    let qkv = alloc_zeros(d + kv_dim * 2)
+    let q = alloc_zeros(d)
+    let att = alloc_zeros(d)
+    let proj = alloc_zeros(d)
+    let fg = alloc_zeros(ffn)
+
+    // Copy last prefill token's hidden state -> x for first new token logits!
+    let px_last = (n_prefill - 1) * d
+    for j in 0..d { x[j] = px[px_last + j] }
+
+    let layers_ns: u64 = 0
+    let lm_ns: u64 = 0
+    let cur_tok: u64 = 0
+
+    for step in 0..gen_cap {
+        let pos = n_prefill + step
+        if step > 0 {
+            let td0 = std.perf.now_ns()
+            osk.infer_ops.dequant_row_into(
+                mut x.slice_mut(0, d),
+                0,
+                data,
+                me.dec_emb_w.dtype,
+                me.dec_emb_w.offset + cur_tok * emb_row_b,
+                d,
+            )
+            let cur_pos = pos - 1
+            for il in 0..hp.dec_layers {
+                let dl = me.dec_blocks[il]
+
+                // 1. Causal GQA Self-Attention — Fused QKV + Cached RoPE
+                osk.infer_ops.rms_norm_vec(mut h.slice_mut(0, d), 0, x.view_of(), 0, dl.attn_norm.view_of(), d, hp.dec_eps)
+                osk.infer_ops.linear_vec_qkv_par(
+                    mut qkv.slice_mut(0, d + kv_dim * 2),
+                    h.view_of(), 0, data, dl.attn_q_w, dl.attn_k_w, dl.attn_v_w,
+                )
+                osk.infer_ops.qk_norm_rope_cached_par(mut qkv.slice_mut(0, d), 1, n_q, hd, cur_pos, dl.attn_q_norm.view_of(), hp.dec_eps, dec_rope_ref)
+                osk.infer_ops.qk_norm_rope_cached_par(mut qkv.slice_mut(d, d + kv_dim), 1, n_kv, hd, cur_pos, dl.attn_k_norm.view_of(), hp.dec_eps, dec_rope_ref)
+
+                let sk_m = self_k[il].slice_mut(0, n_kv * max_seq * hd)
+                let sv_m = self_v[il].slice_mut(0, n_kv * max_seq * hd)
+                let qkv_v = qkv.view_of()
+                let k_base = d
+                let v_base = d + kv_dim
+                for kvh in 0..n_kv {
+                    let dst = (kvh * max_seq + cur_pos) * hd
+                    let ks = k_base + kvh * hd
+                    let vs = v_base + kvh * hd
+                    for j in 0..hd {
+                        sk_m[dst + j] = qkv_v[ks + j]
+                        sv_m[dst + j] = qkv_v[vs + j]
+                    }
+                }
+                osk.infer_ops.attn_gqa_step(
+                    mut att.slice_mut(0, d),
+                    qkv_v[0..d],
+                    self_k[il].view_of(),
+                    self_v[il].view_of(),
+                    cur_pos + 1, max_seq, n_q, n_kv, hd,
+                )
+                osk.infer_ops.linear_vec_par(mut proj.slice_mut(0, d), att.view_of(), 0, data, dl.attn_o_w, .None)
+                osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, d), proj.view_of(), 1.0f32, d)
+
+                // 2. Cross-Attention over bridged encoder output
+                osk.infer_ops.rms_norm_vec(mut h.slice_mut(0, d), 0, x.view_of(), 0, dl.cross_norm.view_of(), d, hp.dec_eps)
+                osk.infer_ops.linear_vec_par(mut q.slice_mut(0, d), h.view_of(), 0, data, dl.cross_q_w, .None)
+                osk.infer_ops.qk_rms_norm_inplace(mut q.slice_mut(0, d), 1, n_q, hd, dl.cross_q_norm.view_of(), hp.dec_eps)
+                osk.infer_ops.attn_gqa_step(
+                    mut att.slice_mut(0, d),
+                    q.view_of(),
+                    cross_k[il].view_of(),
+                    cross_v[il].view_of(),
+                    t_enc, t_enc, n_q, n_q, hd,
+                )
+                osk.infer_ops.linear_vec_par(mut proj.slice_mut(0, d), att.view_of(), 0, data, dl.cross_o_w, .None)
+                osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, d), proj.view_of(), 1.0f32, d)
+
+                // 3. Fused SwiGLU FFN (ONE barrier for gate + up + SwiGLU!)
+                osk.infer_ops.rms_norm_vec(mut h.slice_mut(0, d), 0, x.view_of(), 0, dl.ffn_norm.view_of(), d, hp.dec_eps)
+                osk.infer_ops.linear_vec_swiglu_par(mut fg.slice_mut(0, ffn), h.view_of(), 0, data, dl.ffn_gate_w, dl.ffn_up_w)
+                osk.infer_ops.linear_vec_par(mut proj.slice_mut(0, d), fg.view_of(), 0, data, dl.ffn_down_w, .None)
+                osk.infer_ops.add_scaled_inplace(mut x.slice_mut(0, d), proj.view_of(), 1.0f32, d)
+            }
+            layers_ns += std.perf.now_ns() - td0
+        }
+
+        // Final decoder RMSNorm + tied embedding LM head (pure FP32!)
+        let tl0 = std.perf.now_ns()
+        osk.infer_ops.rms_norm_inplace(mut x.slice_mut(0, d), 0, me.dec_out_norm.view_of(), d, hp.dec_eps)
+        osk.infer_ops.linear_vec_par(mut logits.slice_mut(0, hp.vocab_size), x.view_of(), 0, data, me.dec_emb_w, .None)
+
+        let best_id: u64 = 0
+        let best_val = -1e30f32
+        let lv = logits.view_of()
+        for vid in 0..hp.vocab_size {
+            if lv[vid] > best_val {
+                best_val = lv[vid]
+                best_id = vid
+            }
+        }
+        lm_ns += std.perf.now_ns() - tl0
+        if best_id == me.tok_eos || best_id == me.tok_nospeech {
+            break
+        }
+        if hints.len() > 0 { best_id = prefer_hint(hints, generated.view_of(), lv, best_id) }
+        generated.push(best_id)
+        cur_tok = best_id
+    }
+
+    prof.n_gen_tokens = generated.len()
+    prof.dec_prefill_us = prefill_ns / 1000
+    prof.dec_layers_us = layers_ns / 1000
+    prof.dec_lm_head_us = lm_ns / 1000
+    generated
+}
+
+pub fn CohereModel.transcribe_profiled(
+    me: view CohereModel,
+    pcm16k: [f32],
+    max_new_tokens: u64,
+    clean: bool,
+    mut prof: TranscribeProfile,
+) -> str needs { std.tasks.Tasks } {
+    let empty: [u64; 0] = []
+    let hints = Vec.new<Vec<u64>>()
+    let toks = me.transcribe_tokens_with_prefix(pcm16k, empty, hints, max_new_tokens, clean, mut prof)
+    detokenize_sp(me.file.tokens, toks.view_of())
+}
+
+// =========================================================================
+// Live Streaming ASR Engine (LocalAgreement-2 + Prefix-Forced Batched Prefill
+// + Automatic Pause / Max-Window Sealing for O(1) Memory & Latency)
+// =========================================================================
+
+@derive(Copy)
+pub struct StreamConfig {
+    pub step_ms: u64            // Audio cadence between live inference ticks (default 270 ms)
+    pub min_audio_ms: u64       // Minimum active audio before first tick (default 300 ms)
+    pub soft_window_ms: u64     // Soft window target: seal on next clause pause (default 8500 ms)
+    pub max_window_ms: u64      // Hard max active window before force-sealing (default 14000 ms)
+    pub pause_seal_ms: u64      // Trailing silence duration to seal a phrase (default 1150 ms)
+    pub pause_min_audio_ms: u64 // Minimum audio before silence triggers seal (default 900 ms)
+    pub keep_overlap_ms: u64    // Quiet tail kept across seal for acoustic continuity (default 60 ms)
+    pub silence_rms: f32        // Trailing frame RMS threshold for silence pause detection
+    pub revise: bool            // Re-decode the complete phrase without forced words in draft mode
+    pub clean: bool             // `<|clean|>` vs `<|verbatim|>`
+}
+
+pub fn StreamConfig.default() -> StreamConfig {
+    StreamConfig {
+        step_ms: 270,
+        min_audio_ms: 300,
+        soft_window_ms: 8500,
+        max_window_ms: 14000,
+        pause_seal_ms: 1150,
+        pause_min_audio_ms: 900,
+        keep_overlap_ms: 60,
+        silence_rms: 0.012f32,
+        revise: false, clean: true,
+    }
+}
+
+pub struct StreamUpdate {
+    pub has_update: bool
+    pub delta: str          // Newly committed monotonic text (never retracts; preserves leading space!)
+    pub committed: str      // Full committed transcript so far
+    pub partial: str        // Live unstable trailing preview
+    pub tick_ms: u64        // Inference wall time of this tick
+    pub sealed_segment: bool
+    pub pause_sealed: bool
+}
+
+pub fn StreamUpdate.none() -> StreamUpdate {
+    StreamUpdate { has_update: false, delta: "", committed: "", partial: "", tick_ms: 0, sealed_segment: false, pause_sealed: false }
+}
+
+pub struct CohereStream {
+    pub cfg: StreamConfig
+    pub pcm_buf: Vec<f32>
+    pub hints: Vec<Vec<u64>>
+    pub committed_tokens: Vec<u64>
+    pub prev_hyp: Vec<u64>
+    pub finalized_text: str
+    pub emitted_committed: str
+    pub samples_since_tick: u64
+    pub trailing_silence_samples: u64
+    pub sum_squares: f64
+    pub window_peak: f32
+    pub noise_floor: f32
+    pub noise_init: bool
+    pub total_samples: u64
+}
+
+pub fn CohereStream.new(cfg: StreamConfig) -> CohereStream {
+    CohereStream {
+        cfg,
+        pcm_buf: Vec.with_capacity<f32>(16000 * 12),
+        hints: Vec.new<Vec<u64>>(),
+        committed_tokens: Vec.new<u64>(),
+        prev_hyp: Vec.new<u64>(),
+        finalized_text: "",
+        emitted_committed: "",
+        samples_since_tick: 0,
+        trailing_silence_samples: 0,
+        sum_squares: 0.0, window_peak: 0.0f32,
+        total_samples: 0, noise_floor: 0.0f32, noise_init: false,
+    }
+}
+
+pub fn CohereStream.add_hint(mut me: CohereStream, model: view CohereModel, phrase: str) {
+    let ids = hint_path(model.file.tokens, phrase)
+    if ids.len() > 0 { me.hints.push(move ids) }
+}
+
+priv fn stream_rms(pcm: [f32]) -> f32 {
+    if pcm.len() == 0 { return 0.0f32 }
+    let sum: f64 = 0.0
+    for i in 0..pcm.len() {
+        let s = pcm[i].to_f64()
+        sum = sum + s * s
+    }
+    (sum / pcm.len().to_f64()).sqrt().to_f32()
+}
+
+priv fn CohereStream.measure(mut me: CohereStream, sample: f32) {
+    me.sum_squares += sample.to_f64() * sample.to_f64()
+    if sample.abs() > me.window_peak { me.window_peak = sample.abs() }
+}
+
+priv fn CohereStream.window_rms(me: CohereStream) -> f32 {
+    if me.pcm_buf.len() == 0 { return 0.0f32 }
+    (me.sum_squares / me.pcm_buf.len().to_f64()).sqrt().to_f32()
+}
+
+priv fn stream_level_audio(pcm: [f32], rms: f32, peak: f32) -> Vec<f32> {
+    let p_safe = if peak < 1e-7f32 { 1e-7f32 } else { peak }
+    let g1 = 0.15f32 / rms
+    let g2 = 0.95f32 / p_safe
+    let g = if g1 < g2 { g1 } else { g2 }
+    let gain = if g < 1.0f32 { 1.0f32 } else { g }
+    let out = Vec.with_capacity<f32>(pcm.len())
+    for i in 0..pcm.len() { out.push(pcm[i] * gain) }
+    out
+}
+
+priv fn is_punct_token(tokens: view Vec<str>, tid: u64) -> bool {
+    if tid >= tokens.len() { return false }
+    let piece = tokens[tid]
+    piece == "." || piece == "," || piece == "!" || piece == "?" || piece == ";" || piece == ":" || piece == "..." || piece == "\u{2026}"
+}
+
+priv fn token_starts_word(tokens: view Vec<str>, tid: u64) -> bool {
+    if tid >= tokens.len() { return true }
+    let piece = tokens[tid]
+    if piece.len() >= 4 && piece.starts_with("<|") && piece.ends_with("|>") { return true }
+    // A separate punctuation token can remain tentative while the preceding
+    // word is already stable. Never force an early period into the prefix.
+    piece.starts_with("\u{2581}") || is_punct_token(tokens, tid)
+}
+
+priv fn token_begins_new_word(tokens: view Vec<str>, tid: u64) -> bool {
+    if tid >= tokens.len() { return true }
+    let piece = tokens[tid]
+    if piece.len() >= 4 && piece.starts_with("<|") && piece.ends_with("|>") { return true }
+    piece.starts_with("\u{2581}")
+}
+
+priv fn strip_trailing_period(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(".") && !t.ends_with("..") {
+        return t[..t.len() - 1].clone()
+    }
+    t.clone()
+}
+
+// Estimate background from non-zero quiet frames. Ignore leading zeroed DMA
+// frames so startup silence does not pin the noise floor near zero for seconds.
+priv fn CohereStream.observe_level(mut me: CohereStream, rms: f32) {
+    if rms < 0.0001f32 { return }
+    if !me.noise_init {
+        // Clamp initial seed so an opening key-click or immediate speech doesn't pin floor high
+        me.noise_floor = if rms < 0.02f32 { rms } else { 0.01f32 }
+        me.noise_init = true
+    } else {
+        // Never learn the noise floor from comfortably loud speech frames:
+        // otherwise long speech raises the threshold above itself and gets marked as silence.
+        if rms > me.threshold() * 2.0f32 { return }
+        let rate = if rms < me.noise_floor { 0.35f32 } else { 0.05f32 }
+        let limit = if me.noise_floor * 1.6f32 > 0.004f32 { me.noise_floor * 1.6f32 } else { 0.004f32 }
+        let sample = if rms < limit { rms } else { limit }
+        me.noise_floor += (sample - me.noise_floor) * rate
+    }
+}
+
+priv fn CohereStream.threshold(me: CohereStream) -> f32 {
+    if !me.noise_init { return 0.002f32 }
+    // Allow threshold to rise cleanly above real laptop/room noise (up to 0.035)
+    // while staying sensitive to quiet studio speech (-24 dB) when noise_floor is low.
+    let hi = if me.cfg.silence_rms > 0.035f32 { me.cfg.silence_rms } else { 0.035f32 }
+    (me.noise_floor * 2.5f32).clamp(0.002f32, hi)
+}
+
+priv fn has_sustained_speech(pcm: [f32], silence_rms: f32) -> bool {
+    let frame: u64 = 480 // 30 ms @ 16 kHz
+    if pcm.len() < frame {
+        return stream_rms(pcm) >= silence_rms
+    }
+    let active_frames: u64 = 0
+    let pos: u64 = 0
+    while pos + frame <= pcm.len() {
+        if stream_rms(pcm[pos..(pos + frame)]) >= silence_rms {
+            active_frames += 1
+            if active_frames >= 3 { return true } // >= 90 ms of speech energy (rejects single key-click spikes)
+        }
+        pos += frame
+    }
+    false
+}
+
+priv fn join_segments(a: str, b: str) -> str {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.is_empty() { return tb.clone() }
+    if tb.is_empty() { return ta.clone() }
+    "$ta $tb"
+}
+
+priv fn compute_delta(prev_emitted: str, full_now: str) -> str {
+    if full_now.len() <= prev_emitted.len() { return "" }
+    if full_now.starts_with(prev_emitted) {
+        return full_now[prev_emitted.len()..].clone()
+    }
+    // Fallback if punctuation/spacing normalized slightly at boundary: find common byte prefix
+    let pb: [u8] = prev_emitted
+    let nb: [u8] = full_now
+    let lim = if pb.len() < nb.len() { pb.len() } else { nb.len() }
+    let k: u64 = 0
+    while k < lim && pb[k] == nb[k] { k += 1 }
+    while k > 0 && !full_now.is_char_boundary(k) { k -= 1 }
+    if k < nb.len() { full_now[k..].clone() } else { "" }
+}
+
+priv fn CohereStream.trim_window(mut me: CohereStream, keep_samples: u64) {
+    if me.pcm_buf.len() <= keep_samples { return }
+    let start = me.pcm_buf.len() - keep_samples
+    let kept = Vec.with_capacity<f32>(16000 * 12)
+    me.window_peak = 0.0f32
+    me.sum_squares = 0.0
+    for i in start..me.pcm_buf.len() {
+        let v = me.pcm_buf[i]
+        kept.push(v)
+        me.measure(v)
+    }
+    me.pcm_buf = move kept
+    me.committed_tokens.clear()
+    me.prev_hyp.clear()
+    me.samples_since_tick = 0
+    me.trailing_silence_samples = 0
+}
+
+// Feed a chunk of 16 kHz mono float32 PCM into the stream.
+// Runs a full-precision streaming tick whenever `step_ms` of new audio accumulates,
+// committing word-aligned LocalAgreement-2 tokens and automatically sealing on pauses.
+pub fn CohereStream.push_audio(
+    mut me: CohereStream,
+    model: view CohereModel,
+    chunk_16k: [f32],
+) -> StreamUpdate needs { std.tasks.Tasks } {
+    match me.prepare_tick(chunk_16k) {
+        .Some(tick) => me.decode_tick(model, tick)
+        .None => StreamUpdate.none()
+    }
+}
+
+// The live worker can signal actual inference after the cadence, silence
+// and cache checks. Decode each returned tick before feeding another chunk.
+pub struct StreamTick {
+    pub cached: bool
+    rms: f32
+    want_seal: bool
+    want_pause_seal: bool
+    t0: u64
+}
+
+pub fn CohereStream.prepare_tick(mut me: CohereStream, chunk_16k: [f32]) -> Option<StreamTick> {
+    if chunk_16k.len() == 0 { return .None }
+    for i in 0..chunk_16k.len() {
+        me.pcm_buf.push(chunk_16k[i])
+        me.measure(chunk_16k[i])
+    }
+    me.samples_since_tick += chunk_16k.len()
+    me.total_samples += chunk_16k.len()
+
+    // Track trailing silence in 30 ms sub-frames (480 samples @ 16 kHz)
+    let sub: u64 = 480
+    let pos: u64 = 0
+    while pos < chunk_16k.len() {
+        let end = if pos + sub < chunk_16k.len() { pos + sub } else { chunk_16k.len() }
+        let r = stream_rms(chunk_16k[pos..end])
+        me.observe_level(r)
+        if r < me.threshold() {
+            me.trailing_silence_samples += end - pos
+        } else {
+            me.trailing_silence_samples = 0
+        }
+        pos = end
+    }
+
+    // Bound the number of full-window re-encodes as the phrase grows.
+    let step_s = me.cfg.step_ms * 16 * (if me.pcm_buf.len() >= 96000 { 2u64 } else { 1u64 })
+    let min_s = me.cfg.min_audio_ms * 16
+    let soft_win_s = me.cfg.soft_window_ms * 16
+    let max_win_s = me.cfg.max_window_ms * 16
+    let pause_seal_s = me.cfg.pause_seal_ms * 16
+    let pause_min_s = me.cfg.pause_min_audio_ms * 16
+
+    // Seal on natural phrase pause (>= pause_seal_ms silence), OR once past soft_window_ms
+    // at a real clause pause (>= 320 ms quiet), OR at hard max_window_ms.
+    let want_pause_seal = me.pcm_buf.len() >= pause_min_s && me.trailing_silence_samples >= pause_seal_s
+    let want_soft_seal = me.pcm_buf.len() >= soft_win_s && me.trailing_silence_samples >= (320 * 16)
+    let want_max_seal = me.pcm_buf.len() >= max_win_s
+    let want_seal = want_pause_seal || want_soft_seal || want_max_seal
+    if !want_seal && (me.pcm_buf.len() < min_s || me.samples_since_tick < step_s) {
+        return .None
+    }
+
+    // A previous decode with at least 150 ms of trailing silence already
+    // heard the end of this phrase. Wait for speech or seal it unchanged.
+    let cached = me.prev_hyp.len() > 0 && me.trailing_silence_samples >= me.samples_since_tick + 2400
+    if cached && !want_seal { return .None }
+    let t0 = std.perf.now_ns()
+    me.samples_since_tick = 0
+
+    let rms = me.window_rms()
+    // Skip decoding pure room noise or single mechanical key-click spikes before speech starts,
+    // keeping a short acoustic pre-roll so the first spoken consonant is never clipped.
+    let pre_speech_quiet = me.committed_tokens.len() == 0 && !has_sustained_speech(me.pcm_buf.view_of(), me.threshold())
+    if rms < 0.0001f32 || pre_speech_quiet {
+        let keep_s = if me.cfg.keep_overlap_ms < 120 { 120u64 * 16 } else { me.cfg.keep_overlap_ms * 16 }
+        if me.pcm_buf.len() > keep_s {
+            me.trim_window(keep_s)
+        }
+        return .None
+    }
+
+    .Some(StreamTick { cached: cached && !me.cfg.revise, rms, want_seal, want_pause_seal, t0 })
+}
+
+pub fn CohereStream.decode_tick(
+    mut me: CohereStream,
+    model: view CohereModel,
+    tick: StreamTick,
+) -> StreamUpdate needs { std.tasks.Tasks } {
+    let want_seal = tick.want_seal
+    let want_pause_seal = tick.want_pause_seal
+    let t0 = tick.t0
+    let rms = tick.rms
+    if want_seal && me.cfg.revise { me.committed_tokens.clear() }
+    let hyp = if tick.cached {
+        me.prev_hyp.clone()
+    } else {
+        let leveled = stream_level_audio(me.pcm_buf.view_of(), rms, me.window_peak)
+        let secs = leveled.len().to_f32() / 16000.0f32
+        let cap = std.f32.ceil(secs * 6.0f32).to_u64() + 24
+        let new_cap = if cap > me.committed_tokens.len() { cap - me.committed_tokens.len() } else { 16u64 }
+
+        let prof = TranscribeProfile.empty()
+        model.transcribe_tokens_with_prefix(
+            leveled.view_of(),
+            me.committed_tokens.view_of(),
+            me.hints,
+            new_cap,
+            me.cfg.clean,
+            mut prof,
+        )
+    }
+
+    let sealed = false
+    if want_seal {
+        // Seal current window: commit entire hypothesis into `finalized_text` and trim cleanly at the quiet tail.
+        // If forced by window length (not a genuine long pause), drop a synthetic trailing period so
+        // mid-sentence rollovers do not break a sentence in two.
+        let raw_seg = detokenize_sp(model.file.tokens, hyp.view_of())
+        let seg_txt = if want_pause_seal { raw_seg } else { strip_trailing_period(raw_seg) }
+        me.finalized_text = join_segments(me.finalized_text, seg_txt)
+        // On pause seal, trailing silence is already >= pause_seal_ms; discard completely
+        // so the last word is never re-decoded as a duplicate on finish().
+        let keep_s = if want_pause_seal {
+            0u64
+        } else if me.trailing_silence_samples > 0 {
+            let lim = me.cfg.keep_overlap_ms * 16
+            if me.trailing_silence_samples < lim { me.trailing_silence_samples } else { lim }
+        } else {
+            0u64
+        }
+        me.trim_window(keep_s)
+        sealed = true
+    } else {
+        // LocalAgreement-2: longest common prefix between `prev_hyp` and `hyp`
+        let base_c = me.committed_tokens.len()
+        let lim = if me.prev_hyp.len() < hyp.len() { me.prev_hyp.len() } else { hyp.len() }
+        let lcp = base_c
+        while lcp < lim && me.prev_hyp[lcp] == hyp[lcp] {
+            lcp += 1
+        }
+        // Hold back at least one full trailing word (plus any trailing punctuation) so the
+        // acoustic frontier is never prematurely prefix-locked on a misheard word or early period.
+        let last_word_end = hyp.len()
+        while last_word_end > base_c && is_punct_token(model.file.tokens, hyp[last_word_end - 1]) {
+            last_word_end -= 1
+        }
+        if lcp >= last_word_end && last_word_end > base_c {
+            lcp = last_word_end - 1
+            while lcp > base_c && !token_begins_new_word(model.file.tokens, hyp[lcp]) {
+                lcp -= 1
+            }
+        }
+        // Snap back to a SentencePiece word boundary (`▁`) or punctuation token so words never split!
+        while lcp > base_c && lcp < hyp.len() && !token_starts_word(model.file.tokens, hyp[lcp]) {
+            lcp -= 1
+        }
+        for i in base_c..lcp {
+            me.committed_tokens.push(hyp[i])
+        }
+        me.prev_hyp = move hyp
+    }
+
+    let cur_committed_seg = detokenize_sp(model.file.tokens, me.committed_tokens.view_of())
+    let full_committed = join_segments(me.finalized_text, cur_committed_seg)
+    let delta = compute_delta(me.emitted_committed, full_committed)
+    if !delta.is_empty() {
+        me.emitted_committed = full_committed.clone()
+    }
+    let partial = if sealed || me.prev_hyp.len() <= me.committed_tokens.len() {
+        ""
+    } else {
+        detokenize_sp(model.file.tokens, me.prev_hyp.view_of()[me.committed_tokens.len()..])
+    }
+    let tick_ms = (std.perf.now_ns() - t0) / 1000000
+    StreamUpdate {
+        has_update: true,
+        delta,
+        committed: full_committed,
+        partial,
+        tick_ms,
+        sealed_segment: sealed,
+        pause_sealed: sealed && want_pause_seal,
+    }
+}
+
+// Finalize the stream when audio stops. If no audio arrived since the last tick and a hypothesis
+// is already ready, commits immediately with 0 ms extra compute!
+pub fn CohereStream.finish(
+    mut me: CohereStream,
+    model: view CohereModel,
+) -> StreamUpdate needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    // Require >= 240 ms + sustained speech energy for an uncommitted tail so a brief key-click
+    // or post-seal silence can never hallucinate stray words like "Okay." or repeat the last word.
+    let min_finish_s: u64 = if me.committed_tokens.len() > 0 { 1280 } else { 3840 }
+    if me.pcm_buf.len() >= min_finish_s {
+        let rms = me.window_rms()
+        let quiet_tail = me.committed_tokens.len() == 0 && !has_sustained_speech(me.pcm_buf.view_of(), me.threshold())
+        if rms >= 0.0001f32 && !quiet_tail {
+            let revise = me.cfg.revise && me.committed_tokens.len() > 0
+            if revise { me.committed_tokens.clear() }
+            let silence_only = me.trailing_silence_samples >= me.samples_since_tick + 2400
+            if !revise && (me.samples_since_tick == 0 || silence_only) && me.prev_hyp.len() > 0 {
+                // Zero-cost finish: audio was already decoded on the last tick!
+                let seg_txt = detokenize_sp(model.file.tokens, me.prev_hyp.view_of())
+                me.finalized_text = join_segments(me.finalized_text, seg_txt)
+            } else {
+                let leveled = stream_level_audio(me.pcm_buf.view_of(), rms, me.window_peak)
+                let secs = leveled.len().to_f32() / 16000.0f32
+                let cap = std.f32.ceil(secs * 6.0f32).to_u64() + 24
+                let new_cap = if cap > me.committed_tokens.len() { cap - me.committed_tokens.len() } else { 16u64 }
+                let prof = TranscribeProfile.empty()
+                let hyp = model.transcribe_tokens_with_prefix(
+                    leveled.view_of(),
+                    me.committed_tokens.view_of(),
+                    me.hints,
+                    new_cap,
+                    me.cfg.clean,
+                    mut prof,
+                )
+                let seg_txt = detokenize_sp(model.file.tokens, hyp.view_of())
+                me.finalized_text = join_segments(me.finalized_text, seg_txt)
+            }
+        }
+    }
+    me.pcm_buf.clear()
+    me.window_peak = 0.0f32
+    me.sum_squares = 0.0
+    me.trailing_silence_samples = 0
+    me.committed_tokens.clear()
+    me.prev_hyp.clear()
+    me.samples_since_tick = 0
+
+    let full_committed = me.finalized_text.clone()
+    let delta = compute_delta(me.emitted_committed, full_committed)
+    if !delta.is_empty() {
+        me.emitted_committed = full_committed.clone()
+    }
+    let tick_ms = (std.perf.now_ns() - t0) / 1000000
+    StreamUpdate {
+        has_update: true,
+        delta,
+        committed: full_committed,
+        partial: "",
+        tick_ms,
+        sealed_segment: true,
+        pause_sealed: true,
+    }
+}
+
+// =========================================================================
+// Unit Tests (Detokenizer + Tiny Synthetic End-to-End Forward Pass)
+// =========================================================================
+
+priv fn gguf_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn gguf_push_kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(4) // UINT32
+    b.push_u32_le(v)
+}
+
+priv fn gguf_push_kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    gguf_push_str(mut b, k)
+    b.push_u32_le(6) // FLOAT32
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn push_synth_tensor(
+    mut t_names: Vec<str>,
+    mut t_dims: Vec<(u32, u64, u64, u64, u64)>,
+    mut t_vals: Vec<f32>,
+    mut t_offs: Vec<u64>,
+    name: str,
+    nd: u32,
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    fill: f32,
+) {
+    t_names.push(name.clone())
+    t_dims.push((nd, d0, d1, d2, d3))
+    t_offs.push(t_vals.len() * 4)
+    let cnt = d0 * d1 * d2 * d3
+    for _ in 0..cnt { t_vals.push(fill) }
+}
+
+test "infer_cohere detokenize and synthetic tiny forward pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. SentencePiece detokenizer test
+        let vocab = Vec.new<str>()
+        vocab.push("<|endoftext|>")
+        vocab.push("<|en|>")
+        vocab.push("\u{2581}Hello")
+        vocab.push(",")
+        vocab.push("\u{2581}world")
+        vocab.push("!")
+        let ids: [u64; 5] = [1, 2, 3, 4, 5]
+        assert detokenize_sp(vocab, ids) == "Hello, world!"
+
+        // 2. Build a tiny valid Cohere Transcribe 2 GGUF (1 enc layer, 1 dec layer, F32)
+        //    n_mels=16 -> after 8x conv2d subsampling F3=2, sub_ch=4 -> flat=8
+        //    enc_d=8, enc_heads=2 (hd=4), enc_ffn=8, conv_k=3
+        //    dec_d=8, dec_heads=2, dec_kv_heads=1 (hd=4), dec_ffn=8, vocab=10
+        let t_names = Vec.new<str>()
+        let t_dims = Vec.new<(u32, u64, u64, u64, u64)>()
+        let t_vals = Vec.new<f32>()
+        let t_offs = Vec.new<u64>()
+
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.0.weight", 4, 3, 3, 1, 4, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.0.bias", 1, 4, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.2.weight", 4, 3, 3, 1, 4, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.2.bias", 1, 4, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.3.weight", 4, 1, 1, 4, 4, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.3.bias", 1, 4, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.5.weight", 4, 3, 3, 1, 4, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.5.bias", 1, 4, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.6.weight", 4, 1, 1, 4, 4, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.conv.6.bias", 1, 4, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.out.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.pre.out.bias", 1, 8, 1, 1, 1, 0.0f32)
+
+        // Encoder block 0
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.gate.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.gate.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.up.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.up.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.down.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff1.down.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.q.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.k.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.v.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.q_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.k_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.out.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.attn.out.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.pw1.weight", 2, 8, 16, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.pw1.bias", 1, 16, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.dw.weight", 3, 3, 1, 8, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.dw.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.bn.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.bn.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.bn.mean", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.bn.var", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.pw2.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.conv.pw2.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.gate.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.gate.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.up.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.up.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.down.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.blk.0.ff2.down.bias", 1, 8, 1, 1, 1, 0.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.out_norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "enc.bridge.weight", 2, 8, 8, 1, 1, 0.1f32)
+
+        // Decoder embedding + block 0 + out_norm
+        // Make token 3 (<|endoftext|>) have positive embedding so argmax hits EOS cleanly
+        let emb_start = t_vals.len()
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.emb.weight", 2, 8, 10, 1, 1, 0.1f32)
+        for j in 0..8u64 { t_vals[emb_start + 3 * 8 + j] = 2.0f32 }
+
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_q.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_k.weight", 2, 8, 4, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_v.weight", 2, 8, 4, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_o.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_q_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.attn_k_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_q.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_k.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_v.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_o.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_q_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.cross_k_norm.weight", 1, 4, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.ffn_norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.ffn_gate.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.ffn_up.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.blk.0.ffn_down.weight", 2, 8, 8, 1, 1, 0.05f32)
+        push_synth_tensor(mut t_names, mut t_dims, mut t_vals, mut t_offs, "dec.out_norm.weight", 1, 8, 1, 1, 1, 1.0f32)
+
+        let gb = std.bytes.Bytes.with_capacity(4096)
+        gb.push_u32_le(osk.infer_format.MAGIC_GGUF)
+        gb.push_u32_le(3)
+        gb.push_u64_le(t_names.len())
+        gb.push_u64_le(20) // n_kv
+
+        let kp = "cohere_transcribe_v2."
+        gguf_push_kv_u32(mut gb, "${kp}vocab_size", 10)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.n_layers", 1)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.d_model", 8)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.n_heads", 2)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.head_dim", 4)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.ffn_dim", 8)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.conv_kernel", 3)
+        gguf_push_kv_u32(mut gb, "${kp}encoder.subsampling_channels", 4)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.n_layers", 1)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.d_model", 8)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.n_heads", 2)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.n_kv_heads", 1)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.head_dim", 4)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.ffn_dim", 8)
+        gguf_push_kv_u32(mut gb, "${kp}decoder.start_token_id", 0)
+        gguf_push_kv_u32(mut gb, "${kp}audio.n_mels", 16)
+        gguf_push_kv_u32(mut gb, "${kp}audio.n_fft", 64)
+        gguf_push_kv_u32(mut gb, "${kp}audio.hop_length", 16)
+        gguf_push_kv_u32(mut gb, "${kp}audio.win_length", 32)
+        // Token array
+        let toks: [str; 10] = [
+            "\u{2581}", "<|nospeech|>", "<pad>", "<|endoftext|>",
+            "<|startoftranscript|>", "<|pnc|>", "<|en|>",
+            "<|startofcontext|>", "<|clean|>", "\u{2581}ok",
+        ]
+        gguf_push_str(mut gb, "tokenizer.ggml.tokens")
+        gb.push_u32_le(9) // ARRAY
+        gb.push_u32_le(8) // STRING
+        gb.push_u64_le(10)
+        for ti in 0..10u64 { gguf_push_str(mut gb, toks[ti]) }
+
+        // Tensor directory
+        for i in 0..t_names.len() {
+            let td = t_dims[i]
+            gguf_push_str(mut gb, t_names[i])
+            gb.push_u32_le(td.0)
+            if td.0 >= 1 { gb.push_u64_le(td.1) }
+            if td.0 >= 2 { gb.push_u64_le(td.2) }
+            if td.0 >= 3 { gb.push_u64_le(td.3) }
+            if td.0 >= 4 { gb.push_u64_le(td.4) }
+            gb.push_u32_le(osk.infer_ops.DTYPE_F32)
+            gb.push_u64_le(t_offs[i])
+        }
+        while gb.len() % 32 != 0 { gb.push_byte(0) }
+        for v in t_vals { gb.push_u32_le(v.to_bits()) }
+
+        let gmap = std.ReadMap.from_bytes(move gb)
+        let gf = match osk.infer_format.load_gguf_from_map(move gmap) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let model = match load_cohere_from_gguf(move gf) {
+            .Ok(m) => m
+            .Err(_) => { assert false; return }
+        }
+        defer { CohereModel.close(move model) }
+
+        // 256 samples -> 16 frames -> 8x subsampling -> 2 encoder frames
+        let pcm = Vec.with_capacity<f32>(256)
+        for i in 0..256u64 { pcm.push(std.f32.sin(i.to_f32() * 0.1f32) * 0.25f32) }
+        let enc = model.encode(pcm.view_of())
+        assert enc.1 == 2 && enc.0.len() == 16
+        let out = model.transcribe(pcm.view_of(), 8, true)
+        assert out == "" // EOS token 3 has highest weight -> terminates cleanly
+
+        // 3. Streaming API + delta helper checks
+        assert join_segments("Hello,", "world.") == "Hello, world."
+        assert compute_delta("Front,", "Front, left,") == " left,"
+        assert compute_delta("", "Front,") == "Front,"
+        let scfg = StreamConfig.default()
+        scfg.step_ms = 10
+        scfg.min_audio_ms = 10
+        let stream = CohereStream.new(scfg)
+        let u1 = stream.push_audio(model, pcm.view_of())
+        assert u1.has_update
+        let u2 = stream.finish(model)
+        assert u2.has_update && u2.committed == ""
+
+        // 4. Adaptive noise floor ignores leading zeroed DMA frames and rises cleanly
+        let ns = CohereStream.new(StreamConfig.default())
+        ns.observe_level(0.0f32)
+        assert !ns.noise_init && ns.threshold() == 0.002f32
+        ns.observe_level(0.0083f32)
+        assert ns.noise_init && ns.threshold() > 0.018f32 && ns.threshold() < 0.025f32
+
+        // 5. Speech energy must never raise the learned background floor
+        let sp = CohereStream.new(StreamConfig.default())
+        sp.observe_level(0.002f32)
+        let floor = sp.noise_floor
+        for _ in 0..200u64 { sp.observe_level(0.1f32) }
+        assert sp.noise_floor == floor
+    }
+}
+
+test "stream only schedules inference after sustained speech" {
+    let st = CohereStream.new(StreamConfig.default())
+    let quiet = [0.0f32; 480]
+    let speech = [0.1f32; 480]
+    // First 300 ms window, then two 270 ms ticks. A single spike in
+    // the second window should not light up the processing indicator.
+    for _ in 0..10u64 { assert st.prepare_tick(quiet) is .None }
+    assert st.prepare_tick(speech) is .None
+    for _ in 0..8u64 { assert st.prepare_tick(quiet) is .None }
+    for _ in 0..8u64 { assert st.prepare_tick(speech) is .None }
+    if st.prepare_tick(speech) is .Some(tick) { assert !tick.cached }
+    else { assert false }
+}
+
+test "adaptive voice gate accepts soft speech and rejects a click" {
+    let st = CohereStream.new(StreamConfig.default())
+    let samples = [0.0003f32; 4800]
+    for _ in 0..8u64 { st.observe_level(0.0003f32) }
+    assert !has_sustained_speech(samples, st.threshold())
+    samples[64] = 0.9f32
+    assert !has_sustained_speech(samples, st.threshold())
+    for i in 960..2880u64 { samples[i] = 0.004f32 }
+    assert has_sustained_speech(samples, st.threshold())
+    for _ in 0..400u64 { st.observe_level(0.004f32) }
+    assert !has_sustained_speech(samples, st.threshold())
+}
+
+test "decoder vocabulary bias only breaks near ties in context" {
+    let tokens = Vec.new<str>()
+    tokens.push("▁Quick")
+    tokens.push("shell")
+    tokens.push("other")
+    let paths = Vec.new<Vec<u64>>()
+    paths.push(hint_path(tokens, "Quickshell"))
+    assert paths[0].len() == 2
+    let logits = [0.2f32, 0.8f32, 1.0f32]
+    let start = [0u64]
+    let other = [2u64]
+    assert prefer_hint(paths, start, logits, 2) == 1
+    assert prefer_hint(paths, other, logits, 2) == 2
+    let strong = [0.2f32, 0.4f32, 1.0f32]
+    assert prefer_hint(paths, start, strong, 2) == 2
+}
+
+test "stream energy follows retained overlap" {
+    let st = CohereStream.new(StreamConfig.default())
+    let samples = [0.9f32, 0.5f32, -0.1f32, 0.2f32]
+    for i in 0..4u64 { st.pcm_buf.push(samples[i]); st.measure(samples[i]) }
+    assert st.window_rms() == stream_rms(samples)
+    st.trim_window(2)
+    assert st.window_peak == 0.2f32
+    assert st.window_rms() == stream_rms(samples[2..])
+    st.trim_window(0)
+    assert st.window_rms() == 0.0f32 && st.window_peak == 0.0f32
+}

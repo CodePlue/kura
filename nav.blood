@@ -1,0 +1,157 @@
+namespace osk.nav
+
+// Selectable keys for the programmable multi-column Nav block.
+
+pub const NAV_ROWS: u64 = 5
+pub const MIN_NAV_SLOTS: u64 = 1
+pub const MAX_NAV_SLOTS: u64 = 20
+pub const NAV_ID_BASE: u64 = 1000
+pub const PAD_ID_BASE: u64 = 2000
+
+@derive(Copy, Eq)
+pub enum NavSide {
+    Right
+    Left
+}
+
+pub fn NavSide.flipped(me: NavSide) -> NavSide {
+    match me {
+        .Right => .Left
+        .Left => .Right
+    }
+}
+
+pub fn NavSide.as_str(me: NavSide) -> str {
+    match me {
+        .Right => "right"
+        .Left => "left"
+    }
+}
+
+pub fn NavSide.from_str(s: str) -> NavSide {
+    let t = s.trim()
+    if t == "left" || t == "Left" || t == "LEFT" { .Left } else { .Right }
+}
+
+@derive(Copy, Eq)
+pub enum NavCategory {
+    Nav
+    Edit
+    Media
+    Fn
+}
+
+pub fn NavCategory.title(me: NavCategory) -> str {
+    match me {
+        .Nav => "Nav & System"
+        .Edit => "Shortcuts"
+        .Media => "Media & Display"
+        .Fn => "Function"
+    }
+}
+
+pub enum NavAction {
+    Key { key: osk.key.Key }
+    Chord { mods: Vec<u16>, key: u16 }
+    Blank
+}
+
+pub struct NavKeySpec {
+    pub id: str
+    pub label: str
+    pub category: NavCategory
+    pub action: NavAction
+}
+
+priv fn ctrl_chord(key: u16) -> NavAction {
+    let m: Vec<u16> = [osk.key.KEY_LEFTCTRL]
+    .Chord { mods: move m, key }
+}
+
+priv fn ctrl_shift_chord(key: u16) -> NavAction {
+    let m: Vec<u16> = [osk.key.KEY_LEFTCTRL, osk.key.KEY_LEFTSHIFT]
+    .Chord { mods: move m, key }
+}
+
+pub fn catalog() -> Vec<NavKeySpec> {
+    let out = Vec.with_capacity<NavKeySpec>(38)
+    // Nav & System (indices 0..5 are default column).
+    out.push(NavKeySpec { id: "prtsc", label: "prtsc", category: .Nav, action: .Key { key: osk.key.Key.wide("prtsc", osk.key.KEY_SYSRQ, 20) } })
+    out.push(NavKeySpec { id: "home", label: "home", category: .Nav, action: .Key { key: osk.key.Key.wide("home", osk.key.KEY_HOME, 20) } })
+    out.push(NavKeySpec { id: "end", label: "end", category: .Nav, action: .Key { key: osk.key.Key.wide("end", osk.key.KEY_END, 20) } })
+    out.push(NavKeySpec { id: "pgup", label: "pgup", category: .Nav, action: .Key { key: osk.key.Key.wide_repeat("pgup", osk.key.KEY_PAGEUP, 20) } })
+    out.push(NavKeySpec { id: "pgdn", label: "pgdn", category: .Nav, action: .Key { key: osk.key.Key.wide_repeat("pgdn", osk.key.KEY_PAGEDOWN, 20) } })
+    out.push(NavKeySpec { id: "ins", label: "ins", category: .Nav, action: .Key { key: osk.key.Key.wide("ins", osk.key.KEY_INSERT, 20) } })
+    out.push(NavKeySpec { id: "del", label: "del", category: .Nav, action: .Key { key: osk.key.Key.wide_repeat("del", osk.key.KEY_DELETE, 20) } })
+    out.push(NavKeySpec { id: "pause", label: "pause", category: .Nav, action: .Key { key: osk.key.Key.wide("pause", osk.key.KEY_PAUSE, 20) } })
+    out.push(NavKeySpec { id: "scrlk", label: "scrlk", category: .Nav, action: .Key { key: osk.key.Key.wide("scrlk", osk.key.KEY_SCROLLLOCK, 20) } })
+    out.push(NavKeySpec { id: "esc", label: "esc", category: .Nav, action: .Key { key: osk.key.Key.wide("esc", osk.key.KEY_ESC, 20) } })
+    out.push(NavKeySpec { id: "none", label: "Blank", category: .Nav, action: .Blank })
+    // Shortcuts
+    out.push(NavKeySpec { id: "copy", label: "Copy", category: .Edit, action: ctrl_chord(osk.key.KEY_C) })
+    out.push(NavKeySpec { id: "paste", label: "Paste", category: .Edit, action: ctrl_chord(osk.key.KEY_V) })
+    out.push(NavKeySpec { id: "cut", label: "Cut", category: .Edit, action: ctrl_chord(osk.key.KEY_X) })
+    out.push(NavKeySpec { id: "undo", label: "Undo", category: .Edit, action: ctrl_chord(osk.key.KEY_Z) })
+    out.push(NavKeySpec { id: "redo", label: "Redo", category: .Edit, action: ctrl_shift_chord(osk.key.KEY_Z) })
+    out.push(NavKeySpec { id: "select_all", label: "All", category: .Edit, action: ctrl_chord(osk.key.KEY_A) })
+    // Media & Display
+    out.push(NavKeySpec { id: "mute", label: "Mute", category: .Media, action: .Key { key: osk.key.Key.plain("Mute", osk.key.KEY_MUTE, 20) } })
+    out.push(NavKeySpec { id: "vol_dn", label: "Vol−", category: .Media, action: .Key { key: osk.key.Key.wide_repeat("Vol−", osk.key.KEY_VOLUMEDOWN, 20) } })
+    out.push(NavKeySpec { id: "vol_up", label: "Vol+", category: .Media, action: .Key { key: osk.key.Key.wide_repeat("Vol+", osk.key.KEY_VOLUMEUP, 20) } })
+    out.push(NavKeySpec { id: "play", label: "Play", category: .Media, action: .Key { key: osk.key.Key.plain("Play", osk.key.KEY_PLAYPAUSE, 20) } })
+    out.push(NavKeySpec { id: "prev", label: "Prev", category: .Media, action: .Key { key: osk.key.Key.plain("Prev", osk.key.KEY_PREVIOUSSONG, 20) } })
+    out.push(NavKeySpec { id: "next", label: "Next", category: .Media, action: .Key { key: osk.key.Key.plain("Next", osk.key.KEY_NEXTSONG, 20) } })
+    out.push(NavKeySpec { id: "bri_dn", label: "Bri−", category: .Media, action: .Key { key: osk.key.Key.wide_repeat("Bri−", osk.key.KEY_BRIGHTNESSDOWN, 20) } })
+    out.push(NavKeySpec { id: "bri_up", label: "Bri+", category: .Media, action: .Key { key: osk.key.Key.wide_repeat("Bri+", osk.key.KEY_BRIGHTNESSUP, 20) } })
+    // Function keys F1..F12
+    out.push(NavKeySpec { id: "f1", label: "F1", category: .Fn, action: .Key { key: osk.key.Key.plain("F1", osk.key.KEY_F1, 20) } })
+    out.push(NavKeySpec { id: "f2", label: "F2", category: .Fn, action: .Key { key: osk.key.Key.plain("F2", osk.key.KEY_F2, 20) } })
+    out.push(NavKeySpec { id: "f3", label: "F3", category: .Fn, action: .Key { key: osk.key.Key.plain("F3", osk.key.KEY_F3, 20) } })
+    out.push(NavKeySpec { id: "f4", label: "F4", category: .Fn, action: .Key { key: osk.key.Key.plain("F4", osk.key.KEY_F4, 20) } })
+    out.push(NavKeySpec { id: "f5", label: "F5", category: .Fn, action: .Key { key: osk.key.Key.plain("F5", osk.key.KEY_F5, 20) } })
+    out.push(NavKeySpec { id: "f6", label: "F6", category: .Fn, action: .Key { key: osk.key.Key.plain("F6", osk.key.KEY_F6, 20) } })
+    out.push(NavKeySpec { id: "f7", label: "F7", category: .Fn, action: .Key { key: osk.key.Key.plain("F7", osk.key.KEY_F7, 20) } })
+    out.push(NavKeySpec { id: "f8", label: "F8", category: .Fn, action: .Key { key: osk.key.Key.plain("F8", osk.key.KEY_F8, 20) } })
+    out.push(NavKeySpec { id: "f9", label: "F9", category: .Fn, action: .Key { key: osk.key.Key.plain("F9", osk.key.KEY_F9, 20) } })
+    out.push(NavKeySpec { id: "f10", label: "F10", category: .Fn, action: .Key { key: osk.key.Key.plain("F10", osk.key.KEY_F10, 20) } })
+    out.push(NavKeySpec { id: "f11", label: "F11", category: .Fn, action: .Key { key: osk.key.Key.plain("F11", osk.key.KEY_F11, 20) } })
+    out.push(NavKeySpec { id: "f12", label: "F12", category: .Fn, action: .Key { key: osk.key.Key.plain("F12", osk.key.KEY_F12, 20) } })
+    out
+}
+
+pub fn default_nav_slots() -> Vec<u64> {
+    let out: Vec<u64> = [0, 1, 2, 3, 4]
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn index_by_id(id: str) -> Option<u64> {
+    let needle = ascii_lower(id.trim())
+    let cat = catalog()
+    for i in 0..cat.len() {
+        if cat[i].id == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn spec_at(idx: u64) -> NavKeySpec {
+    let cat = catalog()
+    if idx < cat.len() { cat[idx].clone() } else { cat[0].clone() }
+}
+
+test "nav catalog lookup" {
+    assert catalog().len() == 37
+    assert index_by_id("prtsc") == .Some(0)
+    assert index_by_id("COPY") is .Some(_)
+    assert index_by_id("none") is .Some(_)
+    assert index_by_id("f12") == .Some(36)
+    assert index_by_id("nope") is .None
+}

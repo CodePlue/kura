@@ -1,0 +1,313 @@
+namespace osk.tools.viaprobe
+
+// Pure-Blood port of `oskviaprobe`: VIA/QMK keyboard diagnostic CLI over hidraw.
+// Usage: oskviaprobe [--path /dev/hidrawN] [list|keymap|matrix|set ROW COL KEY|reset]
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let raw = std.bytes.of_str(out)
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(raw.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("oskviaprobe: $msg")
+    1
+}
+
+priv fn hex4(v: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_hex(v.to_u64(), 4, .Upper)
+    try { b.into_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+priv fn hex2(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_hex(v.to_u64(), 2, .Upper)
+    try { b.into_str()? } catch { std.Malformed { .. } => "00" }
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+            else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v.to_u16())
+}
+
+pub fn parse_key(key: str) -> Option<u16> {
+    if key.starts_with("0x") || key.starts_with("0X") {
+        return parse_hex_u16(key[2..])
+    }
+    osk.via.qmk_from_name(key)
+}
+
+priv fn parse_u8(s: str) -> Option<u8> {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v > 255 { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn pad_right10(s: str) -> str {
+    if s.len() >= 10 { return s.clone() }
+    let out = ""
+    let pad = 10 - s.len()
+    for _ in 0..pad { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn open_device(path: Option<str>) -> Result<osk.via.HidrawDevice, str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if path is .Some(p) {
+        return match osk.via.HidrawDevice.open(p) {
+            .Ok(pair) => .Ok(pair.0)
+            .Err(e) => .Err(e.clone())
+        }
+    }
+    let cands = osk.via.HidrawDevice.candidates()
+    if cands.is_empty() {
+        return .Err("no VIA keyboard found (no hidraw candidate with a VIA descriptor)")
+    }
+    let last_err = "no VIA keyboard found"
+    for p in cands {
+        match osk.via.HidrawDevice.open(p) {
+            .Ok(pair) => return .Ok(pair.0)
+            .Err(e) => { last_err = "$p: $e" }
+        }
+    }
+    .Err(last_err)
+}
+
+priv fn transact(dev: osk.via.HidrawDevice, req: [u8; 33]) -> Result<osk.via.ViaResponse, str> needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let resp = match dev.transmit(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    match osk.via.parse_response_for_request(req, resp) {
+        .Ok(.ProtocolVersion { version }) => .Ok(.ProtocolVersion { version })
+        .Ok(.FwVersion { version }) => .Ok(.FwVersion { version })
+        .Ok(.MatrixState { rows }) => .Ok(.MatrixState { rows: rows.clone() })
+        .Ok(.Keycode { code }) => .Ok(.Keycode { code })
+        .Ok(.LayerCount { count }) => .Ok(.LayerCount { count })
+        .Ok(.Buffer { offset, data }) => .Ok(.Buffer { offset, data: data.clone() })
+        .Ok(.Ack) => .Ok(.Ack)
+        .Err(.BadEcho) => .Err("bad echo")
+        .Err(.Unhandled) => .Err("unhandled command")
+    }
+}
+
+priv fn read_keycode(dev: osk.via.HidrawDevice, row: u8, col: u8) -> Result<u16, str> needs { std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    match transact(dev, osk.via.req_keycode(0, row, col)) {
+        .Ok(.Keycode { code }) => .Ok(code)
+        .Ok(_) => .Err("expected a keycode response")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn cmd_list(path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let cands: Vec<str> = match path {
+        .Some(p) => [p.clone()]
+        .None => osk.via.HidrawDevice.candidates()
+    }
+    if cands.is_empty() {
+        return fail_msg("no VIA keyboard found (no hidraw candidate with a VIA descriptor)")
+    }
+    let rc: u8 = 0
+    for p in cands {
+        match osk.via.HidrawDevice.open(p) {
+            .Ok(pair) => {
+                let dev = pair.0
+                let ver = pair.1
+                defer { dev.close() }
+                print_line("$p (protocol 0x${hex4(ver)})")
+                if transact(dev, osk.via.req_firmware_version()) is .Ok(.FwVersion { version }) {
+                    print_line("  firmware version: $version")
+                }
+                if transact(dev, osk.via.req_layer_count()) is .Ok(.LayerCount { count }) {
+                    print_line("  layers: $count")
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$p: $e")
+                rc = 1
+            }
+        }
+    }
+    rc
+}
+
+priv fn cmd_keymap(dev: osk.via.HidrawDevice) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let rows: u8 = 0
+    for r in 0u8..32u8 {
+        let any = false
+        for c in 0u8..8u8 {
+            if read_keycode(dev, r, c) is .Ok(kc) {
+                if kc != 0 { any = true; break }
+            }
+        }
+        if !any { break }
+        rows = r + 1
+    }
+    let cols: u8 = 0
+    for c in 0u8..8u8 {
+        let any = false
+        for r in 0u8..rows {
+            if read_keycode(dev, r, c) is .Ok(kc) {
+                if kc != 0 { any = true; break }
+            }
+        }
+        if !any { break }
+        cols = c + 1
+    }
+    if rows == 0 || cols == 0 {
+        rows = 4
+        cols = 4
+    }
+    let total: u16 = rows.to_u16() * cols.to_u16() * 2
+    let keycodes = Vec.new<u16>()
+    let offset: u16 = 0
+    while offset < total {
+        let rem = total - offset
+        let sz: u8 = if rem < 28 { rem.to_u8() } else { 28u8 }
+        match transact(dev, osk.via.req_buffer_get(offset, sz)) {
+            .Ok(.Buffer { data, .. }) => {
+                let i: u64 = 0
+                while i + 1 < sz.to_u64() && i + 1 < data.len() {
+                    let kc = (data[i].to_u16() << 8) | data[i + 1].to_u16()
+                    keycodes.push(kc)
+                    i += 2
+                }
+            }
+            .Ok(_) => return fail_msg("expected a buffer response")
+            .Err(e) => return fail_msg(e)
+        }
+        offset += sz.to_u16()
+    }
+    print_line("layer 0, $rows rows x $cols cols:")
+    for r in 0u64..rows.to_u64() {
+        let line = ""
+        for c in 0u64..cols.to_u64() {
+            let idx = r * cols.to_u64() + c
+            let kc = if idx < keycodes.len() { keycodes[idx] } else { 0u16 }
+            line.push(pad_right10(osk.via.qmk_name_display(kc)))
+        }
+        print_line(line)
+    }
+    0
+}
+
+priv fn cmd_matrix(dev: osk.via.HidrawDevice) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    print_line("switch matrix (raw row bytes), Ctrl-C to stop:")
+    loop {
+        match transact(dev, osk.via.req_matrix_state(0)) {
+            .Ok(.MatrixState { rows }) => {
+                let line = ""
+                for i in 0..rows.len() {
+                    if i > 0 { line.push(" ") }
+                    line.push(hex2(rows[i]))
+                }
+                print_line(line)
+            }
+            .Ok(_) => return fail_msg("expected a matrix response")
+            .Err(e) => return fail_msg(e)
+        }
+        osk.platform.sleep_ms(50)
+    }
+    0
+}
+
+priv fn cmd_set(dev: osk.via.HidrawDevice, row: u8, col: u8, key: str) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let qmk = match parse_key(key) {
+        .Some(k) => k
+        .None => return fail_msg("unknown key '$key' (use a name like A, ENTER, LCtrl, or 0xNNNN)")
+    }
+    match transact(dev, osk.via.req_set_keycode(0, row, col, qmk)) {
+        .Ok(.Ack) => {
+            print_line("set ($row, $col) = ${osk.via.qmk_name_display(qmk)} (${hex4(qmk)})")
+            0
+        }
+        .Ok(_) => fail_msg("expected an ack")
+        .Err(e) => fail_msg(e)
+    }
+}
+
+priv fn cmd_reset(dev: osk.via.HidrawDevice) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    match transact(dev, osk.via.req_keymap_reset()) {
+        .Ok(.Ack) => {
+            print_line("dynamic keymap reset")
+            0
+        }
+        .Ok(_) => fail_msg("expected an ack")
+        .Err(e) => fail_msg(e)
+    }
+}
+
+priv fn usage() -> str {
+    "usage: oskviaprobe [--path /dev/hidrawN] <list|keymap|matrix|set ROW COL KEY|reset>"
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    let path: Option<str> = .None
+    let pos = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            print_line(usage())
+            return 0
+        } else if a == "--path" {
+            if i + 1 >= args.len() { return fail_msg("--path requires a value") }
+            path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--path=") {
+            path = .Some(a[7..].clone())
+            i += 1
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    let cmd = if pos.is_empty() { "list" } else { pos[0].clone() }
+    if cmd == "list" {
+        return cmd_list(path)
+    }
+    let dev = match open_device(path) {
+        .Ok(d) => d
+        .Err(e) => return fail_msg(e)
+    }
+    defer { dev.close() }
+    if cmd == "keymap" {
+        return cmd_keymap(dev)
+    }
+    if cmd == "matrix" {
+        return cmd_matrix(dev)
+    }
+    if cmd == "set" {
+        if pos.len() < 4 { return fail_msg("set requires ROW COL KEY") }
+        let row = match parse_u8(pos[1]) { .Some(v) => v, .None => return fail_msg("invalid row '${pos[1]}'") }
+        let col = match parse_u8(pos[2]) { .Some(v) => v, .None => return fail_msg("invalid col '${pos[2]}'") }
+        return cmd_set(dev, row, col, pos[3])
+    }
+    if cmd == "reset" {
+        return cmd_reset(dev)
+    }
+    fail_msg("unknown subcommand '$cmd' (${usage()})")
+}
+
+test "viaprobe parse_key handles names and hex" {
+    assert parse_key("A") == .Some(0x0004u16)
+    assert parse_key("enter") == .Some(0x0028u16)
+    assert parse_key("lctrl") == .Some(0x00E0u16)
+    assert parse_key("0x1234") == .Some(0x1234u16)
+    assert parse_key("0X00FF") == .Some(0x00FFu16)
+    assert parse_key("notakey") is .None
+}

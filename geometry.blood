@@ -1,0 +1,423 @@
+namespace osk.geometry
+
+// Keyboard surface geometry, hit testing, aspect clamp, and DragTracker.
+
+pub const MIN_W: i32 = 320
+pub const MIN_H: i32 = 200
+pub const DEFAULT_POS_X: f64 = 600.0
+pub const DEFAULT_POS_Y: f64 = 450.0
+pub const MAX_SUGG: u64 = 5
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub fn Rect.contains(me: Rect, px: f64, py: f64) -> bool {
+    px >= me.x && px < me.x + me.w && py >= me.y && py < me.y + me.h
+}
+
+pub struct KeyCell {
+    pub row: u64
+    pub index: u64
+    pub id: u64
+    pub key: osk.key.Key
+    pub label: str
+    pub nav_slot: Option<u64>
+    pub is_chord: bool
+    pub is_blank: bool
+    pub rect: Rect
+}
+
+pub struct Geometry {
+    pub metrics: osk.metrics.Metrics
+    pub bar: Rect
+    pub update_btn: Rect
+    pub mic_btn: Rect
+    pub menu_btn: Rect
+    pub close_btn: Rect
+    pub sugg: [Rect; 5]
+    pub keys: Vec<KeyCell>
+    pub resize_handle: Rect
+}
+
+pub fn Geometry.empty() -> Geometry {
+    let zero = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    Geometry {
+        metrics: osk.metrics.Metrics.new(0.0, 0.0, 1, 1),
+        bar: zero, update_btn: zero, mic_btn: zero, menu_btn: zero, close_btn: zero,
+        sugg: [zero; 5], keys: Vec.new<KeyCell>(), resize_handle: zero,
+    }
+}
+
+pub fn grid_cols(profile: osk.key.Layout) -> i32 {
+    let best: i32 = 1
+    for r in profile.rows {
+        let sum: i32 = 0
+        for k in r.keys {
+            sum += k.width.to_i32()
+        }
+        if sum > best { best = sum }
+    }
+    best
+}
+
+pub fn nav_cols_for(nav_len: u64) -> i32 {
+    let n = if nav_len < 1 { 1u64 } else { nav_len }
+    ((n + osk.nav.NAV_ROWS - 1) / osk.nav.NAV_ROWS).to_i32()
+}
+
+pub fn total_cols_for(numpad: bool, nav_len: u64) -> i32 {
+    let main_cols = grid_cols(osk.layout.layout_compact())
+    let nav_cols = nav_cols_for(nav_len) * 20
+    let pad_cols = if numpad {
+        grid_cols(osk.layout.layout_compact_numpad()) - main_cols
+    } else {
+        0
+    }
+    main_cols + nav_cols + pad_cols
+}
+
+pub fn clamp_size_for(w: i32, h: i32, total_cols: i32, rows: u64) -> (f64, f64) {
+    let clamped = osk.metrics.Metrics.clamp_size(w, h, total_cols, rows)
+    let cw = if clamped.0 < MIN_W { MIN_W } else { clamped.0 }
+    let ch = if clamped.1 < MIN_H { MIN_H } else { clamped.1 }
+    (cw.to_f64(), ch.to_f64())
+}
+
+pub fn default_surface_size_for(numpad: bool) -> (f64, f64) {
+    let profile = if numpad { osk.layout.layout_numpad() } else { osk.layout.layout_65() }
+    let cols = grid_cols(profile)
+    let cols_u = cols.to_f64() / 20.0
+    let rows = profile.rows.len()
+    let w = ((cols_u + 4.0 * osk.metrics.GAP_S) * osk.metrics.U0 + 0.5).to_i32()
+    let h = ((rows.to_f64() + osk.metrics.PILL_S + 6.0 * osk.metrics.GAP_S) * osk.metrics.U0 + 0.5).to_i32()
+    clamp_size_for(w, h, cols, rows)
+}
+
+pub fn default_surface_size() -> (f64, f64) {
+    default_surface_size_for(false)
+}
+
+priv fn cell_rect(m: osk.metrics.Metrics, col_units: i32, row: u64, width_units: u16) -> Rect {
+    Rect {
+        x: m.margin + col_units.to_f64() / 20.0 * m.unit_x,
+        y: m.bar_h + m.margin + row.to_f64() * m.row_h,
+        w: width_units.to_f64() / 20.0 * m.unit_x,
+        h: m.row_h,
+    }
+}
+
+pub fn compute_geometry_for(
+    w: f64,
+    h: f64,
+    numpad: bool,
+    nav_side: osk.nav.NavSide,
+    nav_slots: Vec<u64>,
+) -> Geometry {
+    let compact = osk.layout.layout_compact()
+    let compact_num = osk.layout.layout_compact_numpad()
+    let main_cols = grid_cols(compact)
+    let nav_col_count = nav_cols_for(nav_slots.len())
+    let nav_cols = nav_col_count * 20
+    let pad_cols = if numpad { grid_cols(compact_num) - main_cols } else { 0 }
+    let total_cols = main_cols + nav_cols + pad_cols
+    let rows = compact.rows.len()
+    let m = osk.metrics.Metrics.new(w, h, total_cols, rows)
+
+    let bar = Rect { x: 0.0, y: 0.0, w, h: m.margin + m.bar_h + m.g * 0.5 }
+    let pill_y = m.pill_y()
+    let icon_w = m.icon_w()
+    let close_x = (w - m.margin - 0.5 * m.g - icon_w).max(0.0)
+    let close_btn = Rect { x: close_x, y: pill_y, w: icon_w, h: m.pill_h }
+    let menu_x = (close_btn.x - m.pill_gap - icon_w).max(0.0)
+    let menu_btn = Rect { x: menu_x, y: pill_y, w: icon_w, h: m.pill_h }
+    let mic_x = (menu_btn.x - m.pill_gap - icon_w).max(0.0)
+    let mic_btn = Rect { x: mic_x, y: pill_y, w: icon_w, h: m.pill_h }
+
+    let left_edge = m.margin + 0.5 * m.g + m.pill_h + m.pill_gap
+    let update_btn = Rect { x: left_edge, y: pill_y, w: icon_w, h: m.pill_h }
+    let right_reserved = w - mic_btn.x + m.pill_gap
+    let side_pad = right_reserved.max(left_edge)
+    let pills_avail = (w - 2.0 * side_pad).max(0.0).min(m.s * 12.0)
+    let pills_left = ((w - pills_avail) * 0.5).max(left_edge)
+    let pill_w = ((pills_avail - (MAX_SUGG.to_f64() - 1.0) * m.pill_gap) / MAX_SUGG.to_f64()).max(0.0)
+
+    let sugg = [Rect { x: 0.0, y: pill_y, w: pill_w, h: m.pill_h }; 5]
+    // Physical slots: [3, 1, 0, 2, 4] keep index 0 centered.
+    let slots: [u64; 5] = [3, 1, 0, 2, 4]
+    for slot in 0..5u64 {
+        let idx = slots[slot]
+        sugg[idx] = Rect {
+            x: pills_left + slot.to_f64() * (pill_w + m.pill_gap),
+            y: pill_y,
+            w: pill_w,
+            h: m.pill_h,
+        }
+    }
+
+    let nav_start_col: i32 = match nav_side { .Right => main_cols, .Left => 0 }
+    let main_start_col: i32 = match nav_side { .Right => 0, .Left => nav_cols }
+    let pad_start_col = main_cols + nav_cols
+
+    let keys = Vec.with_capacity<KeyCell>(96)
+    for row_idx in 0..rows {
+        let row_keys = compact.rows[row_idx].keys
+        let col_acc = main_start_col
+        for index in 0..row_keys.len() {
+            let k = row_keys[index]
+            if !k.is_gap() {
+                keys.push(KeyCell {
+                    row: row_idx,
+                    index,
+                    id: row_idx * 100 + index,
+                    key: k.clone(),
+                    label: (k.label ?? "").clone(),
+                    nav_slot: .None,
+                    is_chord: false,
+                    is_blank: false,
+                    rect: cell_rect(m, col_acc, row_idx, k.width),
+                })
+            }
+            col_acc += k.width.to_i32()
+        }
+        if numpad {
+            let base_len = row_keys.len()
+            let num_row = compact_num.rows[row_idx].keys
+            let pad_col = pad_start_col
+            for pos in base_len..num_row.len() {
+                let offset = pos - base_len
+                let k = num_row[pos]
+                if !k.is_gap() {
+                    keys.push(KeyCell {
+                        row: row_idx,
+                        index: offset,
+                        id: osk.nav.PAD_ID_BASE + row_idx * 100 + offset,
+                        key: k.clone(),
+                        label: (k.label ?? "").clone(),
+                        nav_slot: .None,
+                        is_chord: false,
+                        is_blank: false,
+                        rect: cell_rect(m, pad_col, row_idx, k.width),
+                    })
+                }
+                pad_col += k.width.to_i32()
+            }
+        }
+    }
+
+    let cat = osk.nav.catalog()
+    for slot in 0..nav_slots.len() {
+        let col_idx = slot / osk.nav.NAV_ROWS
+        let row_idx = slot % osk.nav.NAV_ROWS
+        let spec_idx = nav_slots[slot]
+        let spec = if spec_idx < cat.len() { cat[spec_idx].clone() } else { cat[0].clone() }
+        let nav_key = osk.key.Key.inert(.None, 20)
+        let is_chord = false
+        let is_blank = false
+        match spec.action {
+            .Key { key } => { nav_key = key }
+            .Chord => { nav_key = osk.key.Key.inert(.Some(spec.label.clone()), 20); is_chord = true }
+            .Blank => { nav_key = osk.key.Key.inert(.None, 20); is_blank = true }
+        }
+        keys.push(KeyCell {
+            row: row_idx,
+            index: slot,
+            id: osk.nav.NAV_ID_BASE + slot,
+            key: nav_key,
+            label: spec.label,
+            nav_slot: .Some(slot),
+            is_chord,
+            is_blank,
+            rect: cell_rect(m, nav_start_col + col_idx.to_i32() * 20, row_idx, 20),
+        })
+    }
+
+    let grip = (m.s * 0.42).max(14.0)
+    let resize_handle = Rect {
+        x: (w - grip).max(0.0),
+        y: (h - grip).max(0.0),
+        w: grip,
+        h: grip,
+    }
+
+    Geometry { metrics: m, bar, update_btn, mic_btn, menu_btn, close_btn, sugg, keys, resize_handle }
+}
+
+// Shift-aware incremental delta tracker for bufferless layer-surface drags.
+@derive(Copy)
+pub struct DragTracker {
+    pub last_dx: f64
+    pub last_dy: f64
+    pub frac_x: f64
+    pub frac_y: f64
+    pub shift_x: f64
+    pub shift_y: f64
+}
+
+pub fn DragTracker.new() -> DragTracker {
+    DragTracker { last_dx: 0.0, last_dy: 0.0, frac_x: 0.0, frac_y: 0.0, shift_x: 0.0, shift_y: 0.0 }
+}
+
+pub fn DragTracker.reset(mut me: DragTracker) {
+    me.last_dx = 0.0; me.last_dy = 0.0
+    me.frac_x = 0.0; me.frac_y = 0.0
+    me.shift_x = 0.0; me.shift_y = 0.0
+}
+
+pub fn DragTracker.step(mut me: DragTracker, dx: f64, dy: f64, pos_x: f64, pos_y: f64) -> (i32, i32) {
+    let ddx = dx - me.last_dx
+    let ddy = dy - me.last_dy
+    me.last_dx = dx
+    me.last_dy = dy
+
+    let sx = me.shift_x
+    let sy = me.shift_y
+    let shift_len = (sx * sx + sy * sy).sqrt()
+    if shift_len >= 1.0 {
+        let err_raw = (ddx * ddx + ddy * ddy).sqrt()
+        let cx = ddx + sx
+        let cy = ddy + sy
+        let err_comp = (cx * cx + cy * cy).sqrt()
+        let opposed = -(ddx * sx + ddy * sy)
+        if opposed >= shift_len * 0.5 && err_comp < err_raw {
+            ddx = cx
+            ddy = cy
+            me.shift_x = 0.0
+            me.shift_y = 0.0
+        }
+    }
+
+    me.frac_x = me.frac_x + ddx
+    me.frac_y = me.frac_y + ddy
+    let ix = me.frac_x.trunc().to_i32()
+    let iy = me.frac_y.trunc().to_i32()
+    me.frac_x = me.frac_x - ix.to_f64()
+    me.frac_y = me.frac_y - iy.to_f64()
+
+    let allow_neg = std.os.target() is .Windows
+    let nx = if allow_neg { pos_x + ix.to_f64() } else { (pos_x + ix.to_f64()).max(0.0) }
+    let ny = if allow_neg { pos_y + iy.to_f64() } else { (pos_y + iy.to_f64()).max(0.0) }
+    let applied_x = (nx - pos_x).round().to_i32()
+    let applied_y = (ny - pos_y).round().to_i32()
+    if !allow_neg && pos_x + ix.to_f64() < 0.0 { me.frac_x = 0.0 }
+    if !allow_neg && pos_y + iy.to_f64() < 0.0 { me.frac_y = 0.0 }
+    me.shift_x = me.shift_x + applied_x.to_f64()
+    me.shift_y = me.shift_y + applied_y.to_f64()
+    (applied_x, applied_y)
+}
+
+pub fn format_key_rects_json(geom: Geometry, w: u32, h: u32, suggs: Vec<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\"surface\":{\"w\":")
+    b.push_u64(w.to_u64())
+    b.push_str(",\"h\":")
+    b.push_u64(h.to_u64())
+    b.push_str("},\"keys\":[")
+    let first = true
+    for c in geom.keys {
+        if c.is_blank { continue }
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("{\"row\":")
+        b.push_u64(c.row)
+        b.push_str(",\"index\":")
+        b.push_u64(c.index)
+        b.push_str(",\"code\":")
+        b.push_u64(c.key.code_u16().to_u64())
+        b.push_str(",\"label\":")
+        push_json_str(mut b, c.label)
+        b.push_str(",\"rect\":[")
+        push_f64_2(mut b, c.rect.x)
+        b.push_byte(',')
+        push_f64_2(mut b, c.rect.y)
+        b.push_byte(',')
+        push_f64_2(mut b, c.rect.w)
+        b.push_byte(',')
+        push_f64_2(mut b, c.rect.h)
+        b.push_str("]}")
+    }
+    b.push_str("],\"suggestions\":[")
+    let sfirst = true
+    let sn = if suggs.len() < MAX_SUGG { suggs.len() } else { MAX_SUGG }
+    for i in 0..sn {
+        let word = suggs[i]
+        if word.is_empty() { continue }
+        if !sfirst { b.push_byte(',') }
+        sfirst = false
+        let r = geom.sugg[i]
+        b.push_str("{\"index\":")
+        b.push_u64(i)
+        b.push_str(",\"word\":")
+        push_json_str(mut b, word)
+        b.push_str(",\"primary\":")
+        if i == 0 { b.push_str("true") } else { b.push_str("false") }
+        b.push_str(",\"rect\":[")
+        push_f64_2(mut b, r.x)
+        b.push_byte(',')
+        push_f64_2(mut b, r.y)
+        b.push_byte(',')
+        push_f64_2(mut b, r.w)
+        b.push_byte(',')
+        push_f64_2(mut b, r.h)
+        b.push_str("]}")
+    }
+    b.push_str("],\"chips\":[{\"name\":\"mic\",\"rect\":[")
+    push_f64_2(mut b, geom.mic_btn.x); b.push_byte(',')
+    push_f64_2(mut b, geom.mic_btn.y); b.push_byte(',')
+    push_f64_2(mut b, geom.mic_btn.w); b.push_byte(',')
+    push_f64_2(mut b, geom.mic_btn.h)
+    b.push_str("]},{\"name\":\"menu\",\"rect\":[")
+    push_f64_2(mut b, geom.menu_btn.x); b.push_byte(',')
+    push_f64_2(mut b, geom.menu_btn.y); b.push_byte(',')
+    push_f64_2(mut b, geom.menu_btn.w); b.push_byte(',')
+    push_f64_2(mut b, geom.menu_btn.h)
+    b.push_str("]}]}")
+    try { b.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn push_f64_2(mut b: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 100.0 + 0.5).floor().to_u64()
+    if neg && scaled > 0 { b.push_byte('-') }
+    b.push_u64(scaled / 100)
+    let frac = scaled % 100
+    if frac != 0 {
+        b.push_byte('.')
+        if frac < 10 { b.push_byte('0') }
+        b.push_u64(frac)
+    }
+}
+
+pub fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+}
+
+test "geometry default size and key layout" {
+    let sz = default_surface_size()
+    assert sz.0 >= 600.0 && sz.1 >= 200.0
+    let g = compute_geometry_for(sz.0, sz.1, false, .Right, osk.nav.default_nav_slots())
+    assert g.keys.len() == 69
+    // Index 0 suggestion pill is centered between index 1 and 2
+    assert g.sugg[3].x < g.sugg[1].x
+    assert g.sugg[1].x < g.sugg[0].x
+    assert g.sugg[0].x < g.sugg[2].x
+    assert g.sugg[2].x < g.sugg[4].x
+    let json = format_key_rects_json(g, sz.0.to_u32(), sz.1.to_u32(), ["the", "to"])
+    assert json.contains("\"surface\"")
+    assert json.contains("\"primary\":true")
+}

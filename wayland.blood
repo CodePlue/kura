@@ -1,0 +1,1766 @@
+// bandage-ignore-file test-only-definition -- Socket-pair helper is used by Wayland wire tests.
+namespace osk.wayland
+
+// Pure-Blood Wayland wire-protocol client (zero libwayland-client, zero C stubs):
+// - Wire codec & AF_UNIX SCM_RIGHTS fd passing (sendmsg/recvmsg/memfd_create/mmap)
+// - Layer-shell overlay host (zwlr_layer_shell_v1, wp_fractional_scale_v1,
+//   wp_viewporter, zwp_relative_pointer_v1, wl_pointer, wl_touch, SHM double-buffering)
+// - Virtual keyboard (zwp_virtual_keyboard_v1 + xkbcommon keymap)
+// - Input method v2 (zwp_input_method_v2, polled alongside display fd -> 0% idle CPU)
+
+priv const SOL_SOCKET: i32 = 1
+priv const SCM_RIGHTS: i32 = 1
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+priv const MFD_CLOEXEC: u32 = 1
+priv const PROT_READ_WRITE: i32 = 3
+priv const MAP_SHARED: i32 = 1
+priv const MAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const POLLIN: i16 = 1
+
+// Wayland object IDs and opcodes
+pub const WL_DISPLAY_ID: u32 = 1
+pub const WL_DISPLAY_SYNC: u16 = 0
+pub const WL_DISPLAY_GET_REGISTRY: u16 = 1
+pub const WL_REGISTRY_BIND: u16 = 0
+
+priv const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0
+priv const WL_COMPOSITOR_CREATE_REGION: u16 = 1
+priv const WL_SHM_CREATE_POOL: u16 = 0
+priv const WL_SHM_POOL_CREATE_BUFFER: u16 = 0
+priv const WL_SHM_POOL_DESTROY: u16 = 1
+priv const WL_BUFFER_DESTROY: u16 = 0
+priv const WL_SURFACE_DESTROY: u16 = 0
+priv const WL_SURFACE_ATTACH: u16 = 1
+priv const WL_SURFACE_FRAME: u16 = 3
+priv const WL_SURFACE_SET_INPUT_REGION: u16 = 4
+priv const WL_SURFACE_COMMIT: u16 = 6
+priv const WL_SURFACE_DAMAGE_BUFFER: u16 = 9
+priv const WL_REGION_DESTROY: u16 = 0
+priv const WL_SEAT_GET_POINTER: u16 = 0
+priv const WL_SEAT_GET_TOUCH: u16 = 2
+priv const WL_SEAT_CAP_POINTER: u32 = 1
+priv const WL_SEAT_CAP_TOUCH: u32 = 4
+priv const WL_POINTER_RELEASE: u16 = 1
+priv const WL_TOUCH_RELEASE: u16 = 0
+
+priv const ZWLR_LAYER_SHELL_GET_LAYER_SURFACE: u16 = 0
+priv const ZWLR_LAYER_SURFACE_SET_SIZE: u16 = 0
+priv const ZWLR_LAYER_SURFACE_SET_ANCHOR: u16 = 1
+priv const ZWLR_LAYER_SURFACE_SET_EXCLUSIVE_ZONE: u16 = 2
+priv const ZWLR_LAYER_SURFACE_SET_MARGIN: u16 = 3
+priv const ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY: u16 = 4
+priv const ZWLR_LAYER_SURFACE_ACK_CONFIGURE: u16 = 6
+priv const ZWLR_LAYER_SURFACE_DESTROY: u16 = 7
+priv const ZWLR_LAYER_SURFACE_SET_LAYER: u16 = 8
+priv const LAYER_TOP: u32 = 2
+priv const LAYER_OVERLAY: u32 = 3
+pub const ANCHOR_TOP: u32 = 1
+pub const ANCHOR_BOTTOM: u32 = 2
+pub const ANCHOR_LEFT: u32 = 4
+pub const ANCHOR_RIGHT: u32 = 8
+priv const ANCHOR_TOP_LEFT: u32 = 5 // TOP(1) | LEFT(4)
+
+priv const WP_FRACTIONAL_SCALE_MGR_GET: u16 = 1
+priv const WP_FRACTIONAL_SCALE_DESTROY: u16 = 0
+priv const WP_VIEWPORTER_GET: u16 = 1
+priv const WP_VIEWPORT_DESTROY: u16 = 0
+priv const WP_VIEWPORT_SET_DESTINATION: u16 = 2
+priv const ZWP_REL_PTR_MGR_GET: u16 = 1
+priv const ZWP_REL_PTR_DESTROY: u16 = 0
+
+priv const ZWP_VK_MGR_CREATE: u16 = 0
+priv const ZWP_VK_KEYMAP: u16 = 0
+priv const ZWP_VK_KEY: u16 = 1
+priv const ZWP_VK_MODIFIERS: u16 = 2
+priv const ZWP_VK_DESTROY: u16 = 3
+
+priv const ZWP_IM_MGR_GET: u16 = 0
+priv const ZWP_IM_COMMIT_STRING: u16 = 0
+priv const ZWP_IM_DELETE: u16 = 2
+priv const ZWP_IM_COMMIT: u16 = 3
+priv const ZWP_IM_DESTROY: u16 = 6
+
+priv const CAIRO_FORMAT_ARGB32: i32 = 0
+priv const BTN_LEFT_CODE: i32 = 272
+
+// =========================================================================
+// Raw memory & wire encoding helpers
+// =========================================================================
+
+priv fn write_u32_raw(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.write_at(off + 0, (v & 0xFF).to_u8())
+    p.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    p.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    p.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn write_u64_raw(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    write_u32_raw(p, off, (v & 0xFFFFFFFFu64).to_u32())
+    write_u32_raw(p, off + 4, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn read_u32_raw(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(off).to_u32()
+        | (p.read_at(off + 1).to_u32() << 8)
+        | (p.read_at(off + 2).to_u32() << 16)
+        | (p.read_at(off + 3).to_u32() << 24)
+}
+
+priv fn read_u64_raw(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    read_u32_raw(p, off).to_u64() | (read_u32_raw(p, off + 4).to_u64() << 32)
+}
+
+pub fn push_wl_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    let len_nul = raw.len() + 1
+    b.push_u32_le(len_nul.to_u32())
+    b.push_bytes(raw.view_of())
+    b.push_byte(0)
+    let rem = len_nul % 4
+    if rem != 0 {
+        for _ in 0..(4 - rem) { b.push_byte(0) }
+    }
+}
+
+pub fn read_wl_str(payload: [u8], mut off: u64) -> Option<str> {
+    if off + 4 > payload.len() { return .None }
+    let len_nul = std.bytes.load_u32_le(payload, off).to_u64()
+    off += 4
+    let padded = (len_nul + 3) & (~3u64)
+    if off + padded > payload.len() { return .None }
+    let s = if len_nul <= 1 {
+        ""
+    } else {
+        try { std.text.from_utf8_slice(payload[off..(off + len_nul - 1)])? } catch { std.Malformed { .. } => "" }
+    }
+    off += padded
+    .Some(s)
+}
+
+pub fn fixed_to_f64(v: i32) -> f64 {
+    v.to_f64() / 256.0
+}
+
+pub fn f64_to_fixed(v: f64) -> i32 {
+    (v * 256.0).round().to_i32()
+}
+
+pub fn send_bytes_with_fd(sock_fd: i32, data: [u8], opt_fd: Option<i32>) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return false }
+    if data.len() == 0 { return true }
+    let n = data.len()
+    let data_buf = osk.platform.Native.c_malloc(n)
+    if data_buf.is_null() { return false }
+    defer { osk.platform.Native.c_free(data_buf.raw()) }
+    for i in 0..n { data_buf.write_at(i, data[i]) }
+
+    let iov_buf = osk.platform.Native.c_malloc(16)
+    if iov_buf.is_null() { return false }
+    defer { osk.platform.Native.c_free(iov_buf.raw()) }
+    write_u64_raw(iov_buf, 0, data_buf.raw())
+    write_u64_raw(iov_buf, 8, n)
+
+    let cmsg_ptr: u64 = 0
+    let cmsg_len: u64 = 0
+    let cmsg_buf = std.ffi.MutPtr.null<u8>()
+    if opt_fd is .Some(send_fd) {
+        cmsg_buf = osk.platform.Native.c_malloc(24)
+        if cmsg_buf.is_null() { return false }
+        for i in 0..24u64 { cmsg_buf.write_at(i, 0) }
+        write_u64_raw(cmsg_buf, 0, 20u64) // CMSG_LEN(sizeof(int))
+        write_u32_raw(cmsg_buf, 8, SOL_SOCKET.to_u32())
+        write_u32_raw(cmsg_buf, 12, SCM_RIGHTS.to_u32())
+        write_u32_raw(cmsg_buf, 16, send_fd.to_u32())
+        cmsg_ptr = cmsg_buf.raw()
+        cmsg_len = 24u64
+    }
+    defer {
+        if !cmsg_buf.is_null() { osk.platform.Native.c_free(cmsg_buf.raw()) }
+    }
+
+    let sent: u64 = 0
+    let attached = opt_fd.is_some()
+    let attempts: u64 = 0
+    while sent < n {
+        write_u64_raw(iov_buf, 0, data_buf.raw() + sent)
+        write_u64_raw(iov_buf, 8, n - sent)
+        let hdr = osk.platform.MsgHdr {
+            name: 0, namelen: 0, pad0: 0,
+            iov: iov_buf.raw(), iovlen: 1,
+            control: if attached { cmsg_ptr } else { 0 },
+            controllen: if attached { cmsg_len } else { 0 },
+            flags: 0, pad1: 0,
+        }
+        let r = osk.platform.Native.sendmsg(sock_fd, hdr, MSG_NOSIGNAL)
+        if r > 0 {
+            sent += r.to_u64()
+            attached = false
+        } else {
+            attempts += 1
+            if attempts > 50 { return false }
+            let pf = osk.platform.PollFds3 {
+                p0: osk.platform.PollFd { fd: sock_fd, events: 4, revents: 0 }, // POLLOUT = 4
+                p1: osk.platform.PollFd { fd: -1, events: 0, revents: 0 },
+                p2: osk.platform.PollFd { fd: -1, events: 0, revents: 0 },
+            }
+            let _ = osk.platform.Native.poll3(mut pf, 1, 20)
+        }
+    }
+    true
+}
+
+// Non-blocking recvmsg: appends bytes into `rx`, optionally collects any SCM_RIGHTS fds
+// into `out_fds` (or closes them immediately when `keep_fds` is false).
+// Returns: >0 bytes read, 0 if no data ready (EAGAIN), -1 on EOF/error.
+pub fn recv_bytes_and_fds(
+    sock_fd: i32,
+    mut rx: Vec<u8>,
+    mut out_fds: Vec<i32>,
+    keep_fds: bool,
+) -> i64 needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return -1 }
+    let buf_cap: u64 = 8192
+    let data_buf = osk.platform.Native.c_malloc(buf_cap)
+    if data_buf.is_null() { return -1 }
+    defer { osk.platform.Native.c_free(data_buf.raw()) }
+
+    let iov_buf = osk.platform.Native.c_malloc(16)
+    if iov_buf.is_null() { return -1 }
+    defer { osk.platform.Native.c_free(iov_buf.raw()) }
+    write_u64_raw(iov_buf, 0, data_buf.raw())
+    write_u64_raw(iov_buf, 8, buf_cap)
+
+    let ctrl_cap: u64 = 256
+    let ctrl_buf = osk.platform.Native.c_malloc(ctrl_cap)
+    if ctrl_buf.is_null() { return -1 }
+    defer { osk.platform.Native.c_free(ctrl_buf.raw()) }
+
+    let hdr = osk.platform.MsgHdr {
+        name: 0, namelen: 0, pad0: 0,
+        iov: iov_buf.raw(), iovlen: 1,
+        control: ctrl_buf.raw(), controllen: ctrl_cap,
+        flags: 0, pad1: 0,
+    }
+    let n = osk.platform.Native.recvmsg(sock_fd, mut hdr, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)
+    if n == 0 { return -1 }
+    if n < 0 { return 0 } // EAGAIN / EINTR on non-blocking socket
+    for i in 0..n.to_u64() {
+        rx.push(data_buf.read_at(i))
+    }
+    // Scan ancillary SCM_RIGHTS fds
+    let lim = if hdr.controllen < ctrl_cap { hdr.controllen } else { ctrl_cap }
+    let off: u64 = 0
+    while off + 16 <= lim {
+        let clen = read_u64_raw(ctrl_buf, off)
+        if clen < 16 || off + clen > lim { break }
+        let level = read_u32_raw(ctrl_buf, off + 8).to_i32()
+        let ctype = read_u32_raw(ctrl_buf, off + 12).to_i32()
+        if level == SOL_SOCKET && ctype == SCM_RIGHTS {
+            let foff = off + 16
+            while foff + 4 <= off + clen {
+                let rfd = read_u32_raw(ctrl_buf, foff).to_i32()
+                if keep_fds { out_fds.push(rfd) } else if rfd >= 0 { let _ = osk.platform.Native.close_fd(rfd) }
+                foff += 4
+            }
+        }
+        let step = (clen + 7) & (~7u64)
+        if step == 0 { break }
+        off += step
+    }
+    n
+}
+
+// =========================================================================
+// Low-level Wayland connection (WlConn)
+// =========================================================================
+
+pub struct WireEvent {
+    pub obj_id: u32
+    pub opcode: u16
+    pub payload: Vec<u8>
+}
+
+pub struct WlConn {
+    pub fd: i32
+    pub next_id: u32
+    pub tx: std.bytes.Bytes
+    pub rx: Vec<u8>
+    pub rx_pos: u64
+    pub dead: bool
+}
+
+pub fn WlConn.from_fd(fd: i32) -> WlConn {
+    WlConn {
+        fd,
+        next_id: 2,
+        tx: std.bytes.Bytes.with_capacity(4096),
+        rx: Vec.with_capacity<u8>(8192),
+        rx_pos: 0,
+        dead: false,
+    }
+}
+
+pub fn connect_wayland_socket() -> Option<i32> needs { std.sys.Env, std.os.Libc } {
+    let disp = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { "wayland-0" } else { t }
+        }
+        .None => "wayland-0"
+    }
+    let path = if disp.starts_with("/") {
+        disp
+    } else {
+        let rt = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+            .Some(v) => v.trim()
+            .None => return .None
+        }
+        if rt.is_empty() { return .None }
+        std.path.join(rt, disp)
+    }
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return .None }
+    .Some(std.os.into_raw(move fd))
+}
+
+pub fn WlConn.connect() -> Option<WlConn> needs { std.sys.Env, std.os.Libc } {
+    match connect_wayland_socket() {
+        .Some(fd) => .Some(WlConn.from_fd(fd))
+        .None => .None
+    }
+}
+
+pub fn WlConn.alloc_id(mut me: WlConn) -> u32 {
+    let id = me.next_id
+    me.next_id += 1
+    id
+}
+
+pub fn WlConn.close(mut me: WlConn) needs { osk.platform.Native } {
+    if std.os.target() is .Linux {
+        if me.fd >= 0 {
+            let _ = osk.platform.Native.close_fd(me.fd)
+            me.fd = -1
+        }
+    }
+    me.dead = true
+}
+
+pub fn WlConn.flush(mut me: WlConn) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if me.dead || me.fd < 0 { return false }
+    if me.tx.is_empty() { return true }
+    let ok = send_bytes_with_fd(me.fd, me.tx.view_of(), .None)
+    me.tx.clear()
+    if !ok { me.dead = true }
+    ok
+}
+
+pub fn WlConn.send_msg(mut me: WlConn, obj_id: u32, opcode: u16, payload: [u8], opt_fd: Option<i32>) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if me.dead || me.fd < 0 { return false }
+    let size = (8 + payload.len()).to_u32()
+    let word1 = (size << 16) | opcode.to_u32()
+    if opt_fd.is_some() {
+        if !me.flush() { return false }
+        let msg = std.bytes.Bytes.with_capacity(size.to_u64())
+        msg.push_u32_le(obj_id)
+        msg.push_u32_le(word1)
+        msg.push_bytes(payload)
+        let ok = send_bytes_with_fd(me.fd, msg.view_of(), opt_fd)
+        if !ok { me.dead = true }
+        return ok
+    }
+    me.tx.push_u32_le(obj_id)
+    me.tx.push_u32_le(word1)
+    me.tx.push_bytes(payload)
+    true
+}
+
+pub fn WlConn.send_empty(mut me: WlConn, obj_id: u32, opcode: u16) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let empty = std.bytes.Bytes.new()
+    me.send_msg(obj_id, opcode, empty.view_of(), .None)
+}
+
+pub fn WlConn.send_u32(mut me: WlConn, obj_id: u32, opcode: u16, a: u32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(a)
+    me.send_msg(obj_id, opcode, b.view_of(), .None)
+}
+
+pub fn WlConn.send_u32x2(mut me: WlConn, obj_id: u32, opcode: u16, a: u32, c: u32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u32_le(a); b.push_u32_le(c)
+    me.send_msg(obj_id, opcode, b.view_of(), .None)
+}
+
+pub fn WlConn.send_u32x3(mut me: WlConn, obj_id: u32, opcode: u16, a: u32, c: u32, d: u32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(a); b.push_u32_le(c); b.push_u32_le(d)
+    me.send_msg(obj_id, opcode, b.view_of(), .None)
+}
+
+pub fn WlConn.send_u32x4(mut me: WlConn, obj_id: u32, opcode: u16, a: u32, c: u32, d: u32, e: u32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_le(a); b.push_u32_le(c); b.push_u32_le(d); b.push_u32_le(e)
+    me.send_msg(obj_id, opcode, b.view_of(), .None)
+}
+
+pub fn WlConn.bind_global(mut me: WlConn, reg_id: u32, name: u32, iface: str, ver: u32) -> u32 needs { osk.platform.Native, std.Unsafe } {
+    let new_id = me.alloc_id()
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_le(name)
+    push_wl_str(mut b, iface)
+    b.push_u32_le(ver)
+    b.push_u32_le(new_id)
+    let _ = me.send_msg(reg_id, WL_REGISTRY_BIND, b.view_of(), .None)
+    new_id
+}
+
+pub fn WlConn.read_nonblocking(mut me: WlConn) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if me.dead || me.fd < 0 { return false }
+    let dummy_fds = Vec.new<i32>()
+    loop {
+        let r = recv_bytes_and_fds(me.fd, mut me.rx, mut dummy_fds, false)
+        if r < 0 {
+            me.dead = true
+            return false
+        }
+        if r == 0 { break }
+    }
+    true
+}
+
+pub fn WlConn.read_nonblocking_with_fds(mut me: WlConn, mut fds: Vec<i32>) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if me.dead || me.fd < 0 { return false }
+    loop {
+        let r = recv_bytes_and_fds(me.fd, mut me.rx, mut fds, true)
+        if r < 0 {
+            me.dead = true
+            return false
+        }
+        if r == 0 { break }
+    }
+    true
+}
+
+pub fn WlConn.pop_event(mut me: WlConn) -> Option<WireEvent> {
+    let avail = me.rx.len() - me.rx_pos
+    if avail < 8 { return .None }
+    let v = me.rx.view_of()
+    let obj_id = std.bytes.load_u32_le(v, me.rx_pos)
+    let word1 = std.bytes.load_u32_le(v, me.rx_pos + 4)
+    let size = (word1 >> 16).to_u64()
+    let opcode = (word1 & 0xFFFF).to_u16()
+    if size < 8 {
+        me.dead = true
+        return .None
+    }
+    if avail < size { return .None }
+    let plen = size - 8
+    let payload = Vec.with_capacity<u8>(plen)
+    let p0 = me.rx_pos + 8
+    for i in 0..plen { payload.push(v[p0 + i]) }
+    me.rx_pos += size
+    if me.rx_pos == me.rx.len() {
+        me.rx.clear()
+        me.rx_pos = 0
+    } else if me.rx_pos > 4096 {
+        let rem = me.rx.len() - me.rx_pos
+        let next = Vec.with_capacity<u8>(rem)
+        for i in 0..rem { next.push(me.rx[me.rx_pos + i]) }
+        me.rx = next
+        me.rx_pos = 0
+    }
+    .Some(WireEvent { obj_id, opcode, payload })
+}
+
+pub fn WlConn.wait_readable(me: WlConn, timeout_ms: i32) -> i32 needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return -1 }
+    if me.dead || me.fd < 0 { return -1 }
+    let pf = osk.platform.PollFds3 {
+        p0: osk.platform.PollFd { fd: me.fd, events: POLLIN, revents: 0 },
+        p1: osk.platform.PollFd { fd: -1, events: 0, revents: 0 },
+        p2: osk.platform.PollFd { fd: -1, events: 0, revents: 0 },
+    }
+    osk.platform.Native.poll3(mut pf, 1, timeout_ms)
+}
+
+// =========================================================================
+// SHM double-buffered frame
+// =========================================================================
+
+pub struct ShmFrame {
+    pub pool_id: u32
+    pub buf_id: u32
+    pub fd: i32
+    pub pixels: u64
+    pub size: u64
+    pub w: i32
+    pub h: i32
+    pub stride: i32
+    pub busy: bool
+    pub cs: u64
+    pub cr: u64
+}
+
+pub fn ShmFrame.empty() -> ShmFrame {
+    ShmFrame {
+        pool_id: 0, buf_id: 0, fd: -1, pixels: 0, size: 0,
+        w: 0, h: 0, stride: 0, busy: false, cs: 0, cr: 0,
+    }
+}
+
+pub fn ShmFrame.destroy(mut me: ShmFrame, mut conn: WlConn) needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return }
+    if me.cr != 0 { osk.platform.Native.cairo_destroy(me.cr); me.cr = 0 }
+    if me.cs != 0 { osk.platform.Native.cairo_surface_destroy(me.cs); me.cs = 0 }
+    if me.buf_id != 0 { let _ = conn.send_empty(me.buf_id, WL_BUFFER_DESTROY); me.buf_id = 0 }
+    if me.pool_id != 0 { let _ = conn.send_empty(me.pool_id, WL_SHM_POOL_DESTROY); me.pool_id = 0 }
+    if me.pixels != 0 && me.size > 0 { let _ = osk.platform.Native.munmap(me.pixels, me.size); me.pixels = 0 }
+    if me.fd >= 0 { let _ = osk.platform.Native.close_fd(me.fd); me.fd = -1 }
+    me.size = 0; me.w = 0; me.h = 0; me.stride = 0; me.busy = false
+}
+
+pub fn ShmFrame.ensure(mut me: ShmFrame, mut conn: WlConn, shm_id: u32, bw: i32, bh: i32) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return false }
+    let stride = ((bw * 4 + 63) & (~63i32))
+    let need = stride.to_u64() * bh.to_u64()
+    if me.buf_id != 0 && me.w == bw && me.h == bh && me.stride == stride {
+        return true
+    }
+    if me.cr != 0 { osk.platform.Native.cairo_destroy(me.cr); me.cr = 0 }
+    if me.cs != 0 { osk.platform.Native.cairo_surface_destroy(me.cs); me.cs = 0 }
+    if me.buf_id != 0 { let _ = conn.send_empty(me.buf_id, WL_BUFFER_DESTROY); me.buf_id = 0 }
+
+    if need > me.size {
+        if me.pool_id != 0 { let _ = conn.send_empty(me.pool_id, WL_SHM_POOL_DESTROY); me.pool_id = 0 }
+        if me.pixels != 0 && me.size > 0 { let _ = osk.platform.Native.munmap(me.pixels, me.size); me.pixels = 0 }
+        if me.fd >= 0 { let _ = osk.platform.Native.close_fd(me.fd); me.fd = -1 }
+        let alloc_sz = need + (need / 4)
+        let fd = osk.platform.Native.memfd_create(c"osk-shm", MFD_CLOEXEC)
+        if fd < 0 { return false }
+        if osk.platform.Native.ftruncate(fd, alloc_sz.to_i64()) < 0 {
+            let _ = osk.platform.Native.close_fd(fd)
+            return false
+        }
+        let px = osk.platform.Native.mmap(0, alloc_sz, PROT_READ_WRITE, MAP_SHARED, fd, 0)
+        if px == MAP_FAILED || px == 0 {
+            let _ = osk.platform.Native.close_fd(fd)
+            return false
+        }
+        let pool_id = conn.alloc_id()
+        let pb = std.bytes.Bytes.with_capacity(8)
+        pb.push_u32_le(pool_id)
+        pb.push_u32_le(alloc_sz.to_u32())
+        if !conn.send_msg(shm_id, WL_SHM_CREATE_POOL, pb.view_of(), .Some(fd)) {
+            let _ = osk.platform.Native.munmap(px, alloc_sz)
+            let _ = osk.platform.Native.close_fd(fd)
+            return false
+        }
+        me.fd = fd
+        me.pixels = px
+        me.size = alloc_sz
+        me.pool_id = pool_id
+    }
+
+    let buf_id = conn.alloc_id()
+    let bb = std.bytes.Bytes.with_capacity(24)
+    bb.push_u32_le(buf_id)
+    bb.push_u32_le(0) // offset
+    bb.push_u32_le(bw.to_u32())
+    bb.push_u32_le(bh.to_u32())
+    bb.push_u32_le(stride.to_u32())
+    bb.push_u32_le(0) // WL_SHM_FORMAT_ARGB8888
+    let _ = conn.send_msg(me.pool_id, WL_SHM_POOL_CREATE_BUFFER, bb.view_of(), .None)
+    me.buf_id = buf_id
+    me.w = bw
+    me.h = bh
+    me.stride = stride
+    me.cs = osk.platform.Native.cairo_image_surface_create_for_data(me.pixels, CAIRO_FORMAT_ARGB32, bw, bh, stride)
+    me.cr = osk.platform.Native.cairo_create(me.cs)
+    true
+}
+
+// =========================================================================
+// Layer-Shell Overlay Host (WlHost) with pointer + wl_touch support
+// =========================================================================
+
+@derive(Copy)
+pub struct HostEvent {
+    pub kind: i32 // 1=motion, 2=button, 3=leave, 4=rel, 5=configure, 6=scroll, 7=closed
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+}
+
+pub struct WlHost {
+    pub conn: WlConn
+    pub reg_id: u32
+    pub comp_id: u32
+    pub shm_id: u32
+    pub seat_id: u32
+    pub layer_shell_id: u32
+    pub layer_shell_ver: u32
+    pub frac_mgr_id: u32
+    pub viewporter_id: u32
+    pub rel_mgr_id: u32
+
+    pub surface_id: u32
+    pub layer_id: u32
+    pub frac_id: u32
+    pub viewport_id: u32
+    pub pointer_id: u32
+    pub touch_id: u32
+    pub rel_id: u32
+
+    pub frame0: ShmFrame
+    pub frame1: ShmFrame
+    pub active_frame: i32
+    pub frame_callback: u32
+    pub frame_pending: bool
+    pub width: i32
+    pub height: i32
+    pub pos_x: i32
+    pub pos_y: i32
+    pub scale_120: i32
+    pub px: f64
+    pub py: f64
+    pub active_touch: Option<i32>
+    pub configured: bool
+    pub closed: bool
+    pub events: Vec<HostEvent>
+    pub ev_cursor: u64
+}
+
+priv fn WlHost.push_ev(mut me: WlHost, kind: i32, a: f64, b: f64, c: f64, d: f64) {
+    if (kind == 1 || kind == 4) && me.events.len() > me.ev_cursor {
+        let last_idx = me.events.len() - 1
+        let last = me.events[last_idx]
+        if last.kind == kind {
+            if kind == 1 {
+                me.events[last_idx] = HostEvent { kind, a, b, c: 0.0, d: 0.0 }
+                return
+            }
+            if kind == 4 {
+                me.events[last_idx] = HostEvent { kind, a: last.a + a, b: last.b + b, c: 0.0, d: 0.0 }
+                return
+            }
+        }
+    }
+    me.events.push(HostEvent { kind, a, b, c, d })
+}
+
+pub fn WlHost.next_event(mut me: WlHost) -> Option<HostEvent> {
+    if me.ev_cursor >= me.events.len() { return .None }
+    let e = me.events[me.ev_cursor]
+    me.ev_cursor += 1
+    if me.ev_cursor == me.events.len() {
+        me.events.clear()
+        me.ev_cursor = 0
+    }
+    .Some(e)
+}
+
+priv fn WlHost.dispatch_event(mut me: WlHost, ev: WireEvent) needs { osk.platform.Native, std.Unsafe } {
+    let p = ev.payload.view_of()
+    if ev.obj_id == WL_DISPLAY_ID {
+        // wl_callback.done is followed by wl_display.delete_id. Only then
+        // can we reuse this ID for the next presentation request.
+        if ev.opcode == 1 && me.frame_pending && p.len() >= 4 && std.bytes.load_u32_le(p, 0) == me.frame_callback {
+            me.frame_pending = false
+        }
+        if ev.opcode == 0 { // wl_display.error
+            me.closed = true
+            me.push_ev(7, 0.0, 0.0, 0.0, 0.0)
+        }
+        return
+    }
+    if ev.obj_id == me.reg_id && ev.opcode == 0 { // wl_registry.global
+        if p.len() < 8 { return }
+        let name = std.bytes.load_u32_le(p, 0)
+        let off: u64 = 4
+        let iface = match read_wl_str(p, mut off) { .Some(s) => s, .None => return }
+        if off + 4 > p.len() { return }
+        let ver = std.bytes.load_u32_le(p, off)
+        if iface == "wl_compositor" && me.comp_id == 0 {
+            let v = if ver < 4 { ver } else { 4 }
+            me.comp_id = me.conn.bind_global(me.reg_id, name, iface, v)
+        } else if iface == "wl_shm" && me.shm_id == 0 {
+            me.shm_id = me.conn.bind_global(me.reg_id, name, iface, 1)
+        } else if iface == "wl_seat" && me.seat_id == 0 {
+            let v = if ver < 5 { ver } else { 5 }
+            me.seat_id = me.conn.bind_global(me.reg_id, name, iface, v)
+        } else if iface == "zwlr_layer_shell_v1" && me.layer_shell_id == 0 {
+            let v = if ver < 4 { ver } else { 4 }
+            me.layer_shell_ver = v
+            me.layer_shell_id = me.conn.bind_global(me.reg_id, name, iface, v)
+        } else if iface == "wp_fractional_scale_manager_v1" && me.frac_mgr_id == 0 {
+            me.frac_mgr_id = me.conn.bind_global(me.reg_id, name, iface, 1)
+        } else if iface == "wp_viewporter" && me.viewporter_id == 0 {
+            me.viewporter_id = me.conn.bind_global(me.reg_id, name, iface, 1)
+        } else if iface == "zwp_relative_pointer_manager_v1" && me.rel_mgr_id == 0 {
+            me.rel_mgr_id = me.conn.bind_global(me.reg_id, name, iface, 1)
+        }
+        return
+    }
+    if ev.obj_id == me.seat_id && ev.opcode == 0 { // wl_seat.capabilities
+        if p.len() < 4 { return }
+        let caps = std.bytes.load_u32_le(p, 0)
+        if (caps & WL_SEAT_CAP_POINTER) != 0 && me.pointer_id == 0 {
+            let pid = me.conn.alloc_id()
+            let _ = me.conn.send_u32(me.seat_id, WL_SEAT_GET_POINTER, pid)
+            me.pointer_id = pid
+            if me.rel_mgr_id != 0 && me.rel_id == 0 {
+                let rid = me.conn.alloc_id()
+                let _ = me.conn.send_u32x2(me.rel_mgr_id, ZWP_REL_PTR_MGR_GET, rid, pid)
+                me.rel_id = rid
+            }
+        }
+        if (caps & WL_SEAT_CAP_TOUCH) != 0 && me.touch_id == 0 {
+            let tid = me.conn.alloc_id()
+            let _ = me.conn.send_u32(me.seat_id, WL_SEAT_GET_TOUCH, tid)
+            me.touch_id = tid
+        }
+        return
+    }
+    if ev.obj_id == me.layer_id {
+        if ev.opcode == 0 && p.len() >= 12 { // configure(serial, w, h)
+            let serial = std.bytes.load_u32_le(p, 0)
+            let w = std.bytes.load_u32_le(p, 4).to_i32()
+            let h = std.bytes.load_u32_le(p, 8).to_i32()
+            let _ = me.conn.send_u32(me.layer_id, ZWLR_LAYER_SURFACE_ACK_CONFIGURE, serial)
+            if w > 0 { me.width = w }
+            if h > 0 { me.height = h }
+            me.configured = true
+            me.push_ev(5, me.width.to_f64(), me.height.to_f64(), 0.0, 0.0)
+        } else if ev.opcode == 1 { // closed
+            me.closed = true
+            me.push_ev(7, 0.0, 0.0, 0.0, 0.0)
+        }
+        return
+    }
+    if ev.obj_id == me.frac_id && ev.opcode == 0 && p.len() >= 4 { // preferred_scale(scale)
+        let sc = std.bytes.load_u32_le(p, 0).to_i32()
+        if sc >= 60 && sc != me.scale_120 {
+            me.scale_120 = sc
+            me.push_ev(5, me.width.to_f64(), me.height.to_f64(), 0.0, 0.0)
+        }
+        return
+    }
+    if ev.obj_id == me.pointer_id {
+        if ev.opcode == 0 && p.len() >= 16 { // enter(serial, surface, x, y)
+            me.px = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
+            me.py = fixed_to_f64(std.bytes.load_u32_le(p, 12).to_i32())
+            me.push_ev(1, me.px, me.py, 0.0, 0.0)
+        } else if ev.opcode == 1 { // leave
+            me.push_ev(3, 0.0, 0.0, 0.0, 0.0)
+        } else if ev.opcode == 2 && p.len() >= 12 { // motion(time, x, y)
+            me.px = fixed_to_f64(std.bytes.load_u32_le(p, 4).to_i32())
+            me.py = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
+            me.push_ev(1, me.px, me.py, 0.0, 0.0)
+        } else if ev.opcode == 3 && p.len() >= 16 { // button(serial, time, button, state)
+            let btn = std.bytes.load_u32_le(p, 8).to_f64()
+            let st = std.bytes.load_u32_le(p, 12).to_f64()
+            me.push_ev(2, btn, st, me.px, me.py)
+        } else if ev.opcode == 4 && p.len() >= 12 { // axis(time, axis, value)
+            let axis = std.bytes.load_u32_le(p, 4)
+            if axis == 0 { // WL_POINTER_AXIS_VERTICAL_SCROLL
+                let val = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
+                me.push_ev(6, val, 0.0, 0.0, 0.0)
+            }
+        }
+        return
+    }
+    if ev.obj_id == me.touch_id {
+        if ev.opcode == 0 && p.len() >= 24 { // down(serial, time, surface, id, x, y)
+            let tid = std.bytes.load_u32_le(p, 12).to_i32()
+            if me.active_touch.is_none() {
+                me.active_touch = .Some(tid)
+                me.px = fixed_to_f64(std.bytes.load_u32_le(p, 16).to_i32())
+                me.py = fixed_to_f64(std.bytes.load_u32_le(p, 20).to_i32())
+                me.push_ev(1, me.px, me.py, 0.0, 0.0)
+                me.push_ev(2, BTN_LEFT_CODE.to_f64(), 1.0, me.px, me.py)
+            }
+        } else if ev.opcode == 1 && p.len() >= 12 { // up(serial, time, id)
+            let tid = std.bytes.load_u32_le(p, 8).to_i32()
+            if me.active_touch == .Some(tid) {
+                me.active_touch = .None
+                me.push_ev(2, BTN_LEFT_CODE.to_f64(), 0.0, me.px, me.py)
+            }
+        } else if ev.opcode == 2 && p.len() >= 16 { // motion(time, id, x, y)
+            let tid = std.bytes.load_u32_le(p, 4).to_i32()
+            if me.active_touch == .Some(tid) {
+                me.px = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
+                me.py = fixed_to_f64(std.bytes.load_u32_le(p, 12).to_i32())
+                me.push_ev(1, me.px, me.py, 0.0, 0.0)
+            }
+        } else if ev.opcode == 4 { // cancel
+            if me.active_touch.is_some() {
+                me.active_touch = .None
+                me.push_ev(3, 0.0, 0.0, 0.0, 0.0)
+            }
+        }
+        return
+    }
+    if ev.obj_id == me.rel_id && ev.opcode == 0 && p.len() >= 16 { // relative_motion(hi, lo, dx, dy, ...)
+        let dx = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
+        let dy = fixed_to_f64(std.bytes.load_u32_le(p, 12).to_i32())
+        me.push_ev(4, dx, dy, 0.0, 0.0)
+        return
+    }
+    if ev.obj_id == me.frame0.buf_id && me.frame0.buf_id != 0 && ev.opcode == 0 {
+        me.frame0.busy = false
+        return
+    }
+    if ev.obj_id == me.frame1.buf_id && me.frame1.buf_id != 0 && ev.opcode == 0 {
+        me.frame1.busy = false
+        return
+    }
+}
+
+priv fn WlHost.roundtrip(mut me: WlHost) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let cb = me.conn.alloc_id()
+    if !me.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_SYNC, cb) { return false }
+    if !me.conn.flush() { return false }
+    loop {
+        if !me.conn.read_nonblocking() { return false }
+        let done = false
+        loop {
+            match me.conn.pop_event() {
+                .None => break
+                .Some(ev) => {
+                    if ev.obj_id == cb && ev.opcode == 0 {
+                        done = true
+                    } else {
+                        me.dispatch_event(ev)
+                    }
+                }
+            }
+        }
+        if !me.conn.flush() { return false }
+        if done { return true }
+        if me.conn.wait_readable(2000) <= 0 { return false }
+    }
+}
+
+pub fn WlHost.init_with_conn_anchored(
+    move conn: WlConn,
+    w: i32,
+    h: i32,
+    anchor: u32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
+    always_on_top: bool,
+    ns: str,
+    click_through: bool,
+) -> Option<WlHost> needs { osk.platform.Native, std.Unsafe } {
+    let host = WlHost {
+        conn,
+        reg_id: 0, comp_id: 0, shm_id: 0, seat_id: 0,
+        layer_shell_id: 0, layer_shell_ver: 0,
+        frac_mgr_id: 0, viewporter_id: 0, rel_mgr_id: 0,
+        surface_id: 0, layer_id: 0, frac_id: 0, viewport_id: 0,
+        pointer_id: 0, touch_id: 0, rel_id: 0,
+        frame0: ShmFrame.empty(), frame1: ShmFrame.empty(), active_frame: -1,
+        frame_callback: 0, frame_pending: false,
+        width: w, height: h, pos_x: margin_left, pos_y: margin_top, scale_120: 120,
+        px: 0.0, py: 0.0, active_touch: .None,
+        configured: false, closed: false,
+        events: Vec.with_capacity<HostEvent>(64), ev_cursor: 0,
+    }
+    host.reg_id = host.conn.alloc_id()
+    let _ = host.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, host.reg_id)
+    if !host.roundtrip() { host.destroy(); return .None }
+    if !host.roundtrip() { host.destroy(); return .None }
+
+    if host.comp_id == 0 || host.shm_id == 0 || host.layer_shell_id == 0 {
+        host.destroy()
+        return .None
+    }
+    if !click_through && host.pointer_id != 0 && host.rel_mgr_id != 0 && host.rel_id == 0 {
+        host.rel_id = host.conn.alloc_id()
+        let _ = host.conn.send_u32x2(host.rel_mgr_id, ZWP_REL_PTR_MGR_GET, host.rel_id, host.pointer_id)
+    }
+
+    // Create wl_surface & zwlr_layer_surface_v1
+    host.surface_id = host.conn.alloc_id()
+    let _ = host.conn.send_u32(host.comp_id, WL_COMPOSITOR_CREATE_SURFACE, host.surface_id)
+
+    if click_through {
+        let empty_region = host.conn.alloc_id()
+        let _ = host.conn.send_u32(host.comp_id, WL_COMPOSITOR_CREATE_REGION, empty_region)
+        let _ = host.conn.send_u32(host.surface_id, WL_SURFACE_SET_INPUT_REGION, empty_region)
+        let _ = host.conn.send_empty(empty_region, WL_REGION_DESTROY)
+    }
+
+    host.layer_id = host.conn.alloc_id()
+    let lb = std.bytes.Bytes.with_capacity(32)
+    lb.push_u32_le(host.layer_id)
+    lb.push_u32_le(host.surface_id)
+    lb.push_u32_le(0) // NULL output
+    lb.push_u32_le(if always_on_top { LAYER_OVERLAY } else { LAYER_TOP })
+    push_wl_str(mut lb, ns)
+    let _ = host.conn.send_msg(host.layer_shell_id, ZWLR_LAYER_SHELL_GET_LAYER_SURFACE, lb.view_of(), .None)
+
+    let _ = host.conn.send_u32(host.layer_id, ZWLR_LAYER_SURFACE_SET_ANCHOR, anchor)
+    let _ = host.conn.send_u32(host.layer_id, ZWLR_LAYER_SURFACE_SET_EXCLUSIVE_ZONE, 0xFFFFFFFFu32) // -1
+    let _ = host.conn.send_u32(host.layer_id, ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, 0)
+    let _ = host.conn.send_u32x2(host.layer_id, ZWLR_LAYER_SURFACE_SET_SIZE, w.to_u32(), h.to_u32())
+    let _ = host.conn.send_u32x4(
+        host.layer_id,
+        ZWLR_LAYER_SURFACE_SET_MARGIN,
+        margin_top.to_u32(),
+        margin_right.to_u32(),
+        margin_bottom.to_u32(),
+        margin_left.to_u32(),
+    )
+
+    if host.frac_mgr_id != 0 && host.viewporter_id != 0 {
+        host.frac_id = host.conn.alloc_id()
+        let _ = host.conn.send_u32x2(host.frac_mgr_id, WP_FRACTIONAL_SCALE_MGR_GET, host.frac_id, host.surface_id)
+        host.viewport_id = host.conn.alloc_id()
+        let _ = host.conn.send_u32x2(host.viewporter_id, WP_VIEWPORTER_GET, host.viewport_id, host.surface_id)
+    }
+
+    let _ = host.conn.send_empty(host.surface_id, WL_SURFACE_COMMIT)
+    if !host.roundtrip() { host.destroy(); return .None }
+    .Some(host)
+}
+
+pub fn WlHost.init_with_conn(move conn: WlConn, w: i32, h: i32, pos_x: i32, pos_y: i32, always_on_top: bool) -> Option<WlHost> needs { osk.platform.Native, std.Unsafe } {
+    WlHost.init_with_conn_anchored(move conn, w, h, ANCHOR_TOP_LEFT, pos_y, 0, 0, pos_x, always_on_top, "kura", false)
+}
+
+pub fn WlHost.init(w: i32, h: i32, pos_x: i32, pos_y: i32, always_on_top: bool) -> Option<WlHost> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let conn = match WlConn.connect() { .Some(c) => c, .None => return .None }
+    WlHost.init_with_conn(move conn, w, h, pos_x, pos_y, always_on_top)
+}
+
+pub fn WlHost.init_anchored(
+    w: i32,
+    h: i32,
+    anchor: u32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
+    always_on_top: bool,
+    ns: str,
+    click_through: bool,
+) -> Option<WlHost> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let conn = match WlConn.connect() { .Some(c) => c, .None => return .None }
+    WlHost.init_with_conn_anchored(move conn, w, h, anchor, margin_top, margin_right, margin_bottom, margin_left, always_on_top, ns, click_through)
+}
+
+pub fn WlHost.set_geometry(mut me: WlHost, pos_x: i32, pos_y: i32, w: i32, h: i32) needs { osk.platform.Native, std.Unsafe } {
+    if me.layer_id == 0 || me.surface_id == 0 { return }
+    let size_changed = w != me.width || h != me.height
+    me.pos_x = pos_x; me.pos_y = pos_y
+    me.width = w; me.height = h
+    let _ = me.conn.send_u32x4(me.layer_id, ZWLR_LAYER_SURFACE_SET_MARGIN, pos_y.to_u32(), 0, 0, pos_x.to_u32())
+    if size_changed {
+        let _ = me.conn.send_u32x2(me.layer_id, ZWLR_LAYER_SURFACE_SET_SIZE, w.to_u32(), h.to_u32())
+    }
+    let _ = me.conn.send_empty(me.surface_id, WL_SURFACE_COMMIT)
+    let _ = me.conn.flush()
+}
+
+pub fn WlHost.set_layer(mut me: WlHost, always_on_top: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.layer_id == 0 || me.surface_id == 0 { return }
+    if me.layer_shell_ver >= 2 {
+        let _ = me.conn.send_u32(me.layer_id, ZWLR_LAYER_SURFACE_SET_LAYER, if always_on_top { LAYER_OVERLAY } else { LAYER_TOP })
+        let _ = me.conn.send_empty(me.surface_id, WL_SURFACE_COMMIT)
+        let _ = me.conn.flush()
+    }
+}
+
+pub fn WlHost.begin_frame(mut me: WlHost) -> Option<osk.gfx.Canvas> needs { osk.platform.Native, std.Unsafe } {
+    if me.surface_id == 0 || !me.configured { return .None }
+    // Keep redraw_needed set until wl_buffer.release frees a buffer.
+    if me.frame0.busy && me.frame1.busy { return .None }
+    let idx: i32 = if !me.frame0.busy { 0 } else { 1 }
+    let scale_120 = if me.viewport_id != 0 { me.scale_120 } else { 120 }
+    let scale = scale_120.to_f64() / 120.0
+    let bw_r = (me.width.to_f64() * scale).round().to_i32()
+    let bh_r = (me.height.to_f64() * scale).round().to_i32()
+    let bw = if bw_r < 1 { 1i32 } else { bw_r }
+    let bh = if bh_r < 1 { 1i32 } else { bh_r }
+    if idx == 0 {
+        if !me.frame0.ensure(mut me.conn, me.shm_id, bw, bh) { return .None }
+        me.active_frame = 0
+        return .Some(osk.gfx.Canvas.attach_borrowed(me.frame0.cs, me.frame0.cr, bw, bh, me.frame0.stride, scale))
+    }
+    if !me.frame1.ensure(mut me.conn, me.shm_id, bw, bh) { return .None }
+    me.active_frame = 1
+    .Some(osk.gfx.Canvas.attach_borrowed(me.frame1.cs, me.frame1.cr, bw, bh, me.frame1.stride, scale))
+}
+
+priv fn WlHost.request_frame(mut me: WlHost) needs { osk.platform.Native, std.Unsafe } {
+    if me.frame_pending { return }
+    if me.frame_callback == 0 { me.frame_callback = me.conn.alloc_id() }
+    me.frame_pending = me.conn.send_u32(me.surface_id, WL_SURFACE_FRAME, me.frame_callback)
+}
+
+pub fn WlHost.end_frame(mut me: WlHost, animating: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.surface_id == 0 || me.active_frame < 0 { return }
+    let cs: u64 = 0
+    let buf_id: u32 = 0
+    let fw: i32 = 0
+    let fh: i32 = 0
+    if me.active_frame == 0 {
+        cs = me.frame0.cs; buf_id = me.frame0.buf_id; fw = me.frame0.w; fh = me.frame0.h
+        me.frame0.busy = true
+    } else {
+        cs = me.frame1.cs; buf_id = me.frame1.buf_id; fw = me.frame1.w; fh = me.frame1.h
+        me.frame1.busy = true
+    }
+    if std.os.target() is .Linux {
+        osk.platform.Native.cairo_surface_flush(cs)
+    }
+    let _ = me.conn.send_u32x3(me.surface_id, WL_SURFACE_ATTACH, buf_id, 0, 0)
+    if me.viewport_id != 0 {
+        let _ = me.conn.send_u32x2(me.viewport_id, WP_VIEWPORT_SET_DESTINATION, me.width.to_u32(), me.height.to_u32())
+    }
+    if animating { me.request_frame() }
+    let _ = me.conn.send_u32x4(me.surface_id, WL_SURFACE_DAMAGE_BUFFER, 0, 0, fw.to_u32(), fh.to_u32())
+    let _ = me.conn.send_empty(me.surface_id, WL_SURFACE_COMMIT)
+    let _ = me.conn.flush()
+    me.active_frame = -1
+}
+
+pub fn WlHost.dispatch_pending(mut me: WlHost) needs { osk.platform.Native, std.Unsafe } {
+    loop {
+        match me.conn.pop_event() {
+            .None => break
+            .Some(ev) => me.dispatch_event(ev)
+        }
+    }
+    let _ = me.conn.flush()
+}
+
+// Polls display fd plus up to two extra fds (vk_fd, ime_fd).
+// Returns (wl_ok, vk_ready, ime_ready).
+pub fn WlHost.poll(mut me: WlHost, timeout_ms: i32, vk_fd: i32, ime_fd: i32) -> (bool, bool, bool) needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return (false, false, false) }
+    if me.conn.dead || me.closed { return (false, false, false) }
+    me.dispatch_pending()
+    if me.ev_cursor < me.events.len() { return (true, false, false) }
+    if !me.conn.flush() { return (false, false, false) }
+
+    let pf = osk.platform.PollFds3 {
+        p0: osk.platform.PollFd { fd: me.conn.fd, events: POLLIN, revents: 0 },
+        p1: osk.platform.PollFd { fd: vk_fd, events: if vk_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+        p2: osk.platform.PollFd { fd: ime_fd, events: if ime_fd >= 0 { POLLIN } else { 0 }, revents: 0 },
+    }
+    let rc = osk.platform.Native.poll3(mut pf, 3, timeout_ms)
+    if rc < 0 { return (true, false, false) }
+    if (pf.p0.revents & POLLIN) != 0 {
+        if !me.conn.read_nonblocking() { return (false, false, false) }
+        me.dispatch_pending()
+    }
+    if (pf.p0.revents & 24) != 0 { // POLLERR(8) | POLLHUP(16)
+        return (false, false, false)
+    }
+    let vk_r = vk_fd >= 0 && (pf.p1.revents & POLLIN) != 0
+    let ime_r = ime_fd >= 0 && (pf.p2.revents & (POLLIN | 24)) != 0
+    (!me.closed && !me.conn.dead, vk_r, ime_r)
+}
+
+pub fn WlHost.destroy(mut me: WlHost) needs { osk.platform.Native, std.Unsafe } {
+    me.frame0.destroy(mut me.conn)
+    me.frame1.destroy(mut me.conn)
+    if me.rel_id != 0 { let _ = me.conn.send_empty(me.rel_id, ZWP_REL_PTR_DESTROY); me.rel_id = 0 }
+    if me.pointer_id != 0 { let _ = me.conn.send_empty(me.pointer_id, WL_POINTER_RELEASE); me.pointer_id = 0 }
+    if me.touch_id != 0 { let _ = me.conn.send_empty(me.touch_id, WL_TOUCH_RELEASE); me.touch_id = 0 }
+    if me.frac_id != 0 { let _ = me.conn.send_empty(me.frac_id, WP_FRACTIONAL_SCALE_DESTROY); me.frac_id = 0 }
+    if me.viewport_id != 0 { let _ = me.conn.send_empty(me.viewport_id, WP_VIEWPORT_DESTROY); me.viewport_id = 0 }
+    if me.layer_id != 0 { let _ = me.conn.send_empty(me.layer_id, ZWLR_LAYER_SURFACE_DESTROY); me.layer_id = 0 }
+    if me.surface_id != 0 { let _ = me.conn.send_empty(me.surface_id, WL_SURFACE_DESTROY); me.surface_id = 0 }
+    let _ = me.conn.flush()
+    me.conn.close()
+    me.configured = false
+    me.closed = true
+}
+
+// =========================================================================
+// Pure-Blood Wayland Virtual Keyboard (zwp_virtual_keyboard_v1)
+// =========================================================================
+
+priv fn vk_mod_bit_for(code: u16) -> u32 {
+    if code == 42 || code == 54 { return 1u32 << 0 }       // Shift
+    if code == 58 { return 1u32 << 1 }                     // CapsLock
+    if code == 29 || code == 97 { return 1u32 << 2 }       // Ctrl
+    if code == 56 || code == 100 { return 1u32 << 3 }      // Alt
+    if code == 125 || code == 126 { return 1u32 << 6 }     // Super/Meta
+    0
+}
+
+pub struct WlVirtualKeyboard {
+    pub conn: WlConn
+    pub reg_id: u32
+    pub seat_id: u32
+    pub mgr_id: u32
+    pub vk_id: u32
+    pub ts: u32
+    pub mods: u32
+    pub pressed: [u16; 64]
+    pub n_pressed: u64
+}
+
+priv fn WlVirtualKeyboard.recompute_mods(me: WlVirtualKeyboard) -> u32 {
+    let m: u32 = 0
+    for i in 0..me.n_pressed { m = m | vk_mod_bit_for(me.pressed[i]) }
+    m
+}
+
+priv fn WlVirtualKeyboard.record_press(mut me: WlVirtualKeyboard, code: u16) {
+    for i in 0..me.n_pressed { if me.pressed[i] == code { return } }
+    if me.n_pressed < 64 {
+        me.pressed[me.n_pressed] = code
+        me.n_pressed += 1
+    }
+}
+
+priv fn WlVirtualKeyboard.record_release(mut me: WlVirtualKeyboard, code: u16) {
+    for i in 0..me.n_pressed {
+        if me.pressed[i] == code {
+            me.n_pressed -= 1
+            me.pressed[i] = me.pressed[me.n_pressed]
+            return
+        }
+    }
+}
+
+priv fn build_xkb_keymap_bytes() -> Option<Vec<u8>> needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return .None }
+    let ctx = osk.platform.Native.xkb_context_new(0)
+    if ctx == 0 { return .None }
+    defer { osk.platform.Native.xkb_context_unref(ctx) }
+    let km = osk.platform.Native.xkb_keymap_new_from_names(ctx, 0, 0)
+    if km == 0 { return .None }
+    defer { osk.platform.Native.xkb_keymap_unref(km) }
+    let ser = osk.platform.Native.xkb_keymap_get_as_string(km, 1) // XKB_KEYMAP_FORMAT_TEXT_V1
+    if ser.is_null() { return .None }
+    defer { osk.platform.Native.c_free(ser.raw()) }
+    let slen = osk.platform.Native.c_strlen(ser)
+    let out = Vec.with_capacity<u8>(slen + 1)
+    for i in 0..slen { out.push(ser.read_at(i)) }
+    out.push(0)
+    .Some(out)
+}
+
+priv fn WlVirtualKeyboard.send_keymap(mut me: WlVirtualKeyboard) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Linux) { return false }
+    let km = match build_xkb_keymap_bytes() { .Some(v) => v, .None => return false }
+    let fd = osk.platform.Native.memfd_create(c"osk-keymap", MFD_CLOEXEC)
+    if fd < 0 { return false }
+    defer { let _ = osk.platform.Native.close_fd(fd) }
+    let sz = km.len()
+    if osk.platform.Native.ftruncate(fd, sz.to_i64()) < 0 { return false }
+    let written: u64 = 0
+    while written < sz {
+        let w = osk.platform.Native.write_fd(fd, km.view_of()[written..sz])
+        if w <= 0 { return false }
+        written += w.to_u64()
+    }
+    let _ = osk.platform.Native.lseek(fd, 0, 0)
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u32_le(1) // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+    b.push_u32_le(sz.to_u32())
+    me.conn.send_msg(me.vk_id, ZWP_VK_KEYMAP, b.view_of(), .Some(fd))
+}
+
+pub fn WlVirtualKeyboard.none() -> WlVirtualKeyboard {
+    WlVirtualKeyboard {
+        conn: WlConn.from_fd(-1), reg_id: 0, seat_id: 0, mgr_id: 0, vk_id: 0,
+        ts: 1000, mods: 0, pressed: [0u16; 64], n_pressed: 0,
+    }
+}
+
+pub fn WlVirtualKeyboard.init_with_conn(move conn: WlConn) -> Option<WlVirtualKeyboard> needs { osk.platform.Native, std.Unsafe } {
+    let vk = WlVirtualKeyboard {
+        conn, reg_id: 0, seat_id: 0, mgr_id: 0, vk_id: 0,
+        ts: 1000, mods: 0, pressed: [0u16; 64], n_pressed: 0,
+    }
+    vk.reg_id = vk.conn.alloc_id()
+    let _ = vk.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, vk.reg_id)
+    let cb = vk.conn.alloc_id()
+    let _ = vk.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_SYNC, cb)
+    if !vk.conn.flush() { vk.destroy(); return .None }
+
+    let synced = false
+    while !synced {
+        if vk.conn.wait_readable(2000) <= 0 { vk.destroy(); return .None }
+        if !vk.conn.read_nonblocking() { vk.destroy(); return .None }
+        loop {
+            match vk.conn.pop_event() {
+                .None => break
+                .Some(ev) => {
+                    if ev.obj_id == cb && ev.opcode == 0 {
+                        synced = true
+                    } else if ev.obj_id == vk.reg_id && ev.opcode == 0 && ev.payload.len() >= 8 {
+                        let p = ev.payload.view_of()
+                        let name = std.bytes.load_u32_le(p, 0)
+                        let off: u64 = 4
+                        if read_wl_str(p, mut off) is .Some(iface) {
+                            if iface == "wl_seat" && vk.seat_id == 0 {
+                                vk.seat_id = vk.conn.bind_global(vk.reg_id, name, iface, 1)
+                            } else if iface == "zwp_virtual_keyboard_manager_v1" && vk.mgr_id == 0 {
+                                vk.mgr_id = vk.conn.bind_global(vk.reg_id, name, iface, 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if vk.seat_id == 0 || vk.mgr_id == 0 {
+        vk.destroy()
+        return .None
+    }
+    vk.vk_id = vk.conn.alloc_id()
+    let _ = vk.conn.send_u32x2(vk.mgr_id, ZWP_VK_MGR_CREATE, vk.seat_id, vk.vk_id)
+    if !vk.send_keymap() || !vk.conn.flush() {
+        vk.destroy()
+        return .None
+    }
+    .Some(vk)
+}
+
+pub fn WlVirtualKeyboard.init() -> Option<WlVirtualKeyboard> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let conn = match WlConn.connect() { .Some(c) => c, .None => return .None }
+    WlVirtualKeyboard.init_with_conn(move conn)
+}
+
+pub fn WlVirtualKeyboard.press(mut me: WlVirtualKeyboard, code: u16) needs { osk.platform.Native, std.Unsafe } {
+    if me.vk_id == 0 { return }
+    me.ts += 100
+    let _ = me.conn.send_u32x3(me.vk_id, ZWP_VK_KEY, me.ts, code.to_u32(), 1)
+    me.record_press(code)
+    let bit = vk_mod_bit_for(code)
+    if bit != 0 {
+        me.mods = me.mods | bit
+        let _ = me.conn.send_u32x4(me.vk_id, ZWP_VK_MODIFIERS, me.mods, 0, 0, 0)
+    }
+    let _ = me.conn.flush()
+}
+
+pub fn WlVirtualKeyboard.release(mut me: WlVirtualKeyboard, code: u16) needs { osk.platform.Native, std.Unsafe } {
+    if me.vk_id == 0 { return }
+    me.ts += 100
+    let _ = me.conn.send_u32x3(me.vk_id, ZWP_VK_KEY, me.ts, code.to_u32(), 0)
+    me.record_release(code)
+    if vk_mod_bit_for(code) != 0 {
+        me.mods = me.recompute_mods()
+        let _ = me.conn.send_u32x4(me.vk_id, ZWP_VK_MODIFIERS, me.mods, 0, 0, 0)
+    }
+    let _ = me.conn.flush()
+}
+
+pub fn WlVirtualKeyboard.pump(mut me: WlVirtualKeyboard) needs { osk.platform.Native, std.Unsafe } {
+    if me.conn.fd < 0 || me.conn.dead { return }
+    if me.conn.read_nonblocking() {
+        loop {
+            if me.conn.pop_event() is .None { break }
+        }
+    }
+}
+
+pub fn WlVirtualKeyboard.destroy(mut me: WlVirtualKeyboard) needs { osk.platform.Native, std.Unsafe } {
+    if me.vk_id != 0 {
+        for i in 0..me.n_pressed {
+            me.ts += 100
+            let _ = me.conn.send_u32x3(me.vk_id, ZWP_VK_KEY, me.ts, me.pressed[i].to_u32(), 0)
+        }
+        me.n_pressed = 0
+        if me.mods != 0 {
+            me.mods = 0
+            let _ = me.conn.send_u32x4(me.vk_id, ZWP_VK_MODIFIERS, 0, 0, 0, 0)
+        }
+        let _ = me.conn.send_empty(me.vk_id, ZWP_VK_DESTROY)
+        let _ = me.conn.flush()
+        me.vk_id = 0
+    }
+    me.conn.close()
+}
+
+// =========================================================================
+// Pure-Blood Wayland Input Method v2 (zwp_input_method_v2, 0 threads)
+// =========================================================================
+
+pub struct WlIme {
+    pub conn: WlConn
+    pub reg_id: u32
+    pub seat_id: u32
+    pub mgr_id: u32
+    pub im_id: u32
+    pub unavailable: bool
+    pub active: bool
+    pub focus_epoch: u64
+    pub prefix: Option<str>
+    pub pending_active: bool
+    pub serial: u32
+    // Double-buffered pending state committed on `done`
+    pub has_text: bool
+    pub text: str
+    pub cursor: u32
+    pub anchor: u32
+    pub has_ct: bool
+    pub hint: u32
+    pub purpose: u32
+    pub changed: bool
+    pub queue: Vec<osk.ime.PollEvent>
+}
+
+priv fn WlIme.reset_pending(mut me: WlIme) {
+    me.focus_epoch += 1
+    me.prefix = .None
+    me.has_text = false
+    me.text = ""
+    me.cursor = 0
+    me.anchor = 0
+    me.has_ct = false
+    me.hint = 0
+    me.purpose = 0
+    me.changed = true
+}
+
+priv fn WlIme.dispatch_event(mut me: WlIme, ev: WireEvent) needs { osk.platform.Native, std.Unsafe } {
+    let p = ev.payload.view_of()
+    if ev.obj_id == WL_DISPLAY_ID && ev.opcode == 0 {
+        me.unavailable = true
+        me.queue.push(.Unavailable)
+        return
+    }
+    if ev.obj_id == me.reg_id && ev.opcode == 0 && p.len() >= 8 {
+        let name = std.bytes.load_u32_le(p, 0)
+        let off: u64 = 4
+        if read_wl_str(p, mut off) is .Some(iface) {
+            if off + 4 <= p.len() {
+                let ver = std.bytes.load_u32_le(p, off)
+                if iface == "wl_seat" && me.seat_id == 0 {
+                    let v = if ver < 5 { ver } else { 5 }
+                    me.seat_id = me.conn.bind_global(me.reg_id, name, iface, v)
+                } else if iface == "zwp_input_method_manager_v2" && me.mgr_id == 0 {
+                    me.mgr_id = me.conn.bind_global(me.reg_id, name, iface, 1)
+                }
+            }
+        }
+        return
+    }
+    if ev.obj_id == me.im_id && me.im_id != 0 {
+        if ev.opcode == 0 { // activate
+            me.pending_active = true
+            me.reset_pending()
+        } else if ev.opcode == 1 { // deactivate
+            me.pending_active = false
+            me.reset_pending()
+        } else if ev.opcode == 2 { // surrounding_text(text, cursor, anchor)
+            let off: u64 = 0
+            if read_wl_str(p, mut off) is .Some(s) {
+                if off + 8 <= p.len() {
+                    me.text = s
+                    me.has_text = true
+                    me.cursor = std.bytes.load_u32_le(p, off)
+                    me.anchor = std.bytes.load_u32_le(p, off + 4)
+                }
+            }
+        } else if ev.opcode == 4 && p.len() >= 8 { // content_type(hint, purpose)
+            me.has_ct = true
+            me.hint = std.bytes.load_u32_le(p, 0)
+            me.purpose = std.bytes.load_u32_le(p, 4)
+        } else if ev.opcode == 5 { // done
+            me.active = me.pending_active
+            me.serial += 1
+            let priv_ct = osk.ime.is_private_content_type(me.has_ct, me.hint, me.purpose)
+            let before: Option<str> = .None
+            let selection = false
+            if me.has_text && !priv_ct {
+                let parsed = osk.ime.parse_surrounding(me.text, me.cursor, me.anchor, priv_ct)
+                before = parsed.0
+                selection = parsed.1
+            }
+            if me.has_text || me.changed {
+                me.prefix = match before { .Some(b) => .Some(b.clone()), .None => .None }
+            }
+            me.queue.push(.Update {
+                update: osk.ime.FieldUpdate {
+                    before,
+                    private: priv_ct || selection,
+                    changed: me.changed,
+                },
+            })
+            me.text = ""
+            me.has_text = false
+            me.changed = false
+        } else if ev.opcode == 6 { // unavailable
+            me.active = false
+            me.pending_active = false
+            me.unavailable = true
+            let _ = me.conn.send_empty(me.im_id, ZWP_IM_DESTROY)
+            let _ = me.conn.flush()
+            me.im_id = 0
+            me.queue.push(.Unavailable)
+        }
+    }
+}
+
+priv fn WlIme.roundtrip(mut me: WlIme) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let cb = me.conn.alloc_id()
+    if !me.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_SYNC, cb) { return false }
+    if !me.conn.flush() { return false }
+    loop {
+        if !me.conn.read_nonblocking() { return false }
+        let done = false
+        loop {
+            match me.conn.pop_event() {
+                .None => break
+                .Some(ev) => {
+                    if ev.obj_id == cb && ev.opcode == 0 {
+                        done = true
+                    } else {
+                        me.dispatch_event(ev)
+                    }
+                }
+            }
+        }
+        if !me.conn.flush() { return false }
+        if done { return true }
+        if me.conn.wait_readable(2000) <= 0 { return false }
+    }
+}
+
+pub fn WlIme.none() -> WlIme {
+    WlIme {
+        conn: WlConn.from_fd(-1), reg_id: 0, seat_id: 0, mgr_id: 0, im_id: 0,
+        unavailable: true, active: false, pending_active: false, serial: 0, focus_epoch: 0, prefix: .None,
+        has_text: false, text: "", cursor: 0, anchor: 0,
+        has_ct: false, hint: 0, purpose: 0, changed: false, queue: Vec.new(),
+    }
+}
+
+pub fn WlIme.start_with_conn(move conn: WlConn) -> Result<WlIme, str> needs { osk.platform.Native, std.Unsafe } {
+    let im = WlIme {
+        conn, reg_id: 0, seat_id: 0, mgr_id: 0, im_id: 0,
+        unavailable: false, active: false, pending_active: false, serial: 0, focus_epoch: 0, prefix: .None,
+        has_text: false, text: "", cursor: 0, anchor: 0,
+        has_ct: false, hint: 0, purpose: 0, changed: false,
+        queue: Vec.new(),
+    }
+    im.reg_id = im.conn.alloc_id()
+    let _ = im.conn.send_u32(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, im.reg_id)
+    if !im.roundtrip() {
+        im.destroy()
+        return .Err("Wayland connect failed for input method")
+    }
+    if im.seat_id == 0 || im.mgr_id == 0 {
+        im.destroy()
+        return .Err("compositor does not expose zwp_input_method_manager_v2")
+    }
+    im.im_id = im.conn.alloc_id()
+    let _ = im.conn.send_u32x2(im.mgr_id, ZWP_IM_MGR_GET, im.seat_id, im.im_id)
+    if !im.roundtrip() || im.unavailable {
+        im.destroy()
+        return .Err("another input method already owns the seat")
+    }
+    // Second roundtrip lets the compositor deliver initial activate/content_type/done
+    // for the currently focused field before Delivery.begin() snapshots focus_epoch.
+    if !im.roundtrip() || im.unavailable {
+        im.destroy()
+        return .Err("another input method already owns the seat")
+    }
+    .Ok(im)
+}
+
+pub fn WlIme.start() -> Result<WlIme, str> needs { std.sys.Env, std.os.Libc, osk.platform.Native, std.Unsafe } {
+    let conn = match WlConn.connect() {
+        .Some(c) => c
+        .None => return .Err("Wayland connect failed for input method")
+    }
+    WlIme.start_with_conn(move conn)
+}
+
+pub fn WlIme.pump(mut me: WlIme) -> Vec<osk.ime.PollEvent> needs { osk.platform.Native, std.Unsafe } {
+    if !me.unavailable && me.conn.fd >= 0 && !me.conn.dead {
+        if !me.conn.read_nonblocking() {
+            me.unavailable = true
+            me.queue.push(.Unavailable)
+        } else {
+            loop {
+                match me.conn.pop_event() {
+                    .None => break
+                    .Some(ev) => me.dispatch_event(ev)
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<osk.ime.PollEvent>(me.queue.len())
+    for item in me.queue {
+        match item {
+            .None => out.push(.None)
+            .Unavailable => out.push(.Unavailable)
+            .Update { update } => {
+                let b: Option<str> = match update.before {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                out.push(.Update {
+                    update: osk.ime.FieldUpdate { before: b, private: update.private, changed: update.changed },
+                })
+            }
+        }
+    }
+    me.queue.clear()
+    out
+}
+
+pub fn WlIme.blocked(me: WlIme) -> bool {
+    me.active && osk.ime.is_dictation_blocked_content_type(me.has_ct, me.hint, me.purpose)
+}
+
+pub fn WlIme.undo_voice(mut me: WlIme, epoch: u64, expected: str, bytes: u64) -> bool needs { osk.platform.Native, std.Unsafe } {
+    let _ = me.pump()
+    if me.unavailable || !me.active || !me.pending_active || me.focus_epoch != epoch || me.blocked() { return false }
+    if bytes == 0 || bytes > expected.len() || me.prefix != .Some(expected.clone()) { return false }
+    if !me.conn.send_u32x2(me.im_id, ZWP_IM_DELETE, bytes.to_u32(), 0) { return false }
+    if !me.conn.send_u32(me.im_id, ZWP_IM_COMMIT, me.serial) { return false }
+    me.conn.flush()
+}
+
+pub fn WlIme.commit_text(mut me: WlIme, text: str) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if me.unavailable || me.im_id == 0 || text.is_empty() { return false }
+    if !me.active || !me.pending_active || me.blocked() || text.len() > 4000 { return false }
+    let b = std.bytes.Bytes.with_capacity(text.len() + 8)
+    push_wl_str(mut b, text)
+    if !me.conn.send_msg(me.im_id, ZWP_IM_COMMIT_STRING, b.view_of(), .None) { return false }
+    if !me.conn.send_u32(me.im_id, ZWP_IM_COMMIT, me.serial) { return false }
+    me.conn.flush()
+}
+
+pub fn WlIme.destroy(mut me: WlIme) needs { osk.platform.Native, std.Unsafe } {
+    if me.im_id != 0 {
+        let _ = me.conn.send_empty(me.im_id, ZWP_IM_DESTROY)
+        let _ = me.conn.flush()
+        me.im_id = 0
+    }
+    me.conn.close()
+}
+
+// =========================================================================
+// Unit tests over real AF_UNIX socket pairs (no compositor needed!)
+// =========================================================================
+
+priv fn send_mock_ev(fd: i32, obj_id: u32, opcode: u16, payload: [u8]) needs { osk.platform.Native, std.Unsafe } {
+    let size = (8 + payload.len()).to_u32()
+    let b = std.bytes.Bytes.with_capacity(size.to_u64())
+    b.push_u32_le(obj_id)
+    b.push_u32_le((size << 16) | opcode.to_u32())
+    b.push_bytes(payload)
+    let _ = send_bytes_with_fd(fd, b.view_of(), .None)
+}
+
+test "wayland scm_rights memfd passing over unix socketpair" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, osk.platform.Native, std.Unsafe } {
+        let pair = std.os.unix_pair_nonblocking()?
+        let fd_a = std.os.into_raw(move pair.0)
+        let fd_b = std.os.into_raw(move pair.1)
+        defer {
+            let _ = osk.platform.Native.close_fd(fd_a)
+            let _ = osk.platform.Native.close_fd(fd_b)
+        }
+
+        // Create a real memfd and write magic bytes into it
+        let mfd = osk.platform.Native.memfd_create(c"test-shm", MFD_CLOEXEC)
+        assert mfd >= 0
+        defer { let _ = osk.platform.Native.close_fd(mfd) }
+        let magic: [u8; 4] = [0x4F, 0x53, 0x4B, 0x21] // "OSK!"
+        assert osk.platform.Native.write_fd(mfd, magic) == 4
+        let _ = osk.platform.Native.lseek(mfd, 0, 0)
+
+        let wire: [u8; 8] = [1, 0, 0, 0, 0, 0, 8, 0]
+        assert send_bytes_with_fd(fd_a, wire, .Some(mfd))
+
+        let rx = Vec.new<u8>()
+        let fds = Vec.new<i32>()
+        let n = recv_bytes_and_fds(fd_b, mut rx, mut fds, true)
+        assert n == 8 && rx.len() == 8 && fds.len() == 1
+        let got_fd = fds[0]
+        assert got_fd >= 0
+        defer { let _ = osk.platform.Native.close_fd(got_fd) }
+        let check = [0u8; 4]
+        assert osk.platform.Native.read_fd(got_fd, mut check) == 4
+        assert check[0] == 0x4F && check[1] == 0x53 && check[2] == 0x4B && check[3] == 0x21
+    }
+}
+
+test "wayland wire codec, touch events, and ime dispatch over mock socket" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, osk.platform.Native, std.Unsafe } {
+        let pair = std.os.unix_pair_nonblocking()?
+        let client_fd = std.os.into_raw(move pair.0)
+        let server_fd = std.os.into_raw(move pair.1)
+        defer { let _ = osk.platform.Native.close_fd(server_fd) }
+
+        // Test WlHost touch down -> motion -> up -> cancel dispatch directly
+        let conn = WlConn.from_fd(client_fd)
+        let host = WlHost {
+            conn, reg_id: 2, comp_id: 3, shm_id: 4, seat_id: 5,
+            layer_shell_id: 6, layer_shell_ver: 4, frac_mgr_id: 0, viewporter_id: 0, rel_mgr_id: 0,
+            surface_id: 7, layer_id: 8, frac_id: 0, viewport_id: 0,
+            pointer_id: 9, touch_id: 10, rel_id: 0,
+            frame0: ShmFrame.empty(), frame1: ShmFrame.empty(), active_frame: -1,
+            frame_callback: 0, frame_pending: false,
+            width: 800, height: 300, pos_x: 0, pos_y: 0, scale_120: 120,
+            px: 0.0, py: 0.0, active_touch: .None, configured: false, closed: false,
+            events: Vec.new(), ev_cursor: 0,
+        }
+        defer { host.destroy() }
+
+        // Server sends layer configure(serial=77, w=820, h=310)
+        let cfg = std.bytes.Bytes.with_capacity(12)
+        cfg.push_u32_le(77); cfg.push_u32_le(820); cfg.push_u32_le(310)
+        send_mock_ev(server_fd, 8, 0, cfg.view_of())
+
+        // Server sends wl_touch.down(serial=1, time=10, surface=7, id=0, x=100.5, y=50.25)
+        let td = std.bytes.Bytes.with_capacity(24)
+        td.push_u32_le(1); td.push_u32_le(10); td.push_u32_le(7); td.push_u32_le(0)
+        td.push_u32_le(100u32 * 256u32 + 128u32)
+        td.push_u32_le(50u32 * 256u32 + 64u32)
+        send_mock_ev(server_fd, 10, 0, td.view_of())
+
+        // Server sends wl_touch.up(serial=2, time=20, id=0)
+        let tu = std.bytes.Bytes.with_capacity(12)
+        tu.push_u32_le(2); tu.push_u32_le(20); tu.push_u32_le(0)
+        send_mock_ev(server_fd, 10, 1, tu.view_of())
+
+        assert host.conn.read_nonblocking()
+        host.dispatch_pending()
+        assert host.configured && host.width == 820 && host.height == 310
+
+        // Expected events: configure(5), motion(1), button press(2), button release(2)
+        let e0 = host.next_event()
+        let e1 = host.next_event()
+        let e2 = host.next_event()
+        let e3 = host.next_event()
+        assert e0 is .Some(ev0) && ev0.kind == 5
+        assert e1 is .Some(ev1) && ev1.kind == 1 && (ev1.a - 100.5).abs() < 0.01 && (ev1.b - 50.25).abs() < 0.01
+        assert e2 is .Some(ev2) && ev2.kind == 2 && ev2.a == 272.0 && ev2.b == 1.0
+        assert e3 is .Some(ev3) && ev3.kind == 2 && ev3.a == 272.0 && ev3.b == 0.0
+
+        // A slow compositor may own both buffers. Never draw into either.
+        host.frame0.busy = true
+        host.frame1.busy = true
+        match host.begin_frame() {
+            .None => {}
+            .Some(g) => { osk.gfx.Canvas.close(move g); assert false }
+        }
+        host.request_frame()
+        let cb = host.frame_callback
+        assert host.frame_pending
+        let deleted = std.bytes.Bytes.with_capacity(4)
+        deleted.push_u32_le(cb)
+        send_mock_ev(server_fd, WL_DISPLAY_ID, 1, deleted.view_of())
+        assert host.conn.read_nonblocking()
+        host.dispatch_pending()
+        assert !host.frame_pending
+        host.request_frame()
+        assert host.frame_callback == cb && host.frame_pending
+
+        // Test WlIme surrounding_text + content_type + done
+        let pair2 = std.os.unix_pair_nonblocking()?
+        let im_c = std.os.into_raw(move pair2.0)
+        let im_s = std.os.into_raw(move pair2.1)
+        defer { let _ = osk.platform.Native.close_fd(im_s) }
+        let im = WlIme {
+            conn: WlConn.from_fd(im_c), reg_id: 2, seat_id: 3, mgr_id: 4, im_id: 5,
+            unavailable: false, active: false, pending_active: false, serial: 0, focus_epoch: 0, prefix: .None,
+            has_text: false, text: "", cursor: 0, anchor: 0,
+            has_ct: false, hint: 0, purpose: 0, changed: false, queue: Vec.new(),
+        }
+        defer { im.destroy() }
+
+        let st = std.bytes.Bytes.with_capacity(32)
+        push_wl_str(mut st, "hello wor")
+        st.push_u32_le(9); st.push_u32_le(9)
+        send_mock_ev(im_s, 5, 2, st.view_of()) // surrounding_text
+        let ct = std.bytes.Bytes.with_capacity(8)
+        ct.push_u32_le(0); ct.push_u32_le(0)
+        send_mock_ev(im_s, 5, 4, ct.view_of()) // content_type NORMAL
+        let empty = std.bytes.Bytes.new()
+        send_mock_ev(im_s, 5, 5, empty.view_of()) // done
+
+        let evs = im.pump()
+        assert evs.len() == 1
+        if evs[0] is .Update { update } {
+            assert update.before == .Some("hello wor") && !update.private
+        } else {
+            assert false
+        }
+
+        // A recording owns one activation. Check the entire UTF-8 insertion
+        // against the compositor's cursor prefix before allowing an undo.
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 4, ct.view_of())
+        send_mock_ev(im_s, 5, 2, st.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        let delivery = osk.voice.Delivery.empty()
+        let backend = osk.backend.Backend.noop()
+        defer { backend.destroy() }
+        assert delivery.begin(mut im)
+        assert delivery.insert(mut im, mut backend, "ld café", 0)
+        assert delivery.inserted == 8
+        assert !im.undo_voice(delivery.epoch, "hello world café", 8)
+        let newer = std.bytes.Bytes.new()
+        push_wl_str(mut newer, "hello world café")
+        newer.push_u32_le(17); newer.push_u32_le(17)
+        send_mock_ev(im_s, 5, 2, newer.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        // A content_type-only update without surrounding_text must preserve prefix for undo
+        send_mock_ev(im_s, 5, 4, ct.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert im.undo_voice(delivery.epoch, "hello world café", 8)
+
+        // Terminal purpose and omitted optional content_type remain allowed for dictation
+        let term = std.bytes.Bytes.new()
+        term.push_u32_le(0); term.push_u32_le(osk.ime.PURPOSE_TERMINAL)
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 4, term.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert delivery.begin(mut im)
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert delivery.begin(mut im)
+
+        send_mock_ev(im_s, 5, 1, empty.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert !delivery.insert(mut im, mut backend, "pending", 0)
+        assert delivery.pending == "pending"
+        let secret = std.bytes.Bytes.new()
+        secret.push_u32_le(0); secret.push_u32_le(osk.ime.PURPOSE_PASSWORD)
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 4, secret.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert !delivery.begin(mut im)
+        assert !im.commit_text("blocked")
+
+        // After any text was delivered (even by fallback), a later activation must not
+        // adopt a new field and receive the remainder of the recording.
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 4, ct.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        let old_epoch = im.focus_epoch
+        let fallback = osk.voice.Delivery {
+            epoch: old_epoch, bound: false, monitored: true, win_fg: 0, win_focus: 0, pending: "",
+            expected: .None, inserted: 0, delivered: true,
+        }
+        send_mock_ev(im_s, 5, 0, empty.view_of())
+        send_mock_ev(im_s, 5, 4, ct.view_of())
+        send_mock_ev(im_s, 5, 5, empty.view_of())
+        assert !fallback.insert(mut im, mut backend, "rest", 0)
+        assert fallback.pending == "rest"
+    }
+}

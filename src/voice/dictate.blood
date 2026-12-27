@@ -753,7 +753,7 @@ pub fn transcribe_with_path(pcm16k: [f32], mp: str) -> Result<str, str> needs { 
     transcribe_with_path_opts(pcm16k, mp, true)
 }
 
-pub fn transcribe(pcm16k: [f32]) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+pub fn transcribe(pcm16k: [f32]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     transcribe_with_path_opts(pcm16k, model_path(), true)
 }
 

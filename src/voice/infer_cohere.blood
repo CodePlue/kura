@@ -821,6 +821,256 @@ priv fn prefer_hint(paths: view Vec<Vec<u64>>, prev: [u64], logits: [f32], winne
     choice
 }
 
+priv struct TokWord {
+    pub norm: str
+    pub full_end: u64
+}
+
+priv fn is_word_scalar(cp: u32) -> bool {
+    if cp < 128 {
+        return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')
+    }
+    cp != 0x00A0 && cp != 0x2581 && !(cp >= 0x2000 && cp <= 0x206F)
+}
+
+priv fn piece_has_word_char(s: str) -> bool {
+    for c in s.chars() {
+        let cp: u32 = c
+        if is_word_scalar(cp) { return true }
+    }
+    false
+}
+
+priv fn is_terminal_punct_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp != '.' && cp != '?' && cp != '!' && cp != 0x2026 { return false }
+    }
+    true
+}
+
+priv fn is_pure_digits(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0 { return false }
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_digit_continuation_tok(tokens: view Vec<str>, tid: u64) -> bool {
+    if tid >= tokens.len() { return false }
+    let piece = tokens[tid]
+    if piece.is_empty() || piece.starts_with("\u{2581}") { return false }
+    is_pure_digits(piece)
+}
+
+priv fn normalize_word_buf(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let s: u64 = 0
+    while s < n {
+        let dec = std.text.decode_char(raw, s)
+        let cp: u32 = dec.c
+        if is_word_scalar(cp) { break }
+        s += dec.len
+    }
+    let e = n
+    while e > s {
+        let p = e - 1
+        while p > s && !raw.is_char_boundary(p) { p -= 1 }
+        let dec = std.text.decode_char(raw, p)
+        let cp: u32 = dec.c
+        if is_word_scalar(cp) { break }
+        e = p
+    }
+    if s >= e { return "" }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e {
+        let b = bs[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn flush_tok_word(mut words: Vec<TokWord>, cur_raw: str, cur_end: u64) {
+    let norm = normalize_word_buf(cur_raw)
+    if !norm.is_empty() {
+        words.push(TokWord { norm, full_end: cur_end })
+    }
+}
+
+priv fn extract_tail_words(tokens: view Vec<str>, seq: [u64]) -> Vec<TokWord> {
+    let words = Vec.new<TokWord>()
+    let scan_start: u64 = if seq.len() > 96 { seq.len() - 96 } else { 0 }
+    if scan_start > 0 {
+        while scan_start < seq.len() && !token_begins_new_word(tokens, seq[scan_start]) {
+            scan_start += 1
+        }
+    }
+    let cur_raw = ""
+    let cur_end: u64 = 0
+    let has_cur = false
+    for ti in scan_start..seq.len() {
+        let tid = seq[ti]
+        if tid >= tokens.len() { continue }
+        let piece = tokens[tid]
+        if piece.len() >= 4 && piece.starts_with("<|") && piece.ends_with("|>") { continue }
+        let starts_sp = piece.starts_with("\u{2581}")
+        let body = if starts_sp { piece[3..].clone() } else { piece.clone() }
+        if !piece_has_word_char(body) {
+            if has_cur {
+                flush_tok_word(mut words, cur_raw, cur_end)
+                cur_raw = ""
+                has_cur = false
+            }
+            if words.len() > 0 && is_terminal_punct_str(body) {
+                let li = words.len() - 1
+                if words[li].full_end == ti {
+                    words[li].full_end = ti + 1
+                }
+            }
+            continue
+        }
+        if starts_sp && has_cur {
+            flush_tok_word(mut words, cur_raw, cur_end)
+            cur_raw = ""
+            has_cur = false
+        }
+        cur_raw.push(body)
+        cur_end = ti + 1
+        has_cur = true
+    }
+    if has_cur {
+        flush_tok_word(mut words, cur_raw, cur_end)
+    }
+    words
+}
+
+priv fn detect_word_repetition(tokens: view Vec<str>, seq: [u64]) -> Option<u64> {
+    let words = extract_tail_words(tokens, seq)
+    let nw = words.len()
+    if nw < 4 { return .None }
+    let max_p: u64 = if nw / 3 < 12 { nw / 3 } else { 12 }
+    for p in 1..(max_p + 1) {
+        let need: u64 = if p == 1 {
+            if is_pure_digits(words[nw - 1].norm) { 6u64 } else { 4u64 }
+        } else {
+            3u64
+        }
+        if nw < p * need { continue }
+        let unit_start = nw - p
+        let ok = true
+        for rep in 1..need {
+            let base = nw - (rep + 1) * p
+            for j in 0..p {
+                if words[base + j].norm != words[unit_start + j].norm {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok {
+            let first = nw - need * p
+            while first >= p {
+                let prev_ok = true
+                for j in 0..p {
+                    if words[first - p + j].norm != words[unit_start + j].norm {
+                        prev_ok = false
+                        break
+                    }
+                }
+                if !prev_ok { break }
+                first -= p
+            }
+            return .Some(words[first + p - 1].full_end)
+        }
+    }
+    .None
+}
+
+priv fn normalized_span_text(tokens: view Vec<str>, seq: [u64], start: u64, end: u64) -> str {
+    let raw = ""
+    for i in start..end {
+        let tid = seq[i]
+        if tid >= tokens.len() { continue }
+        let piece = tokens[tid]
+        if piece.starts_with("\u{2581}") { raw.push(piece[3..]) } else { raw.push(piece) }
+    }
+    normalize_word_buf(raw)
+}
+
+priv fn detect_token_repetition(tokens: view Vec<str>, seq: [u64]) -> Option<u64> {
+    let n = seq.len()
+    if n < 4 { return .None }
+    let max_p: u64 = if n / 3 < 16 { n / 3 } else { 16 }
+    for p in 1..(max_p + 1) {
+        let need: u64 = if p == 1 {
+            if is_digit_continuation_tok(tokens, seq[n - 1]) { 8u64 } else { 4u64 }
+        } else if p == 2 {
+            4u64
+        } else {
+            3u64
+        }
+        if n < p * need { continue }
+        let unit_start = n - p
+        let ok = true
+        for rep in 1..need {
+            let base = n - (rep + 1) * p
+            for j in 0..p {
+                if seq[base + j] != seq[unit_start + j] {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok {
+            let loop_start = n - need * p
+            while loop_start >= p {
+                let prev_ok = true
+                for j in 0..p {
+                    if seq[loop_start - p + j] != seq[unit_start + j] {
+                        prev_ok = false
+                        break
+                    }
+                }
+                if !prev_ok { break }
+                loop_start -= p
+            }
+            // If the cycle starts with a separator punctuation token (e.g. "[-, test]") and the
+            // tokens immediately before `loop_start` already match the cycle body, drop all copies.
+            if p >= 2 && loop_start >= p - 1 && seq[loop_start] < tokens.len() {
+                let lead = tokens[seq[loop_start]]
+                let lead_body = if lead.starts_with("\u{2581}") { lead[3..].clone() } else { lead.clone() }
+                if !piece_has_word_char(lead_body) {
+                    let prev_txt = normalized_span_text(tokens, seq, loop_start - (p - 1), loop_start)
+                    let body_txt = normalized_span_text(tokens, seq, loop_start + 1, loop_start + p)
+                    if !body_txt.is_empty() && prev_txt == body_txt {
+                        return .Some(loop_start)
+                    }
+                }
+            }
+            return .Some(loop_start + p)
+        }
+    }
+    .None
+}
+
+// Detect runaway autoregressive repetition loops at the tail of `seq` and return the
+// clean rollback length (keeping one copy of the repeated word/phrase, never below `min_keep`).
+priv fn detect_repetition_cut(tokens: view Vec<str>, seq: [u64], min_keep: u64) -> Option<u64> {
+    if detect_word_repetition(tokens, seq) is .Some(cut) {
+        return .Some(if cut < min_keep { min_keep } else { cut })
+    }
+    if detect_token_repetition(tokens, seq) is .Some(cut) {
+        return .Some(if cut < min_keep { min_keep } else { cut })
+    }
+    .None
+}
+
 // Greedy autoregressive token decode with optional `forced_prefix` tokens batched into prefill.
 // Returns the full sequence `[forced_prefix..., newly_generated...]`.
 pub fn CohereModel.transcribe_tokens_with_prefix(
@@ -1111,6 +1361,12 @@ pub fn CohereModel.transcribe_tokens_with_prefix(
         }
         if hints.len() > 0 { best_id = prefer_hint(hints, generated.view_of(), lv, best_id) }
         generated.push(best_id)
+        if detect_repetition_cut(me.file.tokens, generated.view_of(), n_forced) is .Some(cut) {
+            while generated.len() > cut {
+                let _ = try { generated.pop()? } catch { std.NotFound { .. } => break }
+            }
+            break
+        }
         cur_tok = best_id
     }
 
@@ -1810,7 +2066,9 @@ test "infer_cohere detokenize and synthetic tiny forward pass" {
             gb.push_u64_le(t_offs[i])
         }
         while gb.len() % 32 != 0 { gb.push_byte(0) }
-        for v in t_vals { gb.push_u32_le(v.to_bits()) }
+        let hdr_bytes = std.bytes.Bytes.with_capacity(gb.len())
+        hdr_bytes.push_bytes(gb.view_of())
+        for i in 0..t_vals.len() { gb.push_u32_le(t_vals[i].to_bits()) }
 
         let gmap = std.ReadMap.from_bytes(move gb)
         let gf = match osk.infer_format.load_gguf_from_map(move gmap) {
@@ -1830,6 +2088,28 @@ test "infer_cohere detokenize and synthetic tiny forward pass" {
         assert enc.1 == 2 && enc.0.len() == 16
         let out = model.transcribe(pcm.view_of(), 8, true)
         assert out == "" // EOS token 3 has highest weight -> terminates cleanly
+
+        // 2b. Verify end-to-end decoder breaks runaway repetition loops instead of filling max_new_tokens
+        for j in 0..8u64 {
+            t_vals[emb_start + 3 * 8 + j] = 0.1f32
+            t_vals[emb_start + 9 * 8 + j] = 2.0f32 // "\u{2581}ok" always wins argmax
+        }
+        let gb_loop = std.bytes.Bytes.with_capacity(hdr_bytes.len() + t_vals.len() * 4)
+        gb_loop.push_bytes(hdr_bytes.view_of())
+        for i in 0..t_vals.len() { gb_loop.push_u32_le(t_vals[i].to_bits()) }
+        let gmap_loop = std.ReadMap.from_bytes(move gb_loop)
+        let gf_loop = match osk.infer_format.load_gguf_from_map(move gmap_loop) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let loop_model = match load_cohere_from_gguf(move gf_loop) {
+            .Ok(m) => m
+            .Err(_) => { assert false; return }
+        }
+        defer { CohereModel.close(move loop_model) }
+        let loop_prof = TranscribeProfile.empty()
+        let loop_out = loop_model.transcribe_profiled(pcm.view_of(), 16, true, mut loop_prof)
+        assert loop_out == "ok" && loop_prof.n_gen_tokens == 1
 
         // 3. Streaming API + delta helper checks
         assert join_segments("Hello,", "world.") == "Hello, world."
@@ -1914,4 +2194,77 @@ test "stream energy follows retained overlap" {
     assert st.window_rms() == stream_rms(samples[2..])
     st.trim_window(0)
     assert st.window_rms() == 0.0f32 && st.window_peak == 0.0f32
+}
+
+test "decoder repetition guard cuts loops cleanly and preserves natural speech" {
+    let vocab = Vec.new<str>()
+    vocab.push("\u{2581}check")   // 0
+    vocab.push("\u{2581}the")     // 1
+    vocab.push("\u{2581}status")  // 2
+    vocab.push("\u{2581}Status")  // 3
+    vocab.push(".")               // 4
+    vocab.push(",")               // 5
+    vocab.push("\u{2581}re")      // 6
+    vocab.push("peating")         // 7
+    vocab.push("\u{2581}at")      // 8
+    vocab.push("\u{2581}end")     // 9
+    vocab.push("\u{2581}At")      // 10
+    vocab.push("\u{2581}no")      // 11
+    vocab.push("\u{2581}had")     // 12
+    vocab.push("\u{2581}1")       // 13
+    vocab.push("0")               // 14
+    vocab.push("ing")             // 15
+    vocab.push("-")               // 16
+    vocab.push("status")          // 17
+
+    // 1. Plain single-word loop -> cut to 1 copy
+    let s1: [u64; 6] = [0, 1, 2, 2, 2, 2]
+    assert detect_repetition_cut(vocab, s1, 0) == .Some(3)
+    assert detokenize_sp(vocab, s1[0..3]) == "check the status"
+
+    // 2. Comma-separated single-word loop -> drop trailing separator comma too
+    let s2: [u64; 9] = [0, 1, 2, 5, 2, 5, 2, 5, 2]
+    assert detect_repetition_cut(vocab, s2, 0) == .Some(3)
+    assert detokenize_sp(vocab, s2[0..3]) == "check the status"
+
+    // 3. Period + capitalization shift ("status. Status. Status. Status") -> preserve first period
+    let s3: [u64; 9] = [0, 1, 2, 4, 3, 4, 3, 4, 3]
+    assert detect_repetition_cut(vocab, s3, 0) == .Some(4)
+    assert detokenize_sp(vocab, s3[0..4]) == "check the status."
+
+    // 4. Multi-token word loop ("repeating" x 4) -> keep 1 full word
+    let s4: [u64; 8] = [6, 7, 6, 7, 6, 7, 6, 7]
+    assert detect_repetition_cut(vocab, s4, 0) == .Some(2)
+    assert detokenize_sp(vocab, s4[0..2]) == "repeating"
+
+    // 5. Multi-word phrase loop with case/punct change ("at the end, at the end. At the end")
+    let s5: [u64; 11] = [8, 1, 9, 5, 8, 1, 9, 4, 10, 1, 9]
+    assert detect_repetition_cut(vocab, s5, 0) == .Some(3)
+    assert detokenize_sp(vocab, s5[0..3]) == "at the end"
+
+    // 6. Token-level punctuation & subword loops ("status....", "statusinginginging", "status-status-status-status-status", ", . , . , . , .")
+    let s6: [u64; 5] = [2, 4, 4, 4, 4]
+    assert detect_repetition_cut(vocab, s6, 0) == .Some(2)
+    let s7: [u64; 5] = [2, 15, 15, 15, 15]
+    assert detect_repetition_cut(vocab, s7, 0) == .Some(2)
+    let s8: [u64; 9] = [2, 16, 17, 16, 17, 16, 17, 16, 17]
+    assert detect_repetition_cut(vocab, s8, 0) == .Some(1)
+    let s8b: [u64; 9] = [2, 5, 4, 5, 4, 5, 4, 5, 4]
+    assert detect_repetition_cut(vocab, s8b, 0) == .Some(3)
+
+    // 7. Never truncates below `min_keep` (streaming forced_prefix)
+    let s9: [u64; 6] = [0, 1, 2, 2, 2, 2]
+    assert detect_repetition_cut(vocab, s9, 4) == .Some(4)
+
+    // 8. Legitimate speech & numbers stay untouched
+    let ok_had: [u64; 4] = [0, 12, 12, 9]
+    assert detect_repetition_cut(vocab, ok_had, 0) is .None
+    let ok_no3: [u64; 5] = [11, 5, 11, 5, 11]
+    assert detect_repetition_cut(vocab, ok_no3, 0) is .None
+    let ok_ellipsis: [u64; 4] = [2, 4, 4, 4]
+    assert detect_repetition_cut(vocab, ok_ellipsis, 0) is .None
+    let ok_million: [u64; 7] = [13, 14, 14, 14, 14, 14, 14]
+    assert detect_repetition_cut(vocab, ok_million, 0) is .None
+    let ok_pair2: [u64; 6] = [8, 1, 9, 8, 1, 9]
+    assert detect_repetition_cut(vocab, ok_pair2, 0) is .None
 }

@@ -38,7 +38,9 @@ priv const DIB_RGB_COLORS: u32 = 0
 priv const BI_RGB: u32 = 0
 
 priv const GWLP_USERDATA: i32 = -21
+priv const GWL_EXSTYLE: i32 = -20
 priv const GWL_STYLE: i32 = -16
+priv const HWND_MESSAGE: i64 = -3
 priv const ES_PASSWORD: u64 = 0x0020u64
 priv const MONITOR_DEFAULTTOPRIMARY: u32 = 1
 priv const MONITOR_DEFAULTTONEAREST: u32 = 2
@@ -53,6 +55,10 @@ priv const WM_ENDSESSION: u32 = 0x0016
 priv const WM_MOUSEACTIVATE: u32 = 0x0021
 priv const WM_DISPLAYCHANGE: u32 = 0x007E
 priv const WM_NCHITTEST: u32 = 0x0084
+priv const WM_KEYDOWN: u32 = 0x0100
+priv const WM_KEYUP: u32 = 0x0101
+priv const WM_SYSKEYDOWN: u32 = 0x0104
+priv const WM_SYSKEYUP: u32 = 0x0105
 priv const WM_MOUSEMOVE: u32 = 0x0200
 priv const WM_LBUTTONDOWN: u32 = 0x0201
 priv const WM_LBUTTONUP: u32 = 0x0202
@@ -71,7 +77,9 @@ priv const WM_POINTERLEAVE: u32 = 0x024A
 priv const WM_POINTERCAPTURECHANGED: u32 = 0x024C
 priv const WM_MOUSELEAVE: u32 = 0x02A3
 priv const WM_DPICHANGED: u32 = 0x02E0
+priv const WM_HOTKEY: u32 = 0x0312
 
+priv const MA_ACTIVATE: i64 = 1
 priv const MA_NOACTIVATE: i64 = 3
 priv const HTCLIENT: i64 = 1
 priv const HTTRANSPARENT: i64 = -1
@@ -104,6 +112,7 @@ priv const OFF_ACTIVE_PTR: u64 = 36
 priv const OFF_PTR_SX: u64 = 40
 priv const OFF_PTR_SY: u64 = 44
 priv const OFF_DPI_DIRTY: u64 = 48
+priv const OFF_KEY_CAPTURE: u64 = 52
 
 // WinMM constants
 priv const WAVE_FORMAT_PCM: u16 = 1
@@ -457,14 +466,36 @@ priv fn lparam_y(lp: i64) -> f64 {
 
 priv fn wndproc_inner(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { osk.platform.Native, std.Unsafe } {
     if !(std.os.target() is .Windows) { return 0 }
+    let buf_addr = osk.platform.Native.win_get_window_long_ptr_w(hwnd, GWLP_USERDATA)
     if msg == WM_MOUSEACTIVATE {
+        if buf_addr != 0 {
+            let pm = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+            if raw_rd_u32(pm, OFF_KEY_CAPTURE) != 0 { return MA_ACTIVATE }
+        }
         return MA_NOACTIVATE
     }
-    let buf_addr = osk.platform.Native.win_get_window_long_ptr_w(hwnd, GWLP_USERDATA)
     if buf_addr == 0 {
         return osk.platform.Native.win_def_window_proc_w(hwnd, msg, wp, lp)
     }
     let p = std.ffi.MutPtr<u8>.from_raw(buf_addr)
+    if msg == WM_HOTKEY {
+        evbuf_push(buf_addr, 9, wp.to_f64(), lp.to_f64(), 0.0, 0.0)
+        return 0
+    }
+    if msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
+        if raw_rd_u32(p, OFF_KEY_CAPTURE) != 0 {
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN
+            // Ignore auto-repeat keydown events
+            if pressed && ((lp >> 30) & 1) != 0 { return 0 }
+            let vk = (wp & 0xFFFF).to_u16()
+            let ext = ((lp >> 24) & 1) != 0
+            let code = osk.hotkey.win_vk_to_evdev(vk, ext)
+            if code != 0 {
+                evbuf_push(buf_addr, 10, code.to_f64(), if pressed { 1.0 } else { 0.0 }, 0.0, 0.0)
+            }
+            return 0
+        }
+    }
     if msg == WM_NCHITTEST {
         let ct = raw_rd_u32(p, OFF_CLICK_THROUGH)
         return if ct != 0 { HTTRANSPARENT } else { HTCLIENT }
@@ -911,6 +942,127 @@ pub fn WinHost.set_layer(mut me: WinHost, on_top: bool) needs { osk.platform.Nat
     )
 }
 
+pub fn WinHost.set_keyboard_capture(mut me: WinHost, active: bool) needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 || me.evbuf == 0 { return }
+    let p = std.ffi.MutPtr<u8>.from_raw(me.evbuf)
+    raw_wr_u32(p, OFF_KEY_CAPTURE, if active { 1u32 } else { 0u32 })
+    let cur = osk.platform.Native.win_get_window_long_ptr_w(me.hwnd, GWL_EXSTYLE)
+    let next = if active { cur & (~WS_EX_NOACTIVATE.to_u64()) } else { cur | WS_EX_NOACTIVATE.to_u64() }
+    let _ = osk.platform.Native.win_set_window_long_ptr_w(me.hwnd, GWL_EXSTYLE, next)
+    if active {
+        let _ = osk.platform.Native.win_set_foreground_window(me.hwnd)
+    }
+}
+
+// =========================================================================
+// Section 4b: WinHotkey — global RegisterHotKey + Hold key-up detection
+// =========================================================================
+
+priv const WIN_HOTKEY_ID: i32 = 1
+
+pub struct WinHotkey {
+    pub hwnd: u64
+    pub evbuf: u64
+    pub registered: bool
+    pub hotkey: osk.hotkey.VoiceHotkey
+}
+
+pub fn WinHotkey.none() -> WinHotkey {
+    WinHotkey { hwnd: 0, evbuf: 0, registered: false, hotkey: osk.hotkey.VoiceHotkey.none() }
+}
+
+pub fn WinHotkey.init() -> WinHotkey needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) { return WinHotkey.none() }
+    if !ensure_win_class() { return WinHotkey.none() }
+    let inst = osk.platform.Native.win_get_module_handle_w(0)
+    let cls = osk.platform.to_utf16_nul("KuraOverlayWindow")
+    let title = osk.platform.to_utf16_nul("KuraVoiceHotkey")
+    let hwnd = osk.platform.Native.win_create_window_ex_w(
+        0, cls.view_of(), title.view_of(), 0,
+        0, 0, 0, 0, HWND_MESSAGE.to_u64(), 0, inst, 0,
+    )
+    if hwnd == 0 { return WinHotkey.none() }
+    let evbuf_ptr = osk.platform.Native.c_malloc(EVBUF_TOTAL_BYTES)
+    if evbuf_ptr.is_null() {
+        let _ = osk.platform.Native.win_destroy_window(hwnd)
+        return WinHotkey.none()
+    }
+    for i in 0..EVBUF_TOTAL_BYTES { evbuf_ptr.write_at(i, 0u8) }
+    let _ = osk.platform.Native.win_set_window_long_ptr_w(hwnd, GWLP_USERDATA, evbuf_ptr.raw())
+    WinHotkey { hwnd, evbuf: evbuf_ptr.raw(), registered: false, hotkey: osk.hotkey.VoiceHotkey.none() }
+}
+
+pub fn WinHotkey.unbind(mut me: WinHotkey) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    if me.hwnd != 0 && me.registered {
+        let _ = osk.platform.Native.win_unregister_hot_key(me.hwnd, WIN_HOTKEY_ID)
+    }
+    me.registered = false
+    me.hotkey = osk.hotkey.VoiceHotkey.none()
+}
+
+pub fn WinHotkey.bind(mut me: WinHotkey, hk: osk.hotkey.VoiceHotkey) -> bool needs { osk.platform.Native } {
+    me.unbind()
+    if !(std.os.target() is .Windows) || me.hwnd == 0 || !hk.is_bound() { return false }
+    let vk = hk.win_vk()
+    if vk == 0 { return false }
+    if osk.platform.Native.win_register_hot_key(me.hwnd, WIN_HOTKEY_ID, hk.win_mods(), vk) != 0 {
+        me.registered = true
+        me.hotkey = hk
+        return true
+    }
+    false
+}
+
+pub fn WinHotkey.poll_triggered(mut me: WinHotkey) -> bool needs { osk.platform.Native, std.Unsafe } {
+    if !(std.os.target() is .Windows) || me.hwnd == 0 || me.evbuf == 0 { return false }
+    let msg = osk.platform.WinMsg {
+        hwnd: 0, message: 0, pad0: 0, w_param: 0, l_param: 0, time: 0, pt_x: 0, pt_y: 0, pad1: 0,
+    }
+    while osk.platform.Native.win_peek_message_w(mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+        let _ = osk.platform.Native.win_translate_message(msg)
+        let _ = osk.platform.Native.win_dispatch_message_w(msg)
+    }
+    let fired = false
+    loop {
+        match evbuf_pop(me.evbuf) {
+            .None => break
+            .Some(ev) => { if ev.kind == 9 { fired = true } }
+        }
+    }
+    fired
+}
+
+priv fn vk_down(vk: i32) -> bool needs { osk.platform.Native } {
+    (osk.platform.Native.win_get_async_key_state(vk).to_u16() & 0x8000u16) != 0
+}
+
+pub fn WinHotkey.is_held_down(me: WinHotkey) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || !me.registered || !me.hotkey.is_bound() { return false }
+    let vk = me.hotkey.win_vk().to_i32()
+    if vk == 0 || !vk_down(vk) { return false }
+    let mods = me.hotkey.mods
+    if (mods & osk.hotkey.MOD_CTRL) != 0 && !vk_down(0x11) { return false }
+    if (mods & osk.hotkey.MOD_ALT) != 0 && !vk_down(0x12) { return false }
+    if (mods & osk.hotkey.MOD_SHIFT) != 0 && !vk_down(0x10) { return false }
+    if (mods & osk.hotkey.MOD_SUPER) != 0 && !vk_down(0x5B) && !vk_down(0x5C) { return false }
+    true
+}
+
+pub fn WinHotkey.destroy(mut me: WinHotkey) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) { return }
+    me.unbind()
+    if me.hwnd != 0 {
+        let _ = osk.platform.Native.win_set_window_long_ptr_w(me.hwnd, GWLP_USERDATA, 0)
+        let _ = osk.platform.Native.win_destroy_window(me.hwnd)
+        me.hwnd = 0
+    }
+    if me.evbuf != 0 {
+        osk.platform.Native.c_free(me.evbuf)
+        me.evbuf = 0
+    }
+}
+
 pub fn WinHost.set_geometry(mut me: WinHost, px: i32, py: i32, w: i32, h: i32) needs { osk.platform.Native, std.Unsafe } {
     if !(std.os.target() is .Windows) || me.hwnd == 0 { return }
     me.sync_scale()
@@ -1209,6 +1361,13 @@ pub fn wake_wait(h: u64, timeout_ms: i32) needs { osk.platform.Native } {
     if !(std.os.target() is .Windows) || h == 0 { return }
     let ms = if timeout_ms < 0 { INFINITE_MS } else { timeout_ms.to_u32() }
     let _ = osk.platform.Native.win_wait_for_single_object(h, ms)
+}
+
+pub fn wake_wait_msg(h: u64, timeout_ms: i32) needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || h == 0 { return }
+    let ms = if timeout_ms < 0 { INFINITE_MS } else { timeout_ms.to_u32() }
+    let hs: [u64; 1] = [h]
+    let _ = osk.platform.Native.win_msg_wait_for_multiple_objects(1, hs, 0, ms, QS_ALLINPUT)
 }
 
 pub fn wake_close(h: u64) needs { osk.platform.Native } {

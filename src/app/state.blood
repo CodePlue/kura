@@ -110,6 +110,9 @@ pub struct MenuRects {
     pub sw_always_on_top: osk.geometry.Rect
     pub sw_stream_dictation: osk.geometry.Rect
     pub sw_remove_fillers: osk.geometry.Rect
+    pub voice_mode_toggle: osk.geometry.Rect
+    pub voice_mode_hold: osk.geometry.Rect
+    pub voice_key_btn: osk.geometry.Rect
     pub nav_left: osk.geometry.Rect
     pub nav_right: osk.geometry.Rect
     pub nav_edit_btn: osk.geometry.Rect
@@ -129,7 +132,7 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
     let m = geom.metrics
     let top_y = geom.bar.h
     let panel_y = geom.bar.h + m.menu_below_bar()
-    let sz = m.menu_size(size_w - 2.0 * m.margin, size_h - panel_y - m.margin, osk.theme.THEME_COUNT, 4, osk.openings.OPENING_COUNT)
+    let sz = m.menu_size(size_w - 2.0 * m.margin, size_h - panel_y - m.margin, osk.theme.THEME_COUNT, 5, osk.openings.OPENING_COUNT)
     let width = sz.0
     let height = sz.1
     let k = sz.2
@@ -162,11 +165,28 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
     let sw_remove_fillers = osk.geometry.Rect { x: left_x + toggle_w * 0.4 + col_gap, y: y2, w: toggle_w * 0.6, h: control_h }
 
     let y3 = y2 + control_h + row_gap
+    let vkey_w = 100.0 * scale
+    let vkey_h = 30.0 * scale
+    let voice_key_btn = osk.geometry.Rect {
+        x: left_x + left_w - vkey_w,
+        y: y3 + (control_h - vkey_h) * 0.5,
+        w: vkey_w,
+        h: vkey_h,
+    }
+    let vmode_w = 51.5 * scale
+    let vmode_h = 27.0 * scale
+    let vmodes_w = 2.0 * vmode_w + 4.0 * scale
+    let vmodes_x = (voice_key_btn.x - 10.0 * scale - vmodes_w).max(left_x + left_w * 0.30)
+    let vmode_y = y3 + (control_h - vmode_h) * 0.5
+    let voice_mode_toggle = osk.geometry.Rect { x: vmodes_x + 2.0 * scale, y: vmode_y, w: vmode_w, h: vmode_h }
+    let voice_mode_hold = osk.geometry.Rect { x: vmodes_x + 2.0 * scale + vmode_w, y: vmode_y, w: vmode_w, h: vmode_h }
+
+    let y4 = y3 + control_h + row_gap
     let edit_w = 89.0 * scale
     let edit_h = 30.0 * scale
     let nav_edit_btn = osk.geometry.Rect {
         x: left_x + left_w - edit_w,
-        y: y3 + (control_h - edit_h) * 0.5,
+        y: y4 + (control_h - edit_h) * 0.5,
         w: edit_w,
         h: edit_h,
     }
@@ -174,13 +194,13 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
     let radio_h = 27.0 * scale
     let sides_w = 2.0 * radio_w + 4.0 * scale
     let sides_x = (nav_edit_btn.x - 10.0 * scale - sides_w).max(left_x + left_w * 0.35)
-    let radio_y = y3 + (control_h - radio_h) * 0.5
+    let radio_y = y4 + (control_h - radio_h) * 0.5
     let nav_left = osk.geometry.Rect { x: sides_x + 2.0 * scale, y: radio_y, w: radio_w, h: radio_h }
     let nav_right = osk.geometry.Rect { x: sides_x + 2.0 * scale + radio_w, y: radio_y, w: radio_w, h: radio_h }
 
     // Left bottom: Opening animation picker (5 columns x 2 rows of one-word pills)
     let opening_heading_x = left_x
-    let opening_heading_y = y3 + control_h
+    let opening_heading_y = y4 + control_h
     let opening_heading_w = left_w
     let opening_heading_h = m.menu_section_gap() * k
     let openings_y = opening_heading_y + opening_heading_h
@@ -223,6 +243,7 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
         top_y, panel, scale, pad, col_gap, row_gap, control_h, divider_x,
         sw_prediction, sw_tab_accept, sw_numpad, sw_always_on_top,
         sw_stream_dictation, sw_remove_fillers,
+        voice_mode_toggle, voice_mode_hold, voice_key_btn,
         nav_left, nav_right, nav_edit_btn,
         opening_heading_x, opening_heading_y, opening_heading_w, opening_heading_h, opening_cards,
         theme_heading_x, theme_heading_y, theme_heading_w, theme_heading_h, theme_cards,
@@ -427,6 +448,12 @@ pub struct OskState {
     pub always_on_top: bool
     pub stream_dictation: bool
     pub remove_fillers: bool
+    pub voice_hotkey: osk.hotkey.VoiceHotkey
+    pub voice_hotkey_mode: osk.hotkey.HotkeyMode
+    pub voice_capture: osk.hotkey.KeyCapture
+    pub voice_capture_dirty: bool
+    pub voice_hotkey_dirty: bool
+    pub voice_mode_anim: f64
     pub nav_side: osk.nav.NavSide
     pub nav_slots: Vec<u64>
     pub nav_edit_mode: bool
@@ -607,6 +634,11 @@ pub fn OskState.new_live(
         size_w: sz.0, size_h: sz.1,
         numpad: cfg.numpad, always_on_top: cfg.always_on_top,
         stream_dictation: cfg.stream_dictation, remove_fillers: cfg.remove_fillers,
+        voice_hotkey: osk.hotkey.VoiceHotkey.parse(cfg.voice_hotkey) ?? osk.hotkey.VoiceHotkey.default(),
+        voice_hotkey_mode: cfg.voice_hotkey_mode,
+        voice_capture: osk.hotkey.KeyCapture.idle(),
+        voice_capture_dirty: false, voice_hotkey_dirty: false,
+        voice_mode_anim: if cfg.voice_hotkey_mode is .Hold { 1.0 } else { 0.0 },
         nav_side: cfg.nav_side, nav_slots: cfg.nav_slots,
         nav_edit_mode: false, nav_edit_backup_slots: .None, nav_edit_backup_side: .Right,
         nav_confirm_reset: false, nav_picker_slot: .None, nav_picker_scroll: 0.0,
@@ -711,6 +743,11 @@ pub fn OskState.new_ephemeral(
         size_w: sz.0, size_h: sz.1,
         numpad: false, always_on_top: true,
         stream_dictation: true, remove_fillers: true,
+        voice_hotkey: osk.hotkey.VoiceHotkey.default(),
+        voice_hotkey_mode: .Toggle,
+        voice_capture: osk.hotkey.KeyCapture.idle(),
+        voice_capture_dirty: false, voice_hotkey_dirty: false,
+        voice_mode_anim: 0.0,
         nav_side: .Right, nav_slots: osk.nav.default_nav_slots(),
         nav_edit_mode: false, nav_edit_backup_slots: .None, nav_edit_backup_side: .Right,
         nav_confirm_reset: false, nav_picker_slot: .None, nav_picker_scroll: 0.0,
@@ -1167,6 +1204,8 @@ pub fn OskState.current_config(me: OskState) -> osk.config.Config {
         tab_accepts_prediction: me.ctl.tab_accepts_prediction(),
         remove_fillers: me.remove_fillers,
         stream_dictation: me.stream_dictation,
+        voice_hotkey: me.voice_hotkey.format(),
+        voice_hotkey_mode: me.voice_hotkey_mode,
         auto_check_updates: me.auto_check_updates,
     }
 }
@@ -1760,6 +1799,40 @@ pub fn OskState.begin_exit(mut me: OskState, now: u64) needs { osk.platform.Nati
     me.quit_requested = me.reduced_motion
 }
 
+pub fn OskState.stop_voice_capture(mut me: OskState) {
+    if me.voice_capture.active {
+        me.voice_capture.stop()
+        me.voice_capture_dirty = true
+        me.redraw_needed = true
+    }
+}
+
+pub fn OskState.on_host_key(mut me: OskState, code: u16, pressed: bool, now: u64) needs { std.sys.Env, std.sys.Fs } {
+    if !me.voice_capture.active { return }
+    match me.voice_capture.on_key(code, pressed) {
+        .Pending => {}
+        .Cancelled => {
+            me.voice_capture_dirty = true
+            me.show_toast("Voice key unchanged", now)
+        }
+        .Cleared => {
+            me.voice_hotkey = osk.hotkey.VoiceHotkey.none()
+            me.voice_capture_dirty = true
+            me.save_config()
+            me.show_toast("Voice key · Off", now)
+        }
+        .Captured { hotkey } => {
+            me.voice_hotkey = hotkey
+            me.voice_capture_dirty = true
+            me.save_config()
+            me.show_toast("Voice key · ${hotkey.display()}", now)
+        }
+        .Rejected => {
+            me.show_toast("Hold Ctrl/Alt/Super or press F1–F12", now)
+        }
+    }
+}
+
 pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64, py: f64, now: u64) needs { std.sys.Env, std.sys.Fs, osk.platform.Native, std.Unsafe } {
     if me.exit_start_ms.is_some() { return }
     if pressed { me.finish_opening() }
@@ -1819,8 +1892,24 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
         return
     }
 
-    // Right click on suggestion pill forgets the word
+    // Right click: clear voice hotkey in menu, or forget suggestion pill
     if button == BTN_RIGHT {
+        if me.menu_open {
+            let mr = compute_menu_rects(geom, me.size_w, me.size_h)
+            if mr.voice_key_btn.contains(px, py) {
+                if me.voice_capture.active {
+                    me.voice_capture.stop()
+                    me.voice_capture_dirty = true
+                } else {
+                    me.voice_hotkey_dirty = true
+                }
+                me.voice_hotkey = osk.hotkey.VoiceHotkey.none()
+                me.save_config()
+                me.show_toast("Voice key · Off", now)
+                return
+            }
+            return
+        }
         if !me.menu_open && !me.nav_edit_mode && me.ctl.prediction() && !me.voice_pill_visible {
             let suggs = me.ctl.suggestions()
             let sn = if suggs.len() < osk.geometry.MAX_SUGG { suggs.len() } else { osk.geometry.MAX_SUGG }
@@ -1843,13 +1932,44 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     if me.menu_open {
         let mr = compute_menu_rects(geom, me.size_w, me.size_h)
         if geom.menu_btn.contains(px, py) {
+            me.stop_voice_capture()
             me.menu_open = false; me.preview_theme_idx = .None; me.hover_opening_idx = .None; me.redraw_needed = true; return
         }
         if !mr.panel.contains(px, py) {
             if py >= mr.top_y {
+                me.stop_voice_capture()
                 me.menu_open = false; me.preview_theme_idx = .None; me.hover_opening_idx = .None; me.redraw_needed = true; return
             }
         } else {
+            if mr.voice_key_btn.contains(px, py) {
+                if me.voice_capture.active {
+                    me.stop_voice_capture()
+                } else {
+                    me.voice_capture.begin()
+                    me.voice_capture_dirty = true
+                    me.show_toast("Press a key combo (Esc cancels, Backspace clears)", now)
+                }
+                return
+            }
+            me.stop_voice_capture()
+            if mr.voice_mode_toggle.contains(px, py) {
+                if !(me.voice_hotkey_mode is .Toggle) {
+                    me.voice_hotkey_mode = .Toggle
+                    me.voice_hotkey_dirty = true
+                    me.save_config()
+                    me.show_toast("Voice key · Toggle", now)
+                }
+                return
+            }
+            if mr.voice_mode_hold.contains(px, py) {
+                if !(me.voice_hotkey_mode is .Hold) {
+                    me.voice_hotkey_mode = .Hold
+                    me.voice_hotkey_dirty = true
+                    me.save_config()
+                    me.show_toast("Voice key · Hold to talk", now)
+                }
+                return
+            }
             if mr.sw_prediction.contains(px, py) {
                 me.ctl.set_prediction(!me.ctl.prediction())
                 me.sync_sugg_targets()
@@ -2065,6 +2185,8 @@ pub fn OskState.has_active_animations(me: OskState) -> bool {
     if (me.tog_stream - want_stream).abs() > 0.003 { return true }
     let want_fillers = if me.remove_fillers { 1.0 } else { 0.0 }
     if (me.tog_fillers - want_fillers).abs() > 0.003 { return true }
+    let want_vmode = if me.voice_hotkey_mode is .Hold { 1.0 } else { 0.0 }
+    if (me.voice_mode_anim - want_vmode).abs() > 0.003 { return true }
     let want_side = if me.nav_side is .Left { 0.0 } else { 1.0 }
     if (me.nav_side_anim - want_side).abs() > 0.003 { return true }
 
@@ -2191,6 +2313,8 @@ pub fn OskState.step_animations(mut me: OskState, now: u64) -> bool {
     me.tog_stream = r4b.0; if r4b.1 { moved = true }
     let r4c = approach(me.tog_fillers, if me.remove_fillers { 1.0 } else { 0.0 }, dt, 42.0)
     me.tog_fillers = r4c.0; if r4c.1 { moved = true }
+    let r4d = approach(me.voice_mode_anim, if me.voice_hotkey_mode is .Hold { 1.0 } else { 0.0 }, dt, 42.0)
+    me.voice_mode_anim = r4d.0; if r4d.1 { moved = true }
     let r5 = approach(me.nav_side_anim, if me.nav_side is .Right { 1.0 } else { 0.0 }, dt, 42.0)
     me.nav_side_anim = r5.0; if r5.1 { moved = true }
     let r6 = approach(me.mic_hover, if me.pointer_inside && me.hover_chrome == 1 { 1.0 } else { 0.0 }, dt, 42.0)
@@ -2717,5 +2841,37 @@ test "release_all_held clears active modifiers and on_dict_delegated resets stat
         st.on_dict_delegated(1110)
         assert (st.dict_state is .Idle) && !st.voice_pill_visible
         assert st.toast_msg == .Some("Voice toggled via kura-voice")
+    }
+}
+
+test "menu voice key supports press-to-bind, toggle/hold mode, and right-click clear" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let lang = osk.language.load("data")?
+        let st = OskState.new_ephemeral(move lang, .None, .None, .None, true)
+        assert st.voice_hotkey == osk.hotkey.VoiceHotkey.default()
+        assert st.voice_hotkey_mode is .Toggle
+
+        let mr = compute_menu_rects(st.geometry(), st.size_w, st.size_h)
+        // Left click hotkey button enters press-to-bind capture
+        st.on_button(BTN_LEFT, true, mr.voice_key_btn.x + 10.0, mr.voice_key_btn.y + 10.0, 100)
+        assert st.voice_capture.active && st.voice_capture_dirty
+        st.voice_capture_dirty = false
+
+        // Press Ctrl + F8 captures Ctrl+F8 and exits capture
+        st.on_host_key(osk.key.KEY_LEFTCTRL, true, 110)
+        assert st.voice_capture.active
+        st.on_host_key(osk.key.KEY_F8, true, 120)
+        assert !st.voice_capture.active && st.voice_capture_dirty
+        assert st.voice_hotkey.format() == "Ctrl+F8"
+
+        // Click Hold mode pill switches mode and marks daemon reload dirty
+        st.voice_hotkey_dirty = false
+        st.on_button(BTN_LEFT, true, mr.voice_mode_hold.x + 8.0, mr.voice_mode_hold.y + 8.0, 130)
+        assert (st.voice_hotkey_mode is .Hold) && st.voice_hotkey_dirty
+
+        // Right-click hotkey button clears to Off
+        st.voice_hotkey_dirty = false
+        st.on_button(BTN_RIGHT, true, mr.voice_key_btn.x + 10.0, mr.voice_key_btn.y + 10.0, 140)
+        assert !st.voice_hotkey.is_bound() && st.voice_hotkey_dirty
     }
 }

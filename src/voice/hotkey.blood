@@ -1,0 +1,899 @@
+namespace osk.hotkey
+
+// Voice dictation global hotkey model, parser/formatter, press-to-bind capture state,
+// and cross-platform live hotkey backends (Hyprland, Sway, Linux evdev, Win32).
+
+pub const MOD_CTRL: u8 = 1
+pub const MOD_ALT: u8 = 2
+pub const MOD_SHIFT: u8 = 4
+pub const MOD_SUPER: u8 = 8
+
+// Extra evdev keycodes beyond the core 65%+Num layout table in osk.key
+pub const KEY_COMPOSE: u16 = 127
+pub const KEY_F13: u16 = 183
+pub const KEY_F14: u16 = 184
+pub const KEY_F15: u16 = 185
+pub const KEY_F16: u16 = 186
+pub const KEY_F17: u16 = 187
+pub const KEY_F18: u16 = 188
+pub const KEY_F19: u16 = 189
+pub const KEY_F20: u16 = 190
+pub const KEY_F21: u16 = 191
+pub const KEY_F22: u16 = 192
+pub const KEY_F23: u16 = 193
+pub const KEY_F24: u16 = 194
+
+@derive(Copy, Eq)
+pub enum HotkeyMode {
+    Toggle
+    Hold
+}
+
+pub fn HotkeyMode.as_str(me: HotkeyMode) -> str {
+    match me {
+        .Toggle => "toggle"
+        .Hold => "hold"
+    }
+}
+
+pub fn HotkeyMode.label(me: HotkeyMode) -> str {
+    match me {
+        .Toggle => "Toggle"
+        .Hold => "Hold"
+    }
+}
+
+pub fn HotkeyMode.from_str(s: str) -> HotkeyMode {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t == "hold" || t == "ptt" || t == "push" || t == "push-to-talk" || t == "push_to_talk" {
+        .Hold
+    } else {
+        .Toggle
+    }
+}
+
+pub fn HotkeyMode.flipped(me: HotkeyMode) -> HotkeyMode {
+    match me {
+        .Toggle => .Hold
+        .Hold => .Toggle
+    }
+}
+
+@derive(Copy, Eq)
+pub struct VoiceHotkey {
+    pub mods: u8
+    pub code: u16
+}
+
+pub fn VoiceHotkey.none() -> VoiceHotkey {
+    VoiceHotkey { mods: 0, code: 0 }
+}
+
+pub fn VoiceHotkey.default() -> VoiceHotkey {
+    VoiceHotkey { mods: MOD_ALT, code: osk.key.KEY_SPACE }
+}
+
+pub fn VoiceHotkey.is_bound(me: VoiceHotkey) -> bool {
+    me.code != 0
+}
+
+pub fn modifier_bit(code: u16) -> u8 {
+    match code {
+        29 | 97 => MOD_CTRL   // KEY_LEFTCTRL | KEY_RIGHTCTRL
+        56 | 100 => MOD_ALT   // KEY_LEFTALT | KEY_RIGHTALT
+        42 | 54 => MOD_SHIFT  // KEY_LEFTSHIFT | KEY_RIGHTSHIFT
+        125 | 126 => MOD_SUPER // KEY_LEFTMETA | KEY_RIGHTMETA
+        _ => 0
+    }
+}
+
+priv struct KeyInfo {
+    pub code: u16
+    pub name: str
+    pub xkb: str
+    pub win_vk: u16
+    pub allow_bare: bool
+}
+
+priv fn key_info_by_code(code: u16) -> Option<KeyInfo> {
+    match code {
+        // Letters
+        30 => .Some(KeyInfo { code, name: "A", xkb: "a", win_vk: 0x41, allow_bare: false })
+        48 => .Some(KeyInfo { code, name: "B", xkb: "b", win_vk: 0x42, allow_bare: false })
+        46 => .Some(KeyInfo { code, name: "C", xkb: "c", win_vk: 0x43, allow_bare: false })
+        32 => .Some(KeyInfo { code, name: "D", xkb: "d", win_vk: 0x44, allow_bare: false })
+        18 => .Some(KeyInfo { code, name: "E", xkb: "e", win_vk: 0x45, allow_bare: false })
+        33 => .Some(KeyInfo { code, name: "F", xkb: "f", win_vk: 0x46, allow_bare: false })
+        34 => .Some(KeyInfo { code, name: "G", xkb: "g", win_vk: 0x47, allow_bare: false })
+        35 => .Some(KeyInfo { code, name: "H", xkb: "h", win_vk: 0x48, allow_bare: false })
+        23 => .Some(KeyInfo { code, name: "I", xkb: "i", win_vk: 0x49, allow_bare: false })
+        36 => .Some(KeyInfo { code, name: "J", xkb: "j", win_vk: 0x4A, allow_bare: false })
+        37 => .Some(KeyInfo { code, name: "K", xkb: "k", win_vk: 0x4B, allow_bare: false })
+        38 => .Some(KeyInfo { code, name: "L", xkb: "l", win_vk: 0x4C, allow_bare: false })
+        50 => .Some(KeyInfo { code, name: "M", xkb: "m", win_vk: 0x4D, allow_bare: false })
+        49 => .Some(KeyInfo { code, name: "N", xkb: "n", win_vk: 0x4E, allow_bare: false })
+        24 => .Some(KeyInfo { code, name: "O", xkb: "o", win_vk: 0x4F, allow_bare: false })
+        25 => .Some(KeyInfo { code, name: "P", xkb: "p", win_vk: 0x50, allow_bare: false })
+        16 => .Some(KeyInfo { code, name: "Q", xkb: "q", win_vk: 0x51, allow_bare: false })
+        19 => .Some(KeyInfo { code, name: "R", xkb: "r", win_vk: 0x52, allow_bare: false })
+        31 => .Some(KeyInfo { code, name: "S", xkb: "s", win_vk: 0x53, allow_bare: false })
+        20 => .Some(KeyInfo { code, name: "T", xkb: "t", win_vk: 0x54, allow_bare: false })
+        22 => .Some(KeyInfo { code, name: "U", xkb: "u", win_vk: 0x55, allow_bare: false })
+        47 => .Some(KeyInfo { code, name: "V", xkb: "v", win_vk: 0x56, allow_bare: false })
+        17 => .Some(KeyInfo { code, name: "W", xkb: "w", win_vk: 0x57, allow_bare: false })
+        45 => .Some(KeyInfo { code, name: "X", xkb: "x", win_vk: 0x58, allow_bare: false })
+        21 => .Some(KeyInfo { code, name: "Y", xkb: "y", win_vk: 0x59, allow_bare: false })
+        44 => .Some(KeyInfo { code, name: "Z", xkb: "z", win_vk: 0x5A, allow_bare: false })
+        // Digits
+        11 => .Some(KeyInfo { code, name: "0", xkb: "0", win_vk: 0x30, allow_bare: false })
+        2 => .Some(KeyInfo { code, name: "1", xkb: "1", win_vk: 0x31, allow_bare: false })
+        3 => .Some(KeyInfo { code, name: "2", xkb: "2", win_vk: 0x32, allow_bare: false })
+        4 => .Some(KeyInfo { code, name: "3", xkb: "3", win_vk: 0x33, allow_bare: false })
+        5 => .Some(KeyInfo { code, name: "4", xkb: "4", win_vk: 0x34, allow_bare: false })
+        6 => .Some(KeyInfo { code, name: "5", xkb: "5", win_vk: 0x35, allow_bare: false })
+        7 => .Some(KeyInfo { code, name: "6", xkb: "6", win_vk: 0x36, allow_bare: false })
+        8 => .Some(KeyInfo { code, name: "7", xkb: "7", win_vk: 0x37, allow_bare: false })
+        9 => .Some(KeyInfo { code, name: "8", xkb: "8", win_vk: 0x38, allow_bare: false })
+        10 => .Some(KeyInfo { code, name: "9", xkb: "9", win_vk: 0x39, allow_bare: false })
+        // Function keys F1..F24
+        59 => .Some(KeyInfo { code, name: "F1", xkb: "F1", win_vk: 0x70, allow_bare: true })
+        60 => .Some(KeyInfo { code, name: "F2", xkb: "F2", win_vk: 0x71, allow_bare: true })
+        61 => .Some(KeyInfo { code, name: "F3", xkb: "F3", win_vk: 0x72, allow_bare: true })
+        62 => .Some(KeyInfo { code, name: "F4", xkb: "F4", win_vk: 0x73, allow_bare: true })
+        63 => .Some(KeyInfo { code, name: "F5", xkb: "F5", win_vk: 0x74, allow_bare: true })
+        64 => .Some(KeyInfo { code, name: "F6", xkb: "F6", win_vk: 0x75, allow_bare: true })
+        65 => .Some(KeyInfo { code, name: "F7", xkb: "F7", win_vk: 0x76, allow_bare: true })
+        66 => .Some(KeyInfo { code, name: "F8", xkb: "F8", win_vk: 0x77, allow_bare: true })
+        67 => .Some(KeyInfo { code, name: "F9", xkb: "F9", win_vk: 0x78, allow_bare: true })
+        68 => .Some(KeyInfo { code, name: "F10", xkb: "F10", win_vk: 0x79, allow_bare: true })
+        87 => .Some(KeyInfo { code, name: "F11", xkb: "F11", win_vk: 0x7A, allow_bare: true })
+        88 => .Some(KeyInfo { code, name: "F12", xkb: "F12", win_vk: 0x7B, allow_bare: true })
+        183 => .Some(KeyInfo { code, name: "F13", xkb: "F13", win_vk: 0x7C, allow_bare: true })
+        184 => .Some(KeyInfo { code, name: "F14", xkb: "F14", win_vk: 0x7D, allow_bare: true })
+        185 => .Some(KeyInfo { code, name: "F15", xkb: "F15", win_vk: 0x7E, allow_bare: true })
+        186 => .Some(KeyInfo { code, name: "F16", xkb: "F16", win_vk: 0x7F, allow_bare: true })
+        187 => .Some(KeyInfo { code, name: "F17", xkb: "F17", win_vk: 0x80, allow_bare: true })
+        188 => .Some(KeyInfo { code, name: "F18", xkb: "F18", win_vk: 0x81, allow_bare: true })
+        189 => .Some(KeyInfo { code, name: "F19", xkb: "F19", win_vk: 0x82, allow_bare: true })
+        190 => .Some(KeyInfo { code, name: "F20", xkb: "F20", win_vk: 0x83, allow_bare: true })
+        191 => .Some(KeyInfo { code, name: "F21", xkb: "F21", win_vk: 0x84, allow_bare: true })
+        192 => .Some(KeyInfo { code, name: "F22", xkb: "F22", win_vk: 0x85, allow_bare: true })
+        193 => .Some(KeyInfo { code, name: "F23", xkb: "F23", win_vk: 0x86, allow_bare: true })
+        194 => .Some(KeyInfo { code, name: "F24", xkb: "F24", win_vk: 0x87, allow_bare: true })
+        // Common chord & special keys
+        57 => .Some(KeyInfo { code, name: "Space", xkb: "space", win_vk: 0x20, allow_bare: false })
+        15 => .Some(KeyInfo { code, name: "Tab", xkb: "Tab", win_vk: 0x09, allow_bare: false })
+        28 => .Some(KeyInfo { code, name: "Enter", xkb: "Return", win_vk: 0x0D, allow_bare: false })
+        14 => .Some(KeyInfo { code, name: "Backspace", xkb: "BackSpace", win_vk: 0x08, allow_bare: false })
+        41 => .Some(KeyInfo { code, name: "Grave", xkb: "grave", win_vk: 0xC0, allow_bare: false })
+        12 => .Some(KeyInfo { code, name: "Minus", xkb: "minus", win_vk: 0xBD, allow_bare: false })
+        13 => .Some(KeyInfo { code, name: "Equal", xkb: "equal", win_vk: 0xBB, allow_bare: false })
+        26 => .Some(KeyInfo { code, name: "LeftBracket", xkb: "bracketleft", win_vk: 0xDB, allow_bare: false })
+        27 => .Some(KeyInfo { code, name: "RightBracket", xkb: "bracketright", win_vk: 0xDD, allow_bare: false })
+        43 => .Some(KeyInfo { code, name: "Backslash", xkb: "backslash", win_vk: 0xDC, allow_bare: false })
+        39 => .Some(KeyInfo { code, name: "Semicolon", xkb: "semicolon", win_vk: 0xBA, allow_bare: false })
+        40 => .Some(KeyInfo { code, name: "Apostrophe", xkb: "apostrophe", win_vk: 0xDE, allow_bare: false })
+        51 => .Some(KeyInfo { code, name: "Comma", xkb: "comma", win_vk: 0xBC, allow_bare: false })
+        52 => .Some(KeyInfo { code, name: "Period", xkb: "period", win_vk: 0xBE, allow_bare: false })
+        53 => .Some(KeyInfo { code, name: "Slash", xkb: "slash", win_vk: 0xBF, allow_bare: false })
+        58 => .Some(KeyInfo { code, name: "CapsLock", xkb: "Caps_Lock", win_vk: 0x14, allow_bare: true })
+        70 => .Some(KeyInfo { code, name: "ScrollLock", xkb: "Scroll_Lock", win_vk: 0x91, allow_bare: true })
+        99 => .Some(KeyInfo { code, name: "PrintScreen", xkb: "Print", win_vk: 0x2C, allow_bare: true })
+        119 => .Some(KeyInfo { code, name: "Pause", xkb: "Pause", win_vk: 0x13, allow_bare: true })
+        110 => .Some(KeyInfo { code, name: "Insert", xkb: "Insert", win_vk: 0x2D, allow_bare: true })
+        111 => .Some(KeyInfo { code, name: "Delete", xkb: "Delete", win_vk: 0x2E, allow_bare: true })
+        102 => .Some(KeyInfo { code, name: "Home", xkb: "Home", win_vk: 0x24, allow_bare: true })
+        107 => .Some(KeyInfo { code, name: "End", xkb: "End", win_vk: 0x23, allow_bare: true })
+        104 => .Some(KeyInfo { code, name: "PageUp", xkb: "Prior", win_vk: 0x21, allow_bare: true })
+        109 => .Some(KeyInfo { code, name: "PageDown", xkb: "Next", win_vk: 0x22, allow_bare: true })
+        103 => .Some(KeyInfo { code, name: "Up", xkb: "Up", win_vk: 0x26, allow_bare: false })
+        108 => .Some(KeyInfo { code, name: "Down", xkb: "Down", win_vk: 0x28, allow_bare: false })
+        105 => .Some(KeyInfo { code, name: "Left", xkb: "Left", win_vk: 0x25, allow_bare: false })
+        106 => .Some(KeyInfo { code, name: "Right", xkb: "Right", win_vk: 0x27, allow_bare: false })
+        127 => .Some(KeyInfo { code, name: "Menu", xkb: "Menu", win_vk: 0x5D, allow_bare: true })
+        // Standalone modifier keys (valid bare on Linux Hyprland/Sway/evdev)
+        100 => .Some(KeyInfo { code, name: "RightAlt", xkb: "Alt_R", win_vk: 0, allow_bare: true })
+        97 => .Some(KeyInfo { code, name: "RightCtrl", xkb: "Control_R", win_vk: 0, allow_bare: true })
+        54 => .Some(KeyInfo { code, name: "RightShift", xkb: "Shift_R", win_vk: 0, allow_bare: true })
+        126 => .Some(KeyInfo { code, name: "RightSuper", xkb: "Super_R", win_vk: 0, allow_bare: true })
+        56 => .Some(KeyInfo { code, name: "LeftAlt", xkb: "Alt_L", win_vk: 0, allow_bare: true })
+        29 => .Some(KeyInfo { code, name: "LeftCtrl", xkb: "Control_L", win_vk: 0, allow_bare: true })
+        42 => .Some(KeyInfo { code, name: "LeftShift", xkb: "Shift_L", win_vk: 0, allow_bare: true })
+        125 => .Some(KeyInfo { code, name: "LeftSuper", xkb: "Super_L", win_vk: 0, allow_bare: true })
+        _ => .None
+    }
+}
+
+priv fn parse_key_name(raw: str) -> Option<KeyInfo> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    let code: u16 = match k {
+        "a" => 30, "b" => 48, "c" => 46, "d" => 32, "e" => 18, "f" => 33, "g" => 34
+        "h" => 35, "i" => 23, "j" => 36, "k" => 37, "l" => 38, "m" => 50, "n" => 49
+        "o" => 24, "p" => 25, "q" => 16, "r" => 19, "s" => 31, "t" => 20, "u" => 22
+        "v" => 47, "w" => 17, "x" => 45, "y" => 21, "z" => 44
+        "0" => 11, "1" => 2, "2" => 3, "3" => 4, "4" => 5, "5" => 6, "6" => 7, "7" => 8, "8" => 9, "9" => 10
+        "f1" => 59, "f2" => 60, "f3" => 61, "f4" => 62, "f5" => 63, "f6" => 64
+        "f7" => 65, "f8" => 66, "f9" => 67, "f10" => 68, "f11" => 87, "f12" => 88
+        "f13" => 183, "f14" => 184, "f15" => 185, "f16" => 186, "f17" => 187, "f18" => 188
+        "f19" => 189, "f20" => 190, "f21" => 191, "f22" => 192, "f23" => 193, "f24" => 194
+        "space" | "spc" => 57
+        "tab" => 15
+        "enter" | "return" | "ret" => 28
+        "backspace" | "bksp" => 14
+        "grave" | "backtick" | "`" | "tilde" => 41
+        "minus" | "-" => 12
+        "equal" | "equals" | "=" => 13
+        "leftbracket" | "bracketleft" | "[" => 26
+        "rightbracket" | "bracketright" | "]" => 27
+        "backslash" | "\\" => 43
+        "semicolon" | ";" => 39
+        "apostrophe" | "quote" | "'" => 40
+        "comma" | "," => 51
+        "period" | "dot" | "." => 52
+        "slash" | "/" => 53
+        "capslock" | "caps" | "caps_lock" => 58
+        "scrolllock" | "scrlk" | "scroll_lock" => 70
+        "printscreen" | "prtsc" | "print" | "sysrq" => 99
+        "pause" | "break" => 119
+        "insert" | "ins" => 110
+        "delete" | "del" => 111
+        "home" => 102
+        "end" => 107
+        "pageup" | "pgup" | "prior" => 104
+        "pagedown" | "pgdn" | "next" => 109
+        "up" => 103, "down" => 108, "left" => 105, "right" => 106
+        "menu" | "compose" | "apps" => 127
+        "rightalt" | "right alt" | "ralt" | "alt_r" | "altgr" => 100
+        "rightctrl" | "right ctrl" | "rctrl" | "control_r" | "rcontrol" => 97
+        "rightshift" | "right shift" | "rshift" | "shift_r" => 54
+        "rightsuper" | "right super" | "rsuper" | "super_r" | "rwin" | "rmeta" => 126
+        "leftalt" | "left alt" | "lalt" | "alt_l" => 56
+        "leftctrl" | "left ctrl" | "lctrl" | "control_l" | "lcontrol" => 29
+        "leftshift" | "left shift" | "lshift" | "shift_l" => 42
+        "leftsuper" | "left super" | "lsuper" | "super_l" | "lwin" | "lmeta" => 125
+        _ => 0
+    }
+    if code == 0 { .None } else { key_info_by_code(code) }
+}
+
+priv fn parse_mod_token(raw: str) -> u8 {
+    let k = std.text.ascii_lower_str(raw.trim())
+    match k {
+        "ctrl" | "control" => MOD_CTRL
+        "alt" | "opt" | "option" | "mod1" => MOD_ALT
+        "shift" => MOD_SHIFT
+        "super" | "win" | "meta" | "cmd" | "mod4" => MOD_SUPER
+        _ => 0
+    }
+}
+
+pub fn VoiceHotkey.parse(raw: str) -> Option<VoiceHotkey> {
+    let t = raw.trim()
+    let low = std.text.ascii_lower_str(t)
+    if low.is_empty() || low == "off" || low == "none" || low == "disabled" {
+        return .Some(VoiceHotkey.none())
+    }
+    let parts = Vec.new<str>()
+    for p in t.split("+") {
+        let pt = p.trim()
+        if !pt.is_empty() { parts.push(pt.clone()) }
+    }
+    if parts.len() == 0 { return .None }
+    let mods: u8 = 0
+    let last_i = parts.len() - 1
+    for i in 0..last_i {
+        let mb = parse_mod_token(parts[i])
+        if mb == 0 { return .None }
+        mods = mods | mb
+    }
+    let ki = match parse_key_name(parts[last_i]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    // Reject modifier+same-modifier combos (e.g. "Alt+RightAlt") and bare typing keys
+    let key_mod = modifier_bit(ki.code)
+    if key_mod != 0 && mods != 0 { return .None }
+    if mods == 0 && !ki.allow_bare { return .None }
+    .Some(VoiceHotkey { mods, code: ki.code })
+}
+
+pub fn VoiceHotkey.format(me: VoiceHotkey) -> str {
+    if me.code == 0 { return "" }
+    let ki = match key_info_by_code(me.code) {
+        .Some(v) => v
+        .None => return ""
+    }
+    let out = ""
+    if (me.mods & MOD_CTRL) != 0 { out.push("Ctrl+") }
+    if (me.mods & MOD_ALT) != 0 { out.push("Alt+") }
+    if (me.mods & MOD_SHIFT) != 0 { out.push("Shift+") }
+    if (me.mods & MOD_SUPER) != 0 { out.push("Super+") }
+    out.push(ki.name)
+    out
+}
+
+pub fn VoiceHotkey.display(me: VoiceHotkey) -> str {
+    if me.code == 0 { return "Off" }
+    let f = me.format()
+    if f.is_empty() { "Off" } else { f }
+}
+
+pub fn VoiceHotkey.hypr_mods(me: VoiceHotkey) -> str {
+    let out = ""
+    if (me.mods & MOD_CTRL) != 0 { out.push("CTRL") }
+    if (me.mods & MOD_ALT) != 0 { if !out.is_empty() { out.push(" ") }; out.push("ALT") }
+    if (me.mods & MOD_SHIFT) != 0 { if !out.is_empty() { out.push(" ") }; out.push("SHIFT") }
+    if (me.mods & MOD_SUPER) != 0 { if !out.is_empty() { out.push(" ") }; out.push("SUPER") }
+    out
+}
+
+pub fn VoiceHotkey.hypr_key(me: VoiceHotkey) -> Option<str> {
+    match key_info_by_code(me.code) {
+        .Some(ki) => .Some(ki.xkb)
+        .None => .None
+    }
+}
+
+pub fn VoiceHotkey.sway_combo(me: VoiceHotkey) -> Option<str> {
+    let ki = match key_info_by_code(me.code) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let out = ""
+    if (me.mods & MOD_CTRL) != 0 { out.push("Ctrl+") }
+    if (me.mods & MOD_ALT) != 0 { out.push("Mod1+") }
+    if (me.mods & MOD_SHIFT) != 0 { out.push("Shift+") }
+    if (me.mods & MOD_SUPER) != 0 { out.push("Mod4+") }
+    out.push(ki.xkb)
+    .Some(out)
+}
+
+pub fn VoiceHotkey.win_mods(me: VoiceHotkey) -> u32 {
+    let m: u32 = 0x4000u32 // MOD_NOREPEAT
+    if (me.mods & MOD_ALT) != 0 { m = m | 0x0001u32 }
+    if (me.mods & MOD_CTRL) != 0 { m = m | 0x0002u32 }
+    if (me.mods & MOD_SHIFT) != 0 { m = m | 0x0004u32 }
+    if (me.mods & MOD_SUPER) != 0 { m = m | 0x0008u32 }
+    m
+}
+
+pub fn VoiceHotkey.win_vk(me: VoiceHotkey) -> u32 {
+    match key_info_by_code(me.code) {
+        .Some(ki) => ki.win_vk.to_u32()
+        .None => 0
+    }
+}
+
+// Reverse-map Win32 VK + extended flag into Linux evdev KEY_* for Windows press-to-bind capture.
+pub fn win_vk_to_evdev(vk: u16, extended: bool) -> u16 {
+    if vk >= 0x41 && vk <= 0x5A {
+        let letters: [u16; 26] = [
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+            49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+        ]
+        return letters[(vk - 0x41).to_u64()]
+    }
+    if vk == 0x30 { return 11 }
+    if vk >= 0x31 && vk <= 0x39 { return (vk - 0x31) + 2 }
+    if vk >= 0x70 && vk <= 0x79 { return (vk - 0x70) + 59 }
+    if vk == 0x7A { return 87 }
+    if vk == 0x7B { return 88 }
+    if vk >= 0x7C && vk <= 0x87 { return (vk - 0x7C) + 183 }
+    match vk {
+        0x1B => 1   // ESC
+        0x08 => 14  // BACKSPACE
+        0x09 => 15  // TAB
+        0x0D => 28  // RETURN
+        0x20 => 57  // SPACE
+        0x14 => 58  // CAPSLOCK
+        0x91 => 70  // SCROLL
+        0x2C => 99  // PRINTSCREEN
+        0x13 => 119 // PAUSE
+        0x2D => 110 // INSERT
+        0x2E => 111 // DELETE
+        0x24 => 102 // HOME
+        0x23 => 107 // END
+        0x21 => 104 // PAGEUP
+        0x22 => 109 // PAGEDOWN
+        0x26 => 103 // UP
+        0x28 => 108 // DOWN
+        0x25 => 105 // LEFT
+        0x27 => 106 // RIGHT
+        0x5D => 127 // MENU
+        0xC0 => 41  // GRAVE
+        0xBD => 12  // MINUS
+        0xBB => 13  // EQUAL
+        0xDB => 26  // [
+        0xDD => 27  // ]
+        0xDC => 43  // \
+        0xBA => 39  // ;
+        0xDE => 40  // '
+        0xBC => 51  // ,
+        0xBE => 52  // .
+        0xBF => 53  // /
+        0x11 => if extended { 97 } else { 29 }  // CTRL
+        0xA2 => 29
+        0xA3 => 97
+        0x12 => if extended { 100 } else { 56 } // ALT
+        0xA4 => 56
+        0xA5 => 100
+        0x10 => if extended { 54 } else { 42 }  // SHIFT
+        0xA0 => 42
+        0xA1 => 54
+        0x5B => 125 // LWIN
+        0x5C => 126 // RWIN
+        _ => 0
+    }
+}
+
+// =========================================================================
+// Press-to-bind capture state machine (shared by Wayland & Win32 settings UI)
+// =========================================================================
+
+@derive(Copy, Eq)
+pub enum CaptureOutcome {
+    Pending
+    Cancelled
+    Cleared
+    Captured { hotkey: VoiceHotkey }
+    Rejected
+}
+
+@derive(Copy)
+pub struct KeyCapture {
+    pub active: bool
+    pub held_mods: u8
+    pub pending_mod_code: u16
+    pub saw_non_mod: bool
+}
+
+pub fn KeyCapture.idle() -> KeyCapture {
+    KeyCapture { active: false, held_mods: 0, pending_mod_code: 0, saw_non_mod: false }
+}
+
+pub fn KeyCapture.begin(mut me: KeyCapture) {
+    me.active = true
+    me.held_mods = 0
+    me.pending_mod_code = 0
+    me.saw_non_mod = false
+}
+
+pub fn KeyCapture.stop(mut me: KeyCapture) {
+    me.active = false
+    me.held_mods = 0
+    me.pending_mod_code = 0
+    me.saw_non_mod = false
+}
+
+pub fn KeyCapture.on_key(mut me: KeyCapture, code: u16, pressed: bool) -> CaptureOutcome {
+    if !me.active || code == 0 { return .Pending }
+    let mb = modifier_bit(code)
+    if mb != 0 {
+        if pressed {
+            if me.held_mods == 0 && !me.saw_non_mod {
+                me.pending_mod_code = code
+            } else {
+                me.pending_mod_code = 0
+            }
+            me.held_mods = me.held_mods | mb
+        } else {
+            let was_solo = me.pending_mod_code == code && !me.saw_non_mod && me.held_mods == mb
+            me.held_mods = me.held_mods & (0xFFu8 ^ mb)
+            if was_solo {
+                me.stop()
+                return .Captured { hotkey: VoiceHotkey { mods: 0, code } }
+            }
+            if me.held_mods == 0 {
+                me.pending_mod_code = 0
+                me.saw_non_mod = false
+            }
+        }
+        return .Pending
+    }
+    if !pressed { return .Pending }
+    me.saw_non_mod = true
+    me.pending_mod_code = 0
+    if code == osk.key.KEY_ESC && me.held_mods == 0 {
+        me.stop()
+        return .Cancelled
+    }
+    if code == osk.key.KEY_BACKSPACE && me.held_mods == 0 {
+        me.stop()
+        return .Cleared
+    }
+    let ki = match key_info_by_code(code) {
+        .Some(v) => v
+        .None => return .Rejected
+    }
+    if me.held_mods == 0 && !ki.allow_bare {
+        return .Rejected
+    }
+    let hk = VoiceHotkey { mods: me.held_mods, code }
+    me.stop()
+    .Captured { hotkey: hk }
+}
+
+// =========================================================================
+// Live global hotkey backend for kura-voice daemon (Linux: Hyprland / Sway / evdev)
+// =========================================================================
+
+priv const O_RDONLY_NONBLOCK: i32 = 2048 // Linux O_RDONLY (0) | O_NONBLOCK (2048)
+priv const EVIOCGBIT_0: u64 = 0x80084520
+priv const EVIOCGBIT_KEY: u64 = 0x80404521
+priv const EVIOCGNAME_64: u64 = 0x80404506
+priv const EV_KEY_TYPE: u16 = 1
+priv const POLLIN_EV: i16 = 1
+
+priv fn bit_set(buf: [u8], bit: u64) -> bool {
+    let idx = bit / 8
+    if idx >= buf.len() { return false }
+    (buf[idx] & (1u8 << (bit % 8).to_u8())) != 0
+}
+
+priv fn cstr_prefix_eq(buf: [u8], target: str) -> bool {
+    let tb: [u8] = target
+    if tb.len() >= buf.len() { return false }
+    for i in 0..tb.len() {
+        if buf[i] != tb[i] { return false }
+    }
+    buf[tb.len()] == 0
+}
+
+priv fn is_keyboard_evdev(fd: i32) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) { return false }
+    let name = [0u8; 64]
+    if osk.platform.Native.ioctl_buf(fd, EVIOCGNAME_64, mut name) > 0 {
+        // Never listen to Kura's own virtual uinput keyboard
+        if cstr_prefix_eq(name, "osk") { return false }
+    }
+    let evbits = [0u8; 8]
+    if osk.platform.Native.ioctl_buf(fd, EVIOCGBIT_0, mut evbits) < 0 { return false }
+    if !bit_set(evbits, 1) { return false } // EV_KEY
+    let keybits = [0u8; 64]
+    if osk.platform.Native.ioctl_buf(fd, EVIOCGBIT_KEY, mut keybits) < 0 { return false }
+    // Require standard keyboard keys (Space + A, or F8) so mice/power buttons are skipped
+    (bit_set(keybits, 57) && bit_set(keybits, 30)) || bit_set(keybits, 66)
+}
+
+pub fn open_evdev_keyboards() -> Vec<i32> needs { osk.platform.Native } {
+    let fds = Vec.new<i32>()
+    if !(std.os.target() is .Linux) { return fds }
+    for idx in 0..64u64 {
+        let p = "/dev/input/event$idx"
+        let fd = provide { std.mem.Arena } {
+            try {
+                let cs = std.ffi.CStr.from_str(p)?
+                osk.platform.Native.open_fd(cs, O_RDONLY_NONBLOCK, 0)
+            } catch { std.Malformed { .. } => -1i32 }
+        }
+        if fd < 0 { continue }
+        if is_keyboard_evdev(fd) {
+            fds.push(fd)
+            if fds.len() >= 16 { break }
+        } else {
+            let _ = osk.platform.Native.close_fd(fd)
+        }
+    }
+    fds
+}
+
+@derive(Copy)
+pub struct EvdevTracker {
+    pub hotkey: VoiceHotkey
+    pub mode: HotkeyMode
+    pub stop_only: bool
+    pub active: bool
+    pub lctrl: bool
+    pub rctrl: bool
+    pub lalt: bool
+    pub ralt: bool
+    pub lshift: bool
+    pub rshift: bool
+    pub lsuper: bool
+    pub rsuper: bool
+    pub held_down: bool
+}
+
+pub fn EvdevTracker.new(hotkey: VoiceHotkey, mode: HotkeyMode, stop_only: bool, active: bool) -> EvdevTracker {
+    EvdevTracker {
+        hotkey, mode, stop_only, active,
+        lctrl: false, rctrl: false, lalt: false, ralt: false,
+        lshift: false, rshift: false, lsuper: false, rsuper: false,
+        held_down: false,
+    }
+}
+
+priv fn EvdevTracker.mods(me: EvdevTracker) -> u8 {
+    let m: u8 = 0
+    if me.lctrl || me.rctrl { m = m | MOD_CTRL }
+    if me.lalt || me.ralt { m = m | MOD_ALT }
+    if me.lshift || me.rshift { m = m | MOD_SHIFT }
+    if me.lsuper || me.rsuper { m = m | MOD_SUPER }
+    m
+}
+
+// Returns: 0=none, 1=toggle, 2=start, 3=stop
+pub fn EvdevTracker.on_event(mut me: EvdevTracker, code: u16, value: i32) -> i32 {
+    if value != 0 && value != 1 { return 0 } // ignore key-repeat (2)
+    let down = value == 1
+    let prev_mods = me.mods()
+    match code {
+        29 => { me.lctrl = down }
+        97 => { me.rctrl = down }
+        56 => { me.lalt = down }
+        100 => { me.ralt = down }
+        42 => { me.lshift = down }
+        54 => { me.rshift = down }
+        125 => { me.lsuper = down }
+        126 => { me.rsuper = down }
+        _ => {}
+    }
+    if !me.active || !me.hotkey.is_bound() { return 0 }
+    let hk = me.hotkey
+    let is_mod_target = modifier_bit(hk.code) != 0
+
+    if down {
+        if me.stop_only {
+            // Track press when compositor owns start so releasing modifier-first still stops hold mode
+            if me.mode is .Hold && code == hk.code && (is_mod_target || prev_mods == hk.mods) {
+                me.held_down = true
+            }
+            return 0
+        }
+        if code == hk.code {
+            let mods_match = if is_mod_target { prev_mods == 0 } else { prev_mods == hk.mods }
+            if mods_match {
+                if me.mode is .Toggle {
+                    return 1
+                }
+                if !me.held_down {
+                    me.held_down = true
+                    return 2
+                }
+            }
+        }
+        return 0
+    }
+
+    // Key release: end Hold (push-to-talk) when main key OR any required modifier is released
+    if me.mode is .Hold && me.held_down {
+        let released_main = code == hk.code
+        let lost_mod = (hk.mods != 0) && ((me.mods() & hk.mods) != hk.mods)
+        if released_main || lost_mod {
+            me.held_down = false
+            return 3
+        }
+    }
+    0
+}
+
+priv fn run_cmd_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn voice_exec_cmd() -> str needs { std.sys.Fs, osk.platform.Native } {
+    let exe = osk.platform.current_exe_path_linux()
+    if !exe.is_empty() {
+        let dir = try { std.path.parent(exe)? } catch { std.NotFound { .. } => "" }
+        if !dir.is_empty() {
+            let helper = std.path.join(dir, "kura-voice")
+            let ok = try { std.sys.Fs.exists(helper)? } catch { std.sys.IoError { .. } => false }
+            if ok { return helper }
+        }
+        return "$exe --voice-daemon"
+    }
+    "kura-voice"
+}
+
+// Tracks an active compositor-native binding (Hyprland or Sway) so it can be cleanly
+// updated or unbound on reload/shutdown.
+pub struct CompositorBind {
+    pub backend: i32 // 0=none, 1=hyprland, 2=sway
+    pub hotkey: VoiceHotkey
+    pub mode: HotkeyMode
+}
+
+pub fn CompositorBind.none() -> CompositorBind {
+    CompositorBind { backend: 0, hotkey: VoiceHotkey.none(), mode: .Toggle }
+}
+
+pub fn CompositorBind.unbind(mut me: CompositorBind) needs { std.sys.Process } {
+    if !(std.os.target() is .Linux) || me.backend == 0 || !me.hotkey.is_bound() {
+        me.backend = 0
+        me.hotkey = VoiceHotkey.none()
+        return
+    }
+    if me.backend == 1 {
+        if me.hotkey.hypr_key() is .Some(key) {
+            let spec = "${me.hotkey.hypr_mods()}, $key"
+            let args: Vec<str> = ["keyword", "unbind", spec]
+            let _ = run_cmd_quiet("hyprctl", args)
+        }
+    } else if me.backend == 2 {
+        if me.hotkey.sway_combo() is .Some(combo) {
+            let a1: Vec<str> = ["unbindsym", combo.clone()]
+            let _ = run_cmd_quiet("swaymsg", a1)
+            if me.mode is .Hold {
+                let a2: Vec<str> = ["unbindsym", "--release", combo]
+                let _ = run_cmd_quiet("swaymsg", a2)
+            }
+        }
+    }
+    me.backend = 0
+    me.hotkey = VoiceHotkey.none()
+}
+
+pub fn CompositorBind.bind(mut me: CompositorBind, hk: VoiceHotkey, mode: HotkeyMode) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, osk.platform.Native } {
+    me.unbind()
+    if !(std.os.target() is .Linux) || !hk.is_bound() { return false }
+    let cmd = voice_exec_cmd()
+
+    if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(sig) {
+        if !sig.trim().is_empty() {
+            if hk.hypr_key() is .Some(key) {
+                let hm = hk.hypr_mods()
+                if mode is .Toggle {
+                    let spec = "$hm, $key, exec, $cmd --toggle"
+                    let args: Vec<str> = ["keyword", "bind", spec]
+                    if run_cmd_quiet("hyprctl", args) {
+                        me.backend = 1
+                        me.hotkey = hk
+                        me.mode = mode
+                        return true
+                    }
+                } else {
+                    let s1 = "$hm, $key, exec, $cmd --start"
+                    let s2 = "$hm, $key, exec, $cmd --stop"
+                    let a1: Vec<str> = ["keyword", "bind", s1]
+                    let a2: Vec<str> = ["keyword", "bindr", s2]
+                    if run_cmd_quiet("hyprctl", a1) {
+                        let _ = run_cmd_quiet("hyprctl", a2)
+                        me.backend = 1
+                        me.hotkey = hk
+                        me.mode = mode
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    if std.sys.Env.var("SWAYSOCK") is .Some(ss) {
+        if !ss.trim().is_empty() {
+            if hk.sway_combo() is .Some(combo) {
+                if mode is .Toggle {
+                    let args: Vec<str> = ["bindsym", combo, "exec", "$cmd --toggle"]
+                    if run_cmd_quiet("swaymsg", args) {
+                        me.backend = 2
+                        me.hotkey = hk
+                        me.mode = mode
+                        return true
+                    }
+                } else {
+                    let a1: Vec<str> = ["bindsym", combo.clone(), "exec", "$cmd --start"]
+                    let a2: Vec<str> = ["bindsym", "--release", combo, "exec", "$cmd --stop"]
+                    if run_cmd_quiet("swaymsg", a1) {
+                        let _ = run_cmd_quiet("swaymsg", a2)
+                        me.backend = 2
+                        me.hotkey = hk
+                        me.mode = mode
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Drain 24-byte Linux input_event structs from a non-blocking evdev fd.
+pub fn poll_evdev_fd(fd: i32, mut tracker: EvdevTracker, mut out_actions: Vec<i32>) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) || fd < 0 { return }
+    let buf = [0u8; 384] // 16 * 24-byte input_event
+    loop {
+        let n = osk.platform.Native.read_fd(fd, mut buf)
+        if n < 24 { break }
+        let count = n.to_u64() / 24
+        for i in 0..count {
+            let off = i * 24
+            let ev_type = std.bytes.load_u16_le(buf, off + 16)
+            if ev_type != EV_KEY_TYPE { continue }
+            let code = std.bytes.load_u16_le(buf, off + 18)
+            let val = std.bytes.load_u32_le(buf, off + 20).to_i32()
+            let act = tracker.on_event(code, val)
+            if act != 0 { out_actions.push(act) }
+        }
+    }
+}
+
+pub fn build_evdev_pollfds(wake_fd: i32, kb_fds: view Vec<i32>) -> Vec<osk.platform.PollFd> {
+    let out = Vec.with_capacity<osk.platform.PollFd>(kb_fds.len() + 1)
+    out.push(osk.platform.PollFd { fd: wake_fd, events: POLLIN_EV, revents: 0 })
+    for i in 0..kb_fds.len() {
+        out.push(osk.platform.PollFd { fd: kb_fds[i], events: POLLIN_EV, revents: 0 })
+    }
+    out
+}
+
+test "voice hotkey parse, format, and compositor strings" {
+    let def = VoiceHotkey.default()
+    assert def.format() == "Alt+Space"
+    assert def.display() == "Alt+Space"
+    assert def.hypr_mods() == "ALT"
+    assert def.hypr_key() == .Some("space")
+    assert def.sway_combo() == .Some("Mod1+space")
+    assert def.win_vk() == 0x20
+
+    assert VoiceHotkey.parse("alt + space") == .Some(def)
+    assert VoiceHotkey.parse("off") == .Some(VoiceHotkey.none())
+    assert VoiceHotkey.parse("") == .Some(VoiceHotkey.none())
+    assert VoiceHotkey.parse("F8") == .Some(VoiceHotkey { mods: 0, code: osk.key.KEY_F8 })
+    assert VoiceHotkey.parse("ctrl+shift+v") == .Some(VoiceHotkey { mods: MOD_CTRL | MOD_SHIFT, code: osk.key.KEY_V })
+    assert VoiceHotkey.parse("Super+Shift+F23") == .Some(VoiceHotkey { mods: MOD_SUPER | MOD_SHIFT, code: KEY_F23 })
+    assert VoiceHotkey.parse("RightAlt") == .Some(VoiceHotkey { mods: 0, code: osk.key.KEY_RIGHTALT })
+    assert VoiceHotkey.parse("RightCtrl") == .Some(VoiceHotkey { mods: 0, code: osk.key.KEY_RIGHTCTRL })
+
+    // Bare typing keys and invalid combinations are rejected
+    assert VoiceHotkey.parse("a") is .None
+    assert VoiceHotkey.parse("space") is .None
+    assert VoiceHotkey.parse("esc") is .None
+    assert VoiceHotkey.parse("Alt+RightAlt") is .None
+
+    assert HotkeyMode.from_str("hold") is .Hold
+    assert HotkeyMode.from_str("ptt") is .Hold
+    assert HotkeyMode.from_str("toggle") is .Toggle
+}
+
+test "press-to-bind capture handles chords, bare function keys, solo modifiers, cancel, and clear" {
+    let cap = KeyCapture.idle()
+    cap.begin()
+    assert cap.on_key(osk.key.KEY_LEFTALT, true) is .Pending
+    assert cap.on_key(osk.key.KEY_SPACE, true) == .Captured { hotkey: VoiceHotkey.default() }
+    assert !cap.active
+
+    // Solo right-alt tap binds RightAlt on release
+    cap.begin()
+    assert cap.on_key(osk.key.KEY_RIGHTALT, true) is .Pending
+    assert cap.on_key(osk.key.KEY_RIGHTALT, false) == .Captured { hotkey: VoiceHotkey { mods: 0, code: osk.key.KEY_RIGHTALT } }
+
+    // Bare letter rejected, stays active; Esc cancels; Backspace clears to Off
+    cap.begin()
+    assert cap.on_key(osk.key.KEY_A, true) is .Rejected
+    assert cap.active
+    assert cap.on_key(osk.key.KEY_ESC, true) is .Cancelled
+    assert !cap.active
+
+    cap.begin()
+    assert cap.on_key(osk.key.KEY_BACKSPACE, true) is .Cleared
+    assert !cap.active
+}
+
+test "evdev tracker triggers toggle and hold modes including modifier-first release" {
+    let t = EvdevTracker.new(VoiceHotkey.default(), .Toggle, false, true)
+    assert t.on_event(osk.key.KEY_LEFTALT, 1) == 0
+    assert t.on_event(osk.key.KEY_SPACE, 1) == 1 // toggle
+    assert t.on_event(osk.key.KEY_SPACE, 2) == 0 // repeat ignored
+    assert t.on_event(osk.key.KEY_SPACE, 0) == 0
+    assert t.on_event(osk.key.KEY_LEFTALT, 0) == 0
+
+    let h = EvdevTracker.new(VoiceHotkey.default(), .Hold, false, true)
+    assert h.on_event(osk.key.KEY_LEFTALT, 1) == 0
+    assert h.on_event(osk.key.KEY_SPACE, 1) == 2 // start
+    // Releasing Alt before Space must still stop hold mode!
+    assert h.on_event(osk.key.KEY_LEFTALT, 0) == 3 // stop
+    assert h.on_event(osk.key.KEY_SPACE, 0) == 0
+}

@@ -17,6 +17,8 @@ pub struct Config {
     pub tab_accepts_prediction: bool
     pub remove_fillers: bool
     pub stream_dictation: bool
+    pub voice_hotkey: str
+    pub voice_hotkey_mode: osk.hotkey.HotkeyMode
     pub auto_check_updates: bool
 }
 
@@ -36,6 +38,8 @@ pub fn Config.default() -> Config {
         tab_accepts_prediction: true,
         remove_fillers: true,
         stream_dictation: true,
+        voice_hotkey: osk.hotkey.VoiceHotkey.default().format(),
+        voice_hotkey_mode: .Toggle,
         auto_check_updates: true,
     }
 }
@@ -157,6 +161,18 @@ pub fn parse_json(bytes: [u8]) -> Config {
         }
     } catch { std.json.Bad { .. } => {} }
     let _ = try {
+        if c.get_field("voice_hotkey")? is .Some(f) {
+            if osk.hotkey.VoiceHotkey.parse(f.as_str()?) is .Some(hk) {
+                cfg.voice_hotkey = hk.format()
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    let _ = try {
+        if c.get_field("voice_hotkey_mode")? is .Some(f) {
+            cfg.voice_hotkey_mode = osk.hotkey.HotkeyMode.from_str(f.as_str()?)
+        }
+    } catch { std.json.Bad { .. } => {} }
+    let _ = try {
         if c.get_field("auto_check_updates")? is .Some(f) {
             cfg.auto_check_updates = f.as_bool()?
         }
@@ -214,6 +230,8 @@ pub fn format_json(cfg: Config, width: i32, height: i32) -> str {
     b.push_str("  \"always_on_top\": "); if cfg.always_on_top { b.push_str("true") } else { b.push_str("false") }; b.push_str(",\n")
     b.push_str("  \"remove_fillers\": "); if cfg.remove_fillers { b.push_str("true") } else { b.push_str("false") }; b.push_str(",\n")
     b.push_str("  \"stream_dictation\": "); if cfg.stream_dictation { b.push_str("true") } else { b.push_str("false") }; b.push_str(",\n")
+    b.push_str("  \"voice_hotkey\": "); osk.geometry.push_json_str(mut b, cfg.voice_hotkey); b.push_str(",\n")
+    b.push_str("  \"voice_hotkey_mode\": "); osk.geometry.push_json_str(mut b, cfg.voice_hotkey_mode.as_str()); b.push_str(",\n")
     b.push_str("  \"auto_check_updates\": "); if cfg.auto_check_updates { b.push_str("true") } else { b.push_str("false") }; b.push_str("\n}\n")
     try { b.into_str()? } catch { std.Malformed { .. } => "{}" }
 }
@@ -250,6 +268,8 @@ test "config json round trip" {
         cfg.tab_accepts_prediction = false
         cfg.remove_fillers = false
         cfg.stream_dictation = false
+        cfg.voice_hotkey = "F8"
+        cfg.voice_hotkey_mode = .Hold
         save_to(p, cfg, 900, 300)?
         let loaded = load_from(p)
         assert loaded.theme_idx == 7
@@ -261,6 +281,11 @@ test "config json round trip" {
         assert loaded.req_w == 900 && loaded.req_h == 300
         assert !loaded.prediction && !loaded.tab_accepts_prediction
         assert !loaded.remove_fillers && !loaded.stream_dictation
+        assert loaded.voice_hotkey == "F8" && (loaded.voice_hotkey_mode is .Hold)
+
+        // Default config binds Alt+Space in toggle mode
+        let def = Config.default()
+        assert def.voice_hotkey == "Alt+Space" && (def.voice_hotkey_mode is .Toggle)
 
         // Windows Notepad/PowerShell UTF-8 BOM + CRLF must parse cleanly
         let bom = std.bytes.Bytes.new()

@@ -401,6 +401,25 @@ priv fn draw_menu(g: osk.gfx.Canvas, s: osk.state.OskState, geom: osk.geometry.G
     draw_toggle(g, mr.sw_stream_dictation, "Stream voice", s.tog_stream, mr.scale, t)
     draw_toggle(g, mr.sw_remove_fillers, "Remove filler words", s.tog_fillers, mr.scale, t)
 
+    // Voice activation hotkey row (Toggle/Hold + Press-to-bind button)
+    let vk_lbl = osk.geometry.Rect { x: mr.opening_heading_x, y: mr.voice_mode_toggle.y, w: (mr.voice_mode_toggle.x - mr.opening_heading_x - 4.0).max(0.0), h: mr.voice_mode_toggle.h }
+    draw_text(g, vk_lbl, "Voice key", 12.0 * mr.scale, 500, rgb(t.key_txt), 1)
+    let vm_seg_x = mr.voice_mode_toggle.x - 2.0 * mr.scale
+    let vm_seg_w = mr.voice_mode_toggle.w + mr.voice_mode_hold.w + 4.0 * mr.scale
+    g.round_rect(vm_seg_x, mr.voice_mode_toggle.y - 2.0 * mr.scale, vm_seg_w, mr.voice_mode_toggle.h + 4.0 * mr.scale, 7.0 * mr.scale, rgb(t.key_mod), 0, 0.0)
+    let vm_pill_x = mr.voice_mode_toggle.x + (mr.voice_mode_hold.x - mr.voice_mode_toggle.x) * s.voice_mode_anim
+    g.round_rect(vm_pill_x, mr.voice_mode_toggle.y, mr.voice_mode_toggle.w, mr.voice_mode_toggle.h, 5.0 * mr.scale, rgb(t.accent), 0, 0.0)
+    draw_text(g, mr.voice_mode_toggle, "Toggle", 11.5 * mr.scale, 500, rgb(mix(t.ink, t.key_txt, s.voice_mode_anim)), 0)
+    draw_text(g, mr.voice_mode_hold, "Hold", 11.5 * mr.scale, 500, rgb(mix(t.key_txt, t.ink, s.voice_mode_anim)), 0)
+
+    let cap_on = s.voice_capture.active
+    let vk_text = if cap_on { "Press keys…" } else { s.voice_hotkey.display() }
+    let vk_bg = if cap_on { rgba(t.accent, 0.18) } else { rgb(t.key) }
+    let vk_bd = if cap_on { rgb(t.accent) } else { rgb(t.edge) }
+    let vk_fg = if cap_on { rgb(t.accent) } else if s.voice_hotkey.is_bound() { rgb(t.key_txt) } else { rgb(t.mod_txt) }
+    g.round_rect(mr.voice_key_btn.x, mr.voice_key_btn.y, mr.voice_key_btn.w, mr.voice_key_btn.h, 6.0 * mr.scale, vk_bg, vk_bd, if cap_on { 1.4 } else { 1.0 })
+    draw_text(g, mr.voice_key_btn, vk_text, 11.5 * mr.scale, if cap_on { 600 } else { 500 }, vk_fg, 0)
+
     // Navigation row with smooth sliding Left/Right thumb
     let nav_lbl = osk.geometry.Rect { x: mr.opening_heading_x, y: mr.nav_left.y, w: (mr.nav_left.x - mr.opening_heading_x - 4.0).max(0.0), h: mr.nav_left.h }
     draw_text(g, nav_lbl, "Navigation keys", 12.0 * mr.scale, 500, rgb(t.key_txt), 1)

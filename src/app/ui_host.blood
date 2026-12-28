@@ -57,6 +57,11 @@ priv fn OverlayHost.set_layer(mut me: OverlayHost, on_top: bool) needs { osk.pla
     if me.wl.len() > 0 { me.wl[0].set_layer(on_top) }
 }
 
+priv fn OverlayHost.set_keyboard_capture(mut me: OverlayHost, active: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.win.len() > 0 { me.win[0].set_keyboard_capture(active); return }
+    if me.wl.len() > 0 { me.wl[0].set_keyboard_capture(active) }
+}
+
 priv fn OverlayHost.set_geometry(mut me: OverlayHost, px: i32, py: i32, w: i32, h: i32) needs { osk.platform.Native, std.Unsafe } {
     if me.win.len() > 0 { me.win[0].set_geometry(px, py, w, h); return }
     if me.wl.len() > 0 { me.wl[0].set_geometry(px, py, w, h) }
@@ -450,6 +455,8 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                     break
                 } else if ev.kind == 8 {
                     state.release_all_held()
+                } else if ev.kind == 10 {
+                    state.on_host_key(ev.a.to_u16(), ev.b > 0.5, tnow)
                 }
             }
             if state.quit_requested { break }
@@ -529,6 +536,19 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 stop_flag.with { a => a.store(true, .Release) }
             }
 
+            if state.voice_capture_dirty {
+                state.voice_capture_dirty = false
+                host.set_keyboard_capture(state.voice_capture.active)
+                if state.voice_capture.active {
+                    osk.voice.notify_daemon_suspend_hotkey()
+                } else {
+                    osk.voice.notify_daemon_reload()
+                }
+            }
+            if state.voice_hotkey_dirty {
+                state.voice_hotkey_dirty = false
+                osk.voice.notify_daemon_reload()
+            }
             if state.layer_dirty {
                 state.layer_dirty = false
                 host.set_layer(state.always_on_top)

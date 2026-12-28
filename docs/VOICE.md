@@ -29,16 +29,28 @@ systemctl --user enable --now kura-voice.service
 Control the running daemon from any hotkey or script:
 
 ```bash
-kura-voice --toggle    # Start or stop recording
-kura-voice --start     # Start recording (push-to-talk key down)
-kura-voice --stop      # Stop & finish insertion (push-to-talk key up)
-kura-voice --cancel    # Cancel current recording without inserting
-kura-voice --undo      # Undo the last dictated insertion
-kura-voice --status    # Print loading | idle | recording | finalizing
-kura-voice --quit      # Stop the daemon
+kura-voice --toggle           # Start or stop recording
+kura-voice --start            # Start recording (push-to-talk key down)
+kura-voice --stop             # Stop & finish insertion (push-to-talk key up)
+kura-voice --cancel           # Cancel current recording without inserting
+kura-voice --undo             # Undo the last dictated insertion
+kura-voice --bind Alt+Space   # Bind global activation hotkey (or F8, RightAlt, Ctrl+Shift+V, off)
+kura-voice --mode hold        # Switch between toggle and hold (push-to-talk)
+kura-voice --hotkey           # Show current hotkey and mode
+kura-voice --status           # Print loading | idle | recording | finalizing
+kura-voice --quit             # Stop the daemon
 ```
 
-### Example Hotkeys (Linux Wayland)
+### Global Activation Hotkey (Linux & Windows)
+
+`kura-voice` binds **`Alt+Space`** (toggle mode) automatically when running:
+- **Settings UI**: Open Kura's Control Center menu, choose **Toggle** or **Hold**, and click the **Voice key** button to press any key or chord (`Esc` cancels, `Backspace` or right-click disables).
+- **CLI**: `kura-voice --bind F8 --mode hold` (updates `config.json` and reloads the running daemon live).
+- **Backends**: Live compositor bindings on **Hyprland** (`hyprctl`) and **Sway** (`swaymsg`), Linux `evdev` (`/dev/input/event*`) fallback on other Wayland/X11 sessions, and native Win32 `RegisterHotKey` on **Windows**.
+
+### Manual Compositor Hotkeys (Optional)
+
+If you prefer managing shortcuts in your compositor config instead, disable Kura's built-in binding (`kura-voice --bind off`) and bind directly:
 
 - **Hyprland**:
   ```ini

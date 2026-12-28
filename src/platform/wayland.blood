@@ -39,10 +39,13 @@ priv const WL_SURFACE_COMMIT: u16 = 6
 priv const WL_SURFACE_DAMAGE_BUFFER: u16 = 9
 priv const WL_REGION_DESTROY: u16 = 0
 priv const WL_SEAT_GET_POINTER: u16 = 0
+priv const WL_SEAT_GET_KEYBOARD: u16 = 1
 priv const WL_SEAT_GET_TOUCH: u16 = 2
 priv const WL_SEAT_CAP_POINTER: u32 = 1
+priv const WL_SEAT_CAP_KEYBOARD: u32 = 2
 priv const WL_SEAT_CAP_TOUCH: u32 = 4
 priv const WL_POINTER_RELEASE: u16 = 1
+priv const WL_KEYBOARD_RELEASE: u16 = 0
 priv const WL_TOUCH_RELEASE: u16 = 0
 
 priv const ZWLR_LAYER_SHELL_GET_LAYER_SURFACE: u16 = 0
@@ -587,7 +590,7 @@ pub fn ShmFrame.ensure(mut me: ShmFrame, mut conn: WlConn, shm_id: u32, bw: i32,
 
 @derive(Copy)
 pub struct HostEvent {
-    pub kind: i32 // 1=motion, 2=button, 3=leave, 4=rel, 5=configure, 6=scroll, 7=closed
+    pub kind: i32 // 1=motion, 2=button, 3=leave, 4=rel, 5=configure, 6=scroll, 7=closed, 8=suspend, 9=hotkey, 10=key(code,pressed)
     pub a: f64
     pub b: f64
     pub c: f64
@@ -611,8 +614,10 @@ pub struct WlHost {
     pub frac_id: u32
     pub viewport_id: u32
     pub pointer_id: u32
+    pub keyboard_id: u32
     pub touch_id: u32
     pub rel_id: u32
+    pub click_through: bool
 
     pub frame0: ShmFrame
     pub frame1: ShmFrame
@@ -717,6 +722,11 @@ priv fn WlHost.dispatch_event(mut me: WlHost, ev: WireEvent) needs { osk.platfor
                 me.rel_id = rid
             }
         }
+        if !me.click_through && (caps & WL_SEAT_CAP_KEYBOARD) != 0 && me.keyboard_id == 0 {
+            let kid = me.conn.alloc_id()
+            let _ = me.conn.send_u32(me.seat_id, WL_SEAT_GET_KEYBOARD, kid)
+            me.keyboard_id = kid
+        }
         if (caps & WL_SEAT_CAP_TOUCH) != 0 && me.touch_id == 0 {
             let tid = me.conn.alloc_id()
             let _ = me.conn.send_u32(me.seat_id, WL_SEAT_GET_TOUCH, tid)
@@ -769,6 +779,14 @@ priv fn WlHost.dispatch_event(mut me: WlHost, ev: WireEvent) needs { osk.platfor
                 let val = fixed_to_f64(std.bytes.load_u32_le(p, 8).to_i32())
                 me.push_ev(6, val, 0.0, 0.0, 0.0)
             }
+        }
+        return
+    }
+    if ev.obj_id == me.keyboard_id && me.keyboard_id != 0 {
+        if ev.opcode == 3 && p.len() >= 16 { // wl_keyboard.key(serial, time, key, state)
+            let key = std.bytes.load_u32_le(p, 8).to_f64()
+            let st = std.bytes.load_u32_le(p, 12).to_f64()
+            me.push_ev(10, key, st, 0.0, 0.0)
         }
         return
     }
@@ -863,7 +881,8 @@ pub fn WlHost.init_with_conn_anchored(
         layer_shell_id: 0, layer_shell_ver: 0,
         frac_mgr_id: 0, viewporter_id: 0, rel_mgr_id: 0,
         surface_id: 0, layer_id: 0, frac_id: 0, viewport_id: 0,
-        pointer_id: 0, touch_id: 0, rel_id: 0,
+        pointer_id: 0, keyboard_id: 0, touch_id: 0, rel_id: 0,
+        click_through,
         frame0: ShmFrame.empty(), frame1: ShmFrame.empty(), active_frame: -1,
         frame_callback: 0, frame_pending: false,
         width: w, height: h, pos_x: margin_left, pos_y: margin_top, scale_120: 120,
@@ -977,6 +996,15 @@ pub fn WlHost.set_layer(mut me: WlHost, always_on_top: bool) needs { osk.platfor
     }
 }
 
+pub fn WlHost.set_keyboard_capture(mut me: WlHost, active: bool) needs { osk.platform.Native, std.Unsafe } {
+    if me.layer_id == 0 || me.surface_id == 0 { return }
+    // EXCLUSIVE (2) grabs keyboard focus immediately for press-to-bind; NONE (0) restores non-activating overlay.
+    let mode: u32 = if active { 2 } else { 0 }
+    let _ = me.conn.send_u32(me.layer_id, ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, mode)
+    let _ = me.conn.send_empty(me.surface_id, WL_SURFACE_COMMIT)
+    let _ = me.conn.flush()
+}
+
 pub fn WlHost.begin_frame(mut me: WlHost) -> Option<osk.gfx.Canvas> needs { osk.platform.Native, std.Unsafe } {
     if me.surface_id == 0 || !me.configured { return .None }
     // Keep redraw_needed set until wl_buffer.release frees a buffer.
@@ -1088,6 +1116,7 @@ pub fn WlHost.destroy(mut me: WlHost) needs { osk.platform.Native, std.Unsafe } 
     me.frame1.destroy(mut me.conn)
     if me.rel_id != 0 { let _ = me.conn.send_empty(me.rel_id, ZWP_REL_PTR_DESTROY); me.rel_id = 0 }
     if me.pointer_id != 0 { let _ = me.conn.send_empty(me.pointer_id, WL_POINTER_RELEASE); me.pointer_id = 0 }
+    if me.keyboard_id != 0 { let _ = me.conn.send_empty(me.keyboard_id, WL_KEYBOARD_RELEASE); me.keyboard_id = 0 }
     if me.touch_id != 0 { let _ = me.conn.send_empty(me.touch_id, WL_TOUCH_RELEASE); me.touch_id = 0 }
     if me.frac_id != 0 { let _ = me.conn.send_empty(me.frac_id, WP_FRACTIONAL_SCALE_DESTROY); me.frac_id = 0 }
     if me.viewport_id != 0 { let _ = me.conn.send_empty(me.viewport_id, WP_VIEWPORT_DESTROY); me.viewport_id = 0 }
@@ -1625,7 +1654,7 @@ test "wayland wire codec, touch events, and ime dispatch over mock socket" {
             conn, reg_id: 2, comp_id: 3, shm_id: 4, seat_id: 5,
             layer_shell_id: 6, layer_shell_ver: 4, frac_mgr_id: 0, viewporter_id: 0, rel_mgr_id: 0,
             surface_id: 7, layer_id: 8, frac_id: 0, viewport_id: 0,
-            pointer_id: 9, touch_id: 10, rel_id: 0,
+            pointer_id: 9, keyboard_id: 0, touch_id: 10, rel_id: 0, click_through: false,
             frame0: ShmFrame.empty(), frame1: ShmFrame.empty(), active_frame: -1,
             frame_callback: 0, frame_pending: false,
             width: 800, height: 300, pos_x: 0, pos_y: 0, scale_120: 120,

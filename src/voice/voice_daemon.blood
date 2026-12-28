@@ -42,7 +42,17 @@ priv enum CtrlCmd {
     Cancel
     Undo
     Retry
+    Reload
+    SuspendHotkey
     Quit
+}
+
+@derive(Copy)
+priv struct EvdevSharedCfg {
+    pub hotkey: osk.hotkey.VoiceHotkey
+    pub mode: osk.hotkey.HotkeyMode
+    pub stop_only: bool
+    pub active: bool
 }
 
 // =========================================================================
@@ -1362,6 +1372,14 @@ priv fn dispatch_ipc_cmd(
         let _ = ctrl_ch.send(if cmd == "undo" { .Undo } else { .Retry })
         if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
         return ("ok\n", false)
+    } else if cmd == "reload" {
+        let _ = ctrl_ch.send(.Reload)
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
+    } else if cmd == "suspend-hotkey" {
+        let _ = ctrl_ch.send(.SuspendHotkey)
+        if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
+        return ("ok\n", false)
     } else if cmd == "status" {
         let st = status_atom.with { a => a.load(.Acquire) }
         return ("${status_to_str(st)}\n", false)
@@ -1459,6 +1477,130 @@ pub fn try_toggle_running_daemon() -> bool needs { std.sys.Env, std.sys.Unix, st
     }
 }
 
+pub fn notify_daemon_reload() needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    let _ = send_socket_cmd(socket_path(), "reload")
+}
+
+pub fn notify_daemon_suspend_hotkey() needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    let _ = send_socket_cmd(socket_path(), "suspend-hotkey")
+}
+
+priv fn evdev_hotkey_loop(
+    wake_r: i32,
+    cfg_mu: view std.sync.Shared<std.sync.Mutex<EvdevSharedCfg>>,
+    quit_atom: view std.sync.Shared<std.sync.Atomic<bool>>,
+    ctrl_ch: view std.sync.Channel<CtrlCmd>,
+    daemon_wake: osk.dictate.WakeHandle,
+) needs { osk.platform.Native } {
+    if !(std.os.target() is .Linux) || wake_r < 0 { return }
+    let kb_fds = osk.hotkey.open_evdev_keyboards()
+    defer {
+        for i in 0..kb_fds.len() {
+            let _ = osk.platform.Native.close_fd(kb_fds[i])
+        }
+    }
+    let init_cfg = std.sync.Shared.with_mutex(cfg_mu) { mut s => s }
+    let tracker = osk.hotkey.EvdevTracker.new(init_cfg.hotkey, init_cfg.mode, init_cfg.stop_only, init_cfg.active)
+    let pfds = osk.hotkey.build_evdev_pollfds(wake_r, kb_fds)
+    let actions = Vec.with_capacity<i32>(8)
+
+    loop {
+        if (quit_atom.with { a => a.load(.Acquire) }) { break }
+        for i in 0..pfds.len() { pfds[i].revents = 0 }
+        let nfds: u64 = if tracker.active { pfds.len() } else { 1u64 }
+        let rc = osk.platform.Native.poll_slice(mut pfds.slice_mut(0, nfds), nfds, -1)
+        if rc < 0 { continue }
+        if (pfds[0].revents & POLLIN) != 0 {
+            wake_drain(wake_r)
+            if (quit_atom.with { a => a.load(.Acquire) }) { break }
+            let next = std.sync.Shared.with_mutex(cfg_mu) { mut s => s }
+            tracker.hotkey = next.hotkey
+            tracker.mode = next.mode
+            tracker.stop_only = next.stop_only
+            tracker.active = next.active
+            tracker.held_down = false
+            // Drain any stale key events buffered while inactive
+            for ki in 0..kb_fds.len() {
+                let dummy = [0u8; 384]
+                while osk.platform.Native.read_fd(kb_fds[ki], mut dummy) >= 24 {}
+            }
+            continue
+        }
+        if !tracker.active { continue }
+        for ki in 0..kb_fds.len() {
+            if (pfds[ki + 1].revents & POLLIN) != 0 {
+                actions.clear()
+                osk.hotkey.poll_evdev_fd(kb_fds[ki], mut tracker, mut actions)
+                for ai in 0..actions.len() {
+                    let act = actions[ai]
+                    if act == 1 {
+                        let _ = ctrl_ch.send(.Toggle { app: "" })
+                        wake_signal(daemon_wake.fd)
+                    } else if act == 2 {
+                        let _ = ctrl_ch.send(.Start { app: "" })
+                        wake_signal(daemon_wake.fd)
+                    } else if act == 3 {
+                        let _ = ctrl_ch.send(.Stop)
+                        wake_signal(daemon_wake.fd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_daemon_hotkey(
+    cfg: osk.config.Config,
+    mut comp_bind: osk.hotkey.CompositorBind,
+    mut win_hk: osk.win32.WinHotkey,
+    ev_cfg_mu: view std.sync.Shared<std.sync.Mutex<EvdevSharedCfg>>,
+    ev_wake_w: i32,
+) -> (osk.hotkey.VoiceHotkey, osk.hotkey.HotkeyMode) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, osk.platform.Native } {
+    let hk = osk.hotkey.VoiceHotkey.parse(cfg.voice_hotkey) ?? osk.hotkey.VoiceHotkey.none()
+    let mode = cfg.voice_hotkey_mode
+    if std.os.target() is .Windows {
+        if hk.is_bound() {
+            if win_hk.bind(hk) {
+                std.sys.Stdio.eprintln("osk-voice: global hotkey bound (${hk.display()}, ${mode.as_str()})")
+            } else {
+                std.sys.Stdio.eprintln("osk-voice: could not bind global hotkey ${hk.display()} (may be in use or unsupported modifier-only key)")
+            }
+        } else {
+            win_hk.unbind()
+            std.sys.Stdio.eprintln("osk-voice: global hotkey disabled")
+        }
+        return (hk, mode)
+    }
+    if std.os.target() is .Linux {
+        if !hk.is_bound() {
+            comp_bind.unbind()
+            std.sync.Shared.with_mutex(ev_cfg_mu) { mut s =>
+                s = EvdevSharedCfg { hotkey: hk, mode, stop_only: false, active: false }
+            }
+            wake_signal(ev_wake_w)
+            std.sys.Stdio.eprintln("osk-voice: global hotkey disabled")
+            return (hk, mode)
+        }
+        if comp_bind.bind(hk, mode) {
+            // Compositor handles press (and release); evdev runs stop-only in Hold mode to catch modifier-first release
+            let stop_watch = mode is .Hold
+            std.sync.Shared.with_mutex(ev_cfg_mu) { mut s =>
+                s = EvdevSharedCfg { hotkey: hk, mode, stop_only: true, active: stop_watch }
+            }
+            wake_signal(ev_wake_w)
+            let cname = if comp_bind.backend == 1 { "hyprland" } else { "sway" }
+            std.sys.Stdio.eprintln("osk-voice: global hotkey bound via $cname (${hk.display()}, ${mode.as_str()})")
+        } else {
+            std.sync.Shared.with_mutex(ev_cfg_mu) { mut s =>
+                s = EvdevSharedCfg { hotkey: hk, mode, stop_only: false, active: true }
+            }
+            wake_signal(ev_wake_w)
+            std.sys.Stdio.eprintln("osk-voice: global hotkey active via evdev (${hk.display()}, ${mode.as_str()})")
+        }
+    }
+    (hk, mode)
+}
+
 // =========================================================================
 // Daemon main loop (0% idle CPU, 60 FPS voice overlay while active)
 // =========================================================================
@@ -1554,8 +1696,23 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
     let abort_flag = std.sync.Shared.new_atomic<bool>(false)
     let status_atom = std.sync.Shared.new_atomic<i32>(STATUS_LOADING)
     let osc_mu = std.sync.Shared.new_mutex<OscState>(OscState.empty())
+    let ev_cfg_mu = std.sync.Shared.new_mutex<EvdevSharedCfg>(EvdevSharedCfg {
+        hotkey: osk.hotkey.VoiceHotkey.none(), mode: .Toggle, stop_only: false, active: false,
+    })
+    let ev_quit_atom = std.sync.Shared.new_atomic<bool>(false)
+
+    let ev_wake_r: i32 = -1
+    let ev_wake_w: i32 = -1
+    if std.os.target() is .Linux {
+        let _ = try {
+            let (er, ew) = std.sys.Unix.pair_nonblocking()?
+            ev_wake_r = std.os.into_raw(move er)
+            ev_wake_w = std.os.into_raw(move ew)
+        } catch { std.sys.IoError { .. } => {} }
+    }
 
     defer {
+        close_wake_handles(ev_wake_r, ev_wake_w, 0)
         std.sync.Channel.release(move ready_ch)
         std.sync.Channel.release(move ctrl_ch)
         std.sync.Channel.release(move work_ch)
@@ -1565,6 +1722,8 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
         std.sync.Shared.release_atomic(move abort_flag)
         std.sync.Shared.release_atomic(move status_atom)
         std.sync.Shared.release_mutex(move osc_mu)
+        std.sync.Shared.release_mutex(move ev_cfg_mu)
+        std.sync.Shared.release_atomic(move ev_quit_atom)
     }
 
     let hosts = Vec.with_capacity<osk.wayland.WlHost>(1)
@@ -1572,9 +1731,16 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
     defer { destroy_host_slot(mut hosts, mut win_hosts) }
     let ime = osk.wayland.WlIme.none()
     defer { ime.destroy() }
+    let comp_bind = osk.hotkey.CompositorBind.none()
+    defer { comp_bind.unbind() }
+    let win_hk = osk.win32.WinHotkey.init()
+    defer { win_hk.destroy() }
 
     let cfg = osk.config.load()
     let active_theme = osk.theme.theme_at(cfg.theme_idx)
+    let active_hk = apply_daemon_hotkey(cfg, mut comp_bind, mut win_hk, ev_cfg_mu, ev_wake_w)
+    let active_hk_mode = active_hk.1
+    let win_hk_held = false
     // Compact sound-reactive pill by default; opt into the taller transcript card with OSK_VOICE_TRANSCRIPT=1
     let compact = std.sys.Env.var("OSK_VOICE_TRANSCRIPT") != .Some("1")
     let width = if compact { PILL_SURF_W } else { 400i32 }
@@ -1611,10 +1777,25 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
         let worker_task = fork {
             osk.dictate.worker_loop(work_ch, evt_ch, stop_flag, cancel_flag, abort_flag, osc_mu, wake)
         }
+        let evdev_task = fork {
+            evdev_hotkey_loop(ev_wake_r, ev_cfg_mu, ev_quit_atom, ctrl_ch, wake)
+        }
 
         loop {
             if std.os.target() is .Windows {
                 osk.win32.wake_reset(win_wake)
+                if win_hk.poll_triggered() {
+                    if active_hk_mode is .Toggle {
+                        let _ = ctrl_ch.send(.Toggle { app: "" })
+                    } else if !win_hk_held {
+                        win_hk_held = true
+                        let _ = ctrl_ch.send(.Start { app: "" })
+                    }
+                }
+                if win_hk_held && !win_hk.is_held_down() {
+                    win_hk_held = false
+                    let _ = ctrl_ch.send(.Stop)
+                }
             } else {
                 wake_drain(wake_r)
             }
@@ -1713,6 +1894,22 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                             ime.destroy()
                             ime = osk.wayland.WlIme.none()
                         }
+                    }
+                    .Reload => {
+                        cfg = osk.config.load()
+                        active_theme = osk.theme.theme_at(cfg.theme_idx)
+                        let reloaded = apply_daemon_hotkey(cfg, mut comp_bind, mut win_hk, ev_cfg_mu, ev_wake_w)
+                        active_hk_mode = reloaded.1
+                        win_hk_held = false
+                    }
+                    .SuspendHotkey => {
+                        comp_bind.unbind()
+                        win_hk.unbind()
+                        win_hk_held = false
+                        std.sync.Shared.with_mutex(ev_cfg_mu) { mut s =>
+                            s = EvdevSharedCfg { hotkey: osk.hotkey.VoiceHotkey.none(), mode: .Toggle, stop_only: false, active: false }
+                        }
+                        wake_signal(ev_wake_w)
                     }
                     .Quit => {
                         quit_requested = true
@@ -2007,8 +2204,8 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                 }
             } else if std.os.target() is .Windows {
                 let now_idle = osk.platform.now_ms()
-                let timeout = if expire_ms == 0 { -1i32 } else if expire_ms <= now_idle { 1i32 } else { (expire_ms - now_idle).to_i32() }
-                osk.win32.wake_wait(win_wake, timeout)
+                let timeout = if win_hk_held { 16i32 } else if expire_ms == 0 { -1i32 } else if expire_ms <= now_idle { 1i32 } else { (expire_ms - now_idle).to_i32() }
+                osk.win32.wake_wait_msg(win_wake, timeout)
             } else if std.os.target() is .Linux {
                 // Completely idle: block in kernel poll() on wakeup pipe + VK fd + optional IME fd -> 0% CPU
                 let vk_fd = backend.fd()
@@ -2036,9 +2233,14 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
         }
 
         // Graceful shutdown
+        comp_bind.unbind()
+        win_hk.unbind()
+        ev_quit_atom.with { a => a.store(true, .Release) }
+        wake_signal(ev_wake_w)
         abort_flag.with { a => a.store(true, .Release) }
         stop_flag.with { a => a.store(true, .Release) }
         let _ = work_ch.send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move evdev_task)
         let _ = std.tasks.Task.join_ok(move worker_task)
         let _ = std.tasks.Task.join_ok(move listener_task)
     }
@@ -2119,6 +2321,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_stdout("  --undo                   Undo last verified IME insertion within 30 seconds\n")
     write_stdout("  --retry                  Retry pending text in the current field within 30 seconds\n")
     write_stdout("  --cancel                 Discard pending dictation\n")
+    write_stdout("  --bind KEY               Bind voice activation hotkey (e.g. Alt+Space, F8, RightAlt, off)\n")
+    write_stdout("  --mode toggle|hold       Set hotkey mode (toggle or hold/push-to-talk)\n")
+    write_stdout("  --hotkey                 Print current voice hotkey and mode\n")
+    write_stdout("  --reload                 Reload config.json and hotkey in running daemon\n")
     write_stdout("  --status                 Print daemon state (idle/recording/finalizing/stopped)\n")
     write_stdout("  --quit                   Stop the running voice daemon\n")
     write_stdout("  --preview-png PATH       Render headless voice pill preview PNG\n")
@@ -2134,6 +2340,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     let cmd = "daemon"
     let backend_mode = osk.backend.BackendMode.Auto
     let app = ""
+    let bind_arg: Option<str> = .None
+    let mode_arg: Option<str> = .None
+    let show_hotkey = false
     let preview_path = ""
     let preview_theme = "Carbon Mint"
     let preview_scale: i32 = 2
@@ -2156,6 +2365,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
             cmd = "retry"
         } else if a == "--cancel" {
             cmd = "cancel"
+        } else if a == "--reload" {
+            cmd = "reload"
+        } else if a == "--hotkey" {
+            show_hotkey = true
+        } else if a == "--bind" && i + 1 < args.len() {
+            i += 1
+            bind_arg = .Some(args[i].clone())
+        } else if a == "--mode" && i + 1 < args.len() {
+            i += 1
+            mode_arg = .Some(args[i].clone())
         } else if a == "--status" {
             cmd = "status"
         } else if a == "--quit" {
@@ -2189,6 +2408,47 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
             return 2
         }
         i += 1
+    }
+
+    if bind_arg.is_some() || mode_arg.is_some() {
+        let cfg = osk.config.load()
+        if bind_arg is .Some(raw_k) {
+            match osk.hotkey.VoiceHotkey.parse(raw_k) {
+                .Some(hk) => { cfg.voice_hotkey = hk.format() }
+                .None => {
+                    std.sys.Stdio.eprintln("osk-voice: invalid hotkey '$raw_k' (use e.g. Alt+Space, F8, RightAlt, Ctrl+Shift+V, or off)")
+                    return 2
+                }
+            }
+        }
+        if mode_arg is .Some(raw_m) {
+            let lm = std.text.ascii_lower_str(raw_m.trim())
+            if lm != "toggle" && lm != "hold" && lm != "ptt" && lm != "push" && lm != "push-to-talk" {
+                std.sys.Stdio.eprintln("osk-voice: invalid mode '$raw_m' (use toggle or hold)")
+                return 2
+            }
+            cfg.voice_hotkey_mode = osk.hotkey.HotkeyMode.from_str(lm)
+        }
+        if osk.config.config_path() is .Some(cp) {
+            let _ = try {
+                osk.config.save_to(cp, cfg, cfg.req_w, cfg.req_h)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("osk-voice: failed to save config at $cp")
+                    return 1
+                }
+            }
+        }
+        notify_daemon_reload()
+        let hk_disp = (osk.hotkey.VoiceHotkey.parse(cfg.voice_hotkey) ?? osk.hotkey.VoiceHotkey.none()).display()
+        write_stdout("$hk_disp (${cfg.voice_hotkey_mode.as_str()})\n")
+        return 0
+    }
+    if show_hotkey {
+        let cfg = osk.config.load()
+        let hk_disp = (osk.hotkey.VoiceHotkey.parse(cfg.voice_hotkey) ?? osk.hotkey.VoiceHotkey.none()).display()
+        write_stdout("$hk_disp (${cfg.voice_hotkey_mode.as_str()})\n")
+        return 0
     }
 
     if cmd == "preview" {

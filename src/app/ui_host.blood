@@ -368,6 +368,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                     .Ok(.Available { info }) => {
                         state.update_check_pending = false
                         state.announce_update(move info, now)
+                        state.export_key_rects()
                     }
                     .Ok(.UpToDate) => {
                         state.update_check_pending = false

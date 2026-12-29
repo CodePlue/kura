@@ -8,7 +8,8 @@ priv const SHADE: u32 = 0x6abe64ff
 priv const LIT: u32 = 0xbbe394ff
 priv const PAPER: u32 = 0xfffefaff
 
-// Repeated taps during the same reaction escalate the gag. No idle ticks.
+// Count taps until the next reveal. Once a reaction ends, even the
+// peek can be held indefinitely without running an animation timer.
 @derive(Copy)
 pub struct Play {
     pub start: Option<u64>
@@ -17,9 +18,11 @@ pub struct Play {
 }
 
 pub fn Play.idle() -> Play { Play { start: .None, taps: 0, frame: 0 } }
+pub fn Play.dismissed(me: Play) -> bool { me.taps == 4 && me.start.is_none() }
 
 pub fn Play.pat(mut me: Play, now: u64) {
-    me.taps = me.taps % 3 + 1
+    if me.taps >= 4 { return }
+    me.taps += 1
     me.start = .Some(now)
     me.frame = 0
 }
@@ -27,10 +30,10 @@ pub fn Play.pat(mut me: Play, now: u64) {
 pub fn Play.advance(mut me: Play, now: u64) -> bool {
     if me.start is .Some(start) {
         let f = osk.motion.elapsed(now, start) * 24 / 1000
-        if f >= (if me.taps == 3 { 32 } else { 22 }) {
+        let end = match me.taps { 3 => 12, 4 => 7, _ => 22 }
+        if f >= end {
             me.start = .None
-            me.taps = 0
-            me.frame = 0
+            me.frame = end
             return true
         }
         if f != me.frame { me.frame = f; return true }

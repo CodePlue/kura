@@ -17,6 +17,7 @@ priv struct Shot {
     f: u64
     accent: u32
     pointer: Option<(f64, f64)>
+    wink: bool
     play: osk.glep.Play
 }
 
@@ -28,36 +29,30 @@ priv fn Shot.show(s: Shot, g: osk.gfx.Canvas, actor: osk.glep.Pose) needs { osk.
         p.gaze_x = ((at.0 - p.x) / 14.0).clamp(-1.0, 1.0)
         p.gaze_y = ((at.1 - p.y) / 15.0).clamp(-1.0, 1.0)
         p.lid = 0.0
-        p.blink = if at.0 > 7.0 && at.0 <= 16.0 { 1.0 } else { 0.0 }
+        p.blink = if s.wink { 1.0 } else { 0.0 }
         if at.0 > p.x && at.1 < p.y {
             p.bend += (1.0 - p.bend) * ((p.y - at.1) / 15.0).min(1.0)
         }
     }
     let f = s.play.frame
-    if s.play.taps == 1 {
+    if s.play.taps == 1 && s.play.start.is_some() {
         p.blink = if f < 14 { 1.0 } else { 0.0 }
         p.bend = match f { 0 | 1 | 2 => 1.25, 3 | 4 => -0.25, _ => 0.24 }
         p.tuck = if f < 4 { 0.9 } else { 0.0 }
         p.jaw = if f >= 4 && f < 10 { 0.25 } else { 0.0 }
-    } else if s.play.taps == 2 {
+    } else if s.play.taps == 2 && s.play.start.is_some() {
         p.step = if f < 9 { 1.0 } else { 0.0 }
         p.tuck = if f < 2 || (f >= 9 && f < 12) { 0.8 } else { 0.0 }
         p.bend = if f < 9 { 1.32 } else { 0.3 }
         p.blink = if f == 10 || f == 11 { 1.0 } else { 0.0 }
         p.jaw = match f { 2 | 3 | 4 | 7 | 8 | 13 | 14 => 1.0, _ => 0.0 }
         p.lid = if f >= 15 { 0.42 } else { 0.0 }
-    } else if s.play.taps == 3 {
-        p.lid = if f < 4 || f >= 25 { 0.52 } else { 0.0 }
-        p.blink = if f == 18 || f == 19 { 1.0 } else { 0.0 }
-        p.gaze_x = if f < 20 { -0.93 } else { 0.88 }
-        p.gaze_y = -0.3
-        p.bend = 0.12
     }
     p.draw(g)
 }
 
 // Move the whole drawing with its props. The badge and clip stay put.
-priv fn play_offset(play: osk.glep.Play, v: u64) -> f64 {
+priv fn play_offset(play: osk.glep.Play) -> f64 {
     let f = play.frame
     if play.taps == 1 { return match f { 0 | 1 | 2 => 3.0, 3 | 4 => -1.5, _ => 0.0 } }
     if play.taps == 2 {
@@ -69,21 +64,34 @@ priv fn play_offset(play: osk.glep.Play, v: u64) -> f64 {
             _ => 0.0
         }
     }
-    if play.taps == 3 {
-        if f < 4 || f >= 28 { return 0.0 }
-        if f == 4 || f == 13 || f == 14 { return 30.0 }
-        if f < 13 { return 50.0 }
-        if f >= 26 { return -1.5 }
-        return match v { 1 | 7 => 18.0, 4 => -1.0, _ => 11.0 }
-    }
     0.0
 }
 
-priv fn pat_marks(g: osk.gfx.Canvas, play: osk.glep.Play, v: u64) needs { osk.platform.Native } {
+// On tap three, duck completely out of sight for a beat, then show
+// just the hat and one wary eye. The number key paints over his chin.
+priv fn peek(g: osk.gfx.Canvas, s: Shot, x: f64, v: u64) needs { osk.platform.Native } {
+    let f = s.play.frame
+    let leaving = s.play.taps == 4
+    let y = if leaving {
+        match f { 0 | 1 => 17.0, 2 | 3 => 22.0, 4 => 30.0, 5 => 39.0, _ => 49.0 }
+    } else {
+        match f { 0 | 1 => 15.0, 2 => 31.0, 3 | 4 | 5 | 6 => 49.0, 7 | 8 => 32.0, 9 | 10 => 20.0, _ => 18.5 }
+    }
+    let p = osk.glep.pose(x, y, 1.0)
+    p.lean = -0.18
+    p.phones = v == 6
+    p.gaze_x = -0.76
+    p.gaze_y = -0.45
+    p.blink = if leaving { 1.0 } else { 0.0 }
+    p.bend = if leaving { 0.85 } else { 0.18 }
+    s.show(g, p)
+}
+
+priv fn pat_marks(g: osk.gfx.Canvas, play: osk.glep.Play, eye: f64) needs { osk.platform.Native } {
     let f = play.frame
     if play.taps == 1 && f >= 3 && f < 20 {
         let t = ((f - 3) / 2).to_f64()
-        let x = if v == 8 { 69.0 } else { 62.0 }
+        let x = eye + 16.0
         g.save()
         g.translate(x + 1.3 * sin(t), 1.0 - 2.1 * t)
         let size = if f < 5 || f >= 17 { 0.58 } else { 1.0 }
@@ -94,7 +102,7 @@ priv fn pat_marks(g: osk.gfx.Canvas, play: osk.glep.Play, v: u64) needs { osk.pl
         g.restore()
     }
     if play.taps == 2 && f >= 2 && f <= 9 {
-        let x = if f < 6 { 68.0 } else { 70.0 }
+        let x = eye + (if f < 6 { 16.0 } else { 18.0 })
         g.line(x, -9.0, x - 1.0, -3.0, 2.4, GOLD)
         g.circle(x - 1.5, 1.1, 1.4, GOLD)
     }
@@ -151,7 +159,7 @@ priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, hover: f64) needs { osk.pl
 }
 
 pub fn draw(
-    g: osk.gfx.Canvas, b: osk.geometry.Rect, s: f64, th: osk.theme.Theme,
+    g: osk.gfx.Canvas, b: osk.geometry.Rect, spot: osk.geometry.Rect, s: f64, th: osk.theme.Theme,
     v: u64, t: f64, hover: f64, reduced: bool, pointer: Option<(f64, f64)>, play: osk.glep.Play,
 ) needs { osk.platform.Native } {
     let timing = osk.preview.timing(v)
@@ -184,27 +192,69 @@ pub fn draw(
     g.translate(cx, cy)
     g.scale_xy(b.h / 32.0, b.h / 32.0)
     if f >= timing.button { badge(g, th, hover) }
-    if !reduced {
-        // 32 units per button. Crop close-ups at the bezel and keep passing
-        // objects inside the space reserved before the first suggestion.
-        g.clip_round_rect(-22.0, -22.0, 105.0, 44.0, 0.0)
-        let shot = Shot { f, accent: ink(th.accent, 1.0), pointer: if f == timing.end { pointer } else { .None }, play }
+    if !reduced && !play.dismissed() {
+        let u = b.h / 32.0
+        let eye = match v { 1 => 50.0, 2 => 48.0, 3 => 44.0, 4 | 9 => 39.0, 5 | 6 => 43.0, 7 => 33.0, _ => 34.0 }
+        let home = (spot.x + spot.w * 0.5 - cx) / u
+        let dx = home - eye
+        // Each cut happens at a different beat. Effects that belong to
+        // the grip stay in button space while the actor changes location.
+        let arrived = match v {
+            2 => f >= 36
+            3 => f >= 59
+            5 => f >= 51
+            6 => f >= 50
+            7 => f >= 51
+            8 => f >= 48
+            9 => f >= 56
+            _ => f >= timing.button
+        }
+        let shift = if arrived { dx } else { 0.0 }
+        let upside_down = v == 8 && arrived && play.taps < 3
+        let local: Option<(f64, f64)> = .None
+        let wink = false
+        if f == timing.end {
+            if pointer is .Some(at) {
+                wink = at.0 > 7.0 && at.0 <= 16.0
+                local = .Some((at.0 - shift, if upside_down { -at.1 } else { at.1 }))
+            }
+        }
+        let shot = Shot { f, accent: ink(th.accent, 1.0), pointer: local, wink, play }
+        let base = (spot.y + spot.h - cy) / u
+        if arrived {
+            g.clip_round_rect((spot.x - cx) / u, -22.0, spot.w / u, base + 22.0, 0.0)
+        } else {
+            g.clip_round_rect(-22.0, -22.0, 105.0, base + 22.0, 0.0)
+        }
         g.save()
-        g.translate(0.0, play_offset(play, v))
-        match v {
-            2 => spit(g, shot)
-            3 => chatter(g, shot)
-            4 => kickflip(g, shot)
-            5 => fly_snack(g, shot)
-            6 => scratch(g, shot)
-            7 => snooze(g, shot)
-            8 => plunger(g, shot)
-            9 => magic(g, shot)
-            _ => tablet(g, shot)
+        g.translate(shift, play_offset(play))
+        if upside_down { g.scale_xy(1.0, -1.0) }
+        if play.taps >= 3 {
+            peek(g, shot, eye, v)
+        } else {
+            match v {
+                2 => spit(g, shot)
+                3 => chatter(g, shot)
+                4 => kickflip(g, shot)
+                5 => fly_snack(g, shot)
+                6 => scratch(g, shot)
+                7 => snooze(g, shot)
+                8 => plunger(g, shot)
+                9 => magic(g, shot)
+                _ => tablet(g, shot)
+            }
         }
         g.restore()
-        pat_marks(g, play, v)
+        pat_marks(g, play, home)
         g.reset_clip()
+        if v == 2 && f >= 35 && f < 49 {
+            let y = if f < 44 { 7.0 } else { 7.0 + (f - 44).to_f64() * 3.5 }
+            g.circle(-6.0, y, 1.7, 0xc3ef78ff)
+        }
+        if v == 7 && (f == 52 || f == 53) {
+            g.arc(0.0, 0.0, 12.0, -2.9, -2.3, 1.5, GOLD)
+            g.arc(0.0, 0.0, 12.0, -0.84, -0.24, 1.5, GOLD)
+        }
     }
     g.restore()
 }
@@ -213,7 +263,7 @@ pub fn draw(
 // of the offending tablet, a single impatient tap launches the arrow.
 priv fn tablet(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
     let f = s.f
-    let p = osk.glep.pose(44.0, -4.0, 0.76)
+    let p = osk.glep.pose(50.0, -4.0, 0.76)
     p.seated = true
     p.tablet = true
     p.lid = 0.34
@@ -257,6 +307,13 @@ priv fn spit(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
     }
     if f >= 24 && f < 27 { p.lean = 0.22; p.jaw = 0.8; p.bend = 0.6 }
     if f >= 27 && f < 30 { p.lean = -0.16; p.jaw = 0.2; p.blink = 1.0; p.bend = 0.9 }
+    // The recoil sends him out of frame. He checks the damage from afar.
+    if f >= 31 && f < 36 {
+        let d = (f - 31).to_f64()
+        p.x += d * 13.0
+        p.lean = 0.28 * d
+    }
+    if f >= 36 { p.y = match f { 36 | 37 | 38 => 49.0, 39 | 40 => 30.0, _ => 13.0 } }
     if f >= 46 { p.gaze_x = 0.45; p.gaze_y = -0.32 }
     s.show(g, p)
     if f >= 27 && f < 31 {
@@ -267,10 +324,6 @@ priv fn spit(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
         impact(g, 0.0, 1.0, 0xc3ef78ff)
         g.circle(0.0, 0.0, 10.0, 0xc3ef78ff)
     }
-    if f >= 35 && f < 49 {
-        let y = if f < 44 { 10.0 } else { 10.0 + (f - 44).to_f64() * 3.5 }
-        g.circle(-11.0, y, 2.4, 0xc3ef78ff)
-    }
 }
 
 // Two fast phrases, silence, then one last syllable. Mouth shapes are
@@ -279,6 +332,9 @@ priv fn chatter(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
     let f = s.f
     let y = match f { 1 | 2 => 39.0, 3 | 4 => 26.0, 5 | 6 => 14.0, _ => 4.0 }
     let p = osk.glep.pose(44.0, y, 1.0)
+    if f >= 54 {
+        p.y = match f { 54 | 55 => 14.0, 56 | 57 => 31.0, 58 | 59 => 48.0, 60 | 61 => 24.0, _ => 9.0 }
+    }
     let jaw = match f {
         9 | 10 | 15 | 16 | 17 | 25 | 26 | 49 | 50 => 1.0
         11 | 12 | 19 | 20 | 23 | 28 | 29 | 30 | 51 => 0.45
@@ -374,6 +430,10 @@ priv fn fly_snack(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
         }
         if f == 24 || f == 25 { p.blink = 1.0 }
         if f >= 44 { p.lid = 0.47 }
+        if f >= 48 && f < 55 {
+            p.y = match f { 48 | 54 => -5.0, 49 | 53 => -16.0, 50 | 51 => -43.0, _ => -31.0 }
+            p.tuck = 0.8
+        }
         if p.jaw > 0.9 {
             let tip = match f { 20 | 23 | 39 | 43 => 24.0, 21 | 22 => 12.0, _ => 10.0 }
             g.line(37.0, 4.0, tip, if f < 30 { -3.0 } else { -1.0 }, 2.9, 0xff7693ff)
@@ -389,7 +449,7 @@ priv fn fly_snack(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
     }
     if f >= 44 && f < 48 { arrow(g, 8.0 * (47 - f).to_f64(), 1.0, s.accent) }
     // One wing didn't quite go down.
-    if f >= 53 {
+    if f >= 55 {
         let twitch = if f == 56 || f == 58 { 3.1 } else { 0.0 }
         g.line(35.0, 2.5, 26.5, 5.0 - twitch, 2.1, 0xd2f7ffff)
     }
@@ -409,6 +469,11 @@ priv fn scratch(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
     let p = osk.glep.pose(43.0, 2.0, 1.0)
     p.phones = true
     p.lean = 0.12 * groove
+    if f >= 46 && f < 54 {
+        p.x += match f { 46 => 6.0, 47 => 19.0, 48 => 41.0, 49 => 67.0, 50 => -42.0, 51 => -22.0, 52 => -8.0, _ => 2.0 }
+        p.lean = -0.2
+        p.step = 0.85
+    }
     p.bend = 0.31 * groove
     if f >= 26 && f < 35 { p.gaze_x = 0.70; p.gaze_y = 0.0 }
     if f >= 35 && f < 37 { p.blink = 1.0 }
@@ -470,10 +535,8 @@ priv fn snooze(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
         p.hand_y = if f < 36 { 2.0 } else { 8.0 }
     }
     if f == 36 { impact(g, 15.0, 3.0, PAPER) }
-    if f == 52 || f == 53 {
-        g.arc(0.0, 0.0, 19.0, -2.9, -2.3, 1.8, GOLD)
-        g.arc(0.0, 0.0, 19.0, -0.84, -0.24, 1.8, GOLD)
-    }
+    if f >= 41 && f < 51 { p.x += ((f - 41) / 2).to_f64() * 7.2 }
+    if f >= 43 { p.y += if f < 48 { 4.0 } else { 9.0 } }
     if f >= 54 && f <= 57 { p.blink = 0.0; p.lid = 0.44 }
     s.show(g, p)
 }
@@ -589,6 +652,11 @@ priv fn magic(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
         p.hand_x = -6.0
         if f >= 59 { p.lid = 0.38 }
     }
+    if f >= 54 && f <= 58 {
+        sparkle(g, 39.0, 2.0, if f == 56 { 17.0 } else { 10.0 }, GOLD)
+        sparkle(g, 50.0, -9.0, 4.3, PAPER)
+        if f >= 55 && f <= 57 { return }
+    }
     let hx = p.x + p.hand_x * p.size
     let hy = p.y + p.hand_y * p.size
     // The wand tilts toward the camera for the inspection insert.
@@ -612,7 +680,7 @@ priv fn magic(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
         sparkle(g, 13.0 + 1.6 * t, -10.0 - t, 5.1 - 0.88 * t, GOLD)
         sparkle(g, -12.0 - t, 11.0 + t, 4.0 - 0.7 * t, PAPER)
     }
-    if f >= 49 && f < 60 {
+    if f >= 49 && f < 55 {
         let t = (f - 49).to_f64()
         g.save()
         g.translate(24.0 - t * 0.5, 6.0 + t * (0.65 * t - 4.4))

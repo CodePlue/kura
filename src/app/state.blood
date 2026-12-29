@@ -416,17 +416,20 @@ pub struct GeometryCache {
     numpad: bool
     side: osk.nav.NavSide
     slots: Vec<u64>
+    scene: u64
 }
 
 pub fn GeometryCache.new() -> GeometryCache {
-    GeometryCache { geom: osk.geometry.Geometry.empty(), w: -1.0, h: -1.0, numpad: false, side: .Right, slots: [] }
+    GeometryCache { geom: osk.geometry.Geometry.empty(), w: -1.0, h: -1.0, numpad: false, side: .Right, slots: [], scene: 0 }
 }
 
-pub fn GeometryCache.refresh(mut me: GeometryCache, w: f64, h: f64, numpad: bool, side: osk.nav.NavSide, slots: Vec<u64>) -> bool {
-    if me.w == w && me.h == h && me.numpad == numpad && me.side == side && me.slots == slots {
+pub fn GeometryCache.refresh(mut me: GeometryCache, w: f64, h: f64, numpad: bool, side: osk.nav.NavSide, slots: Vec<u64>, scene: u64) -> bool {
+    if me.w == w && me.h == h && me.numpad == numpad && me.side == side && me.slots == slots && me.scene == scene {
         return false
     }
     me.geom = osk.geometry.compute_geometry_for(w, h, numpad, side, slots)
+    me.geom.place_glep(scene)
+    me.scene = scene
     me.w = w
     me.h = h
     me.numpad = numpad
@@ -1001,8 +1004,16 @@ pub fn OskState.sample_update(mut me: OskState, ms: u64) {
     if me.update_t >= 1.0 { me.update_start_ms = .None }
 }
 
+pub fn OskState.glep_scene(me: OskState) -> u64 {
+    if me.shows_update() && !me.reduced_motion && !me.glep.dismissed() {
+        return me.preview.update_variant()
+    }
+    0
+}
+
 pub fn OskState.can_pat(me: OskState) -> bool {
-    me.shows_update() && me.update_t >= 1.0 && !me.reduced_motion && !me.menu_open && !me.update_downloading
+    me.glep_scene() != 0 && me.glep.taps < 4 && me.update_t >= 1.0 && !me.menu_open && !me.update_downloading
+        && !me.voice_pill_visible && me.toast_msg.is_none()
 }
 
 pub fn OskState.take_update_cmd(mut me: OskState) -> i32 {
@@ -1229,11 +1240,13 @@ priv fn OskState.ensure_active_mod_anims(mut me: OskState) {
 }
 
 pub fn OskState.geometry(me: OskState) -> osk.geometry.Geometry {
-    osk.geometry.compute_geometry_for(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots)
+    let g = osk.geometry.compute_geometry_for(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots)
+    g.place_glep(me.glep_scene())
+    g
 }
 
 priv fn OskState.refresh_hit_targets(mut me: OskState) {
-    let _ = me.hit.refresh(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots)
+    let _ = me.hit.refresh(me.size_w, me.size_h, me.numpad, me.nav_side, me.nav_slots, me.glep_scene())
 }
 
 pub fn OskState.current_config(me: OskState) -> osk.config.Config {
@@ -1284,7 +1297,7 @@ pub fn OskState.export_key_rects(mut me: OskState) needs { std.sys.Env, std.sys.
     let w = me.size_w.max(0.0).round().to_u32()
     let h = me.size_h.max(0.0).round().to_u32()
     let suggs = if me.ctl.prediction() { me.ctl.suggestions() } else { Vec.new<str>() }
-    let sig = "$w:$h:${me.numpad}:${me.nav_side.as_str()}:${me.nav_slots.len()}:"
+    let sig = "$w:$h:${me.numpad}:${me.nav_side.as_str()}:${me.nav_slots.len()}:${me.glep_scene()}:"
     for s in me.nav_slots { sig.push("$s,") }
     for w2 in suggs { sig.push(w2); sig.push("|") }
     if sig == me.last_export_sig { return }
@@ -1542,6 +1555,7 @@ pub fn OskState.press_key(mut me: OskState, id: u64, now: u64) needs { std.sys.E
         me.apply_step(step, now)
         me.strike(id, true, now)
         me.show_toast(label, now)
+        me.export_key_rects()
         return
     }
     let rec = osk.typekey.KeyRec.new()
@@ -1738,7 +1752,7 @@ pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { 
         else if geom.close_btn.contains(px, py) { 3 }
         else if !me.menu_open && geom.resize_handle.contains(px, py) { 4 }
         else if me.shows_update() && geom.update_btn.contains(px, py) { 5 }
-        else if me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) { 6 }
+        else if me.can_pat() && geom.glep.contains(px, py) { 6 }
         else { 0 }
     let follow_pointer = (next_chrome == 5 || next_chrome == 6) && !me.reduced_motion && !me.update_downloading
     if next_chrome != me.hover_chrome || follow_pointer {
@@ -1900,7 +1914,7 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     if !pressed {
         if me.drag_mode == DRAG_GLEP {
             me.drag_mode = DRAG_NONE
-            if button == BTN_LEFT && me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) {
+            if button == BTN_LEFT && me.can_pat() && geom.glep.contains(px, py) {
                 me.glep.pat(now)
                 me.redraw_needed = true
             }
@@ -2127,7 +2141,7 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     }
 
     // 3. Top bar controls
-    if me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) {
+    if me.can_pat() && geom.glep.contains(px, py) {
         me.drag_mode = DRAG_GLEP
         me.drag_start_px = px
         me.drag_start_py = py
@@ -2137,6 +2151,7 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
         if me.preview.active {
             me.preview.shuffle(now)
             me.reveal_update(now)
+            me.export_key_rects()
             return
         }
         // A press on the grip during the transition must never trigger an install.
@@ -2598,7 +2613,9 @@ pub fn OskState.poll_timers(mut me: OskState, now: u64) -> bool needs { std.sys.
         me.toast_msg = .None
         changed = true
     }
+    let dismissing = me.glep.taps == 4 && me.glep.start.is_some()
     if me.step_animations(now) {
+        if dismissing && me.glep.dismissed() { me.export_key_rects() }
         changed = true
     }
     if changed { me.redraw_needed = true }
@@ -2627,7 +2644,7 @@ test "hover follows navigation changes and resize without rebuilding on every mo
         let y = r.y + r.h * 0.5
         st.on_motion(x, y, 10)
         assert st.hover_key == .Some(0)
-        assert !st.hit.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        assert !st.hit.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots, st.glep_scene())
         st.nav_side = .Left
         st.on_motion(x, y, 20)
         assert st.hover_key == .Some(osk.nav.NAV_ID_BASE)
@@ -2870,30 +2887,41 @@ test "tap Glep without downloading and drag through the same target" {
         st.reduced_motion = false
         st.set_update_preview("1.2.3")
         let g = st.geometry()
-        let r = g.glep_rect(st.preview.update_variant())
-        assert r.x >= g.update_btn.x + g.update_btn.w && r.x + r.w <= g.sugg[3].x
+        let r = g.glep
+        assert r.x >= g.update_btn.x + g.update_btn.w && r.x + r.w <= g.mic_btn.x
+        for slot in g.sugg { assert slot.x >= r.x + r.w || slot.x + slot.w <= r.x }
         let x = (r.x + 0.5 * r.w).round()
         let y = (r.y + 0.5 * r.h).round()
         st.on_motion(x, y, 1)
         assert st.hover_chrome == 6
         for tap in 1..4u64 {
-            let now = tap * 200
+            let now = tap * 1200
             st.on_button(BTN_LEFT, true, x, y, now)
             st.on_button(BTN_LEFT, false, x, y, now + 10)
             assert st.glep.taps == tap && st.has_active_animations()
             assert st.take_update_cmd() == 0 && !st.update_downloading
             let _ = st.poll_timers(now + 110)
             assert st.glep.frame == 2
+            let _ = st.poll_timers(now + 1100)
+            assert !st.has_active_animations()
         }
-        let _ = st.poll_timers(2100)
-        assert st.glep.taps == 0 && !st.has_active_animations()
-        st.on_button(BTN_LEFT, true, x, y, 2200)
-        st.on_motion(x + PILL_DRAG_THRESHOLD - 1.0, y, 2210)
+        assert st.glep.taps == 3 && st.can_pat()
+        st.on_button(BTN_LEFT, true, x, y, 5200)
+        st.on_motion(x + PILL_DRAG_THRESHOLD - 1.0, y, 5210)
         assert st.drag_mode == DRAG_GLEP
-        st.on_motion(x + PILL_DRAG_THRESHOLD, y, 2220)
+        st.on_motion(x + PILL_DRAG_THRESHOLD, y, 5220)
         assert st.drag_mode == DRAG_MOVE
-        st.on_button(BTN_LEFT, false, x, y, 2240)
-        assert st.glep.taps == 0 && st.take_update_cmd() == 0
+        st.on_button(BTN_LEFT, false, x, y, 5240)
+        assert st.glep.taps == 3 && st.take_update_cmd() == 0
+        st.on_button(BTN_LEFT, true, x, y, 8100)
+        st.on_button(BTN_LEFT, false, x, y, 8110)
+        assert st.glep.taps == 4 && !st.can_pat()
+        let _ = st.poll_timers(9000)
+        assert st.glep.dismissed() && st.shows_update() && !st.has_active_animations()
+        assert st.geometry().glep.w == 0.0 && st.take_update_cmd() == 0
+        st.reveal_update(9500)
+        let _ = st.poll_timers(13000)
+        assert st.can_pat() && st.glep.taps == 0
         st.reduced_motion = true
         assert !st.can_pat()
     }

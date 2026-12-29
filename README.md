@@ -146,7 +146,7 @@ Run `./kura --new-instance --preview 1` to try the transition without checking f
 
 In a normal session, Kura picks a scene at random when it finds a new release. It plays all nine before repeating within a session. Checking for the same version again leaves the current scene alone. The arrow starts the update as soon as it appears.
 
-After the scene finishes, move the pointer around Glep or over his hat. Tap him once for a heart, twice for a startled hop, or three times in quick succession for a disappearing act. You can still drag the keyboard from his spot.
+Each scene leaves Glep in a different spot along the number row. Once he settles, tap him for a heart, then tap again for a startled hop. On the third tap he hides behind a key and peeks out. Tap his hat or eye a fourth time to dismiss him until the next update or preview. There’s no time limit between taps. The download arrow stays available, and dragging from Glep’s spot still moves the keyboard.
 
 Each scene uses a 24 fps timeline with held poses, close-ups and single-frame impacts. Use `--render` with `--preview N --update-ms M` to inspect a particular drawing. The time starts after the brief replay delay.
 

@@ -134,7 +134,7 @@ priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometr
         let u = ub.h / 32.0
         .Some(((s.hover_x - ub.x - ub.w * 0.5) / u, (s.hover_y - ub.y - ub.h * 0.5) / u))
     } else { .None }
-    osk.update_motion.draw(g, ub, m.s, t, variant, progress, s.update_hover, s.reduced_motion, pointer, s.glep)
+    osk.update_motion.draw(g, ub, geom.glep, m.s, t, variant, progress, s.update_hover, s.reduced_motion, pointer, s.glep)
 
     if s.nav_edit_mode {
         let eb = osk.state.compute_nav_edit_bar_rects(geom)
@@ -629,7 +629,7 @@ pub fn RenderCache.clear(mut me: RenderCache) needs { osk.platform.Native } {
 
 
 pub fn draw(g: osk.gfx.Canvas, mut s: osk.state.OskState, mut art: osk.summon.Artwork, mut cache: RenderCache) needs { osk.platform.Native } {
-    let changed = cache.layout.refresh(s.size_w, s.size_h, s.numpad, s.nav_side, s.nav_slots)
+    let changed = cache.layout.refresh(s.size_w, s.size_h, s.numpad, s.nav_side, s.nav_slots, s.glep_scene())
     if changed || (cache.keys.surface != 0 && cache.keys.scale != g.scale) { cache.clear() }
     // Wait for stable geometry before allocating a backing image during resize.
     draw_frame(g, mut s, mut art, cache.layout.geom, mut cache.keys, !changed)
@@ -1200,10 +1200,10 @@ test "render geometry cache refreshes after resize" {
         let lang = osk.language.load("data")?
         let st = osk.state.OskState.new_ephemeral(move lang, .None, .None, .None, false)
         let cache = RenderCache.new()
-        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots, st.glep_scene())
         let before = cache.layout.geom.bar.w
         st.size_w = st.size_w + 100.0
-        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots)
+        assert cache.layout.refresh(st.size_w, st.size_h, st.numpad, st.nav_side, st.nav_slots, st.glep_scene())
         let after = cache.layout.geom.bar.w
         assert after != before
     }
@@ -1337,6 +1337,8 @@ test "Glep tap reactions draw and settle across scenes" {
         let out = std.path.join(dir.path(), "pat.png")
         for v in 1..10u64 {
             st.preview.enable(v)
+            st.reveal_update(0)
+            st.sample_update(4000)
             assert render_headless_png(mut st, out, 120)
             let idle = std.sys.Fs.read(out)?
             for tap in 1..4u64 {
@@ -1346,9 +1348,17 @@ test "Glep tap reactions draw and settle across scenes" {
                 assert render_headless_png(mut st, out, 120)
                 assert std.sys.Fs.read(out)? != idle
             }
-            assert st.glep.advance(4000)
+            assert st.glep.taps == 3 && !st.glep.advance(4000)
+            let hidden = std.sys.Fs.read(out)?
+            st.glep.pat(8000)
+            assert st.glep.advance(9000)
             assert render_headless_png(mut st, out, 120)
-            assert std.sys.Fs.read(out)? == idle
+            let dismissed = std.sys.Fs.read(out)?
+            assert dismissed != hidden && dismissed != idle
+            st.reduced_motion = true
+            assert render_headless_png(mut st, out, 120)
+            assert std.sys.Fs.read(out)? == dismissed
+            st.reduced_motion = false
         }
     }
 }

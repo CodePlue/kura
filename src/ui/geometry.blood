@@ -36,6 +36,7 @@ pub struct Geometry {
     pub metrics: osk.metrics.Metrics
     pub bar: Rect
     pub update_btn: Rect
+    pub glep: Rect
     pub mic_btn: Rect
     pub menu_btn: Rect
     pub close_btn: Rect
@@ -48,7 +49,7 @@ pub fn Geometry.empty() -> Geometry {
     let zero = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     Geometry {
         metrics: osk.metrics.Metrics.new(0.0, 0.0, 1, 1),
-        bar: zero, update_btn: zero, mic_btn: zero, menu_btn: zero, close_btn: zero,
+        bar: zero, update_btn: zero, glep: zero, mic_btn: zero, menu_btn: zero, close_btn: zero,
         sugg: [zero; 5], keys: Vec.new<KeyCell>(), resize_handle: zero,
     }
 }
@@ -111,18 +112,56 @@ priv fn cell_rect(m: osk.metrics.Metrics, col_units: i32, row: u64, width_units:
     }
 }
 
-// Local scene coordinates are in units of 1/32 button height. Keep the
-// character's target clear of the download button, suggestions and keys.
-pub fn Geometry.glep_rect(me: Geometry, v: u64) -> Rect {
+// Give Glep a place on the actual number row. Interior spots use the
+// seams between suggestions so only the adjacent pills need to give way.
+// Called once on fresh geometry, shared by drawing and input.
+pub fn Geometry.place_glep(mut me: Geometry, v: u64) {
+    if v == 0 { return }
     let b = me.update_btn
     let u = b.h / 32.0
-    let cx = b.x + b.w * 0.5
-    let cy = b.y + b.h * 0.5
-    let eye = match v { 2 => 48.0, 7 | 8 => 34.0, 4 | 9 => 39.0, _ => 44.0 }
-    let x = (cx + (eye - 21.0) * u).max(b.x + b.w)
-    let right = (cx + (eye + 24.0) * u).min(me.sugg[3].x)
+    let cx = b.x + 0.5 * b.w
+    let cy = b.y + 0.5 * b.h
+    let half = 23.0 * u
+    let x = match v {
+        2 => me.sugg[4].x - 0.5 * me.metrics.pill_gap
+        3 => me.sugg[1].x - 0.5 * me.metrics.pill_gap
+        4 => cx + 39.0 * u
+        5 => me.sugg[2].x - 0.5 * me.metrics.pill_gap
+        6 => me.mic_btn.x - half - me.metrics.g
+        7 => cx + 69.0 * u
+        8 => cx + 34.0 * u
+        9 => me.sugg[0].x - 0.5 * me.metrics.pill_gap
+        _ => cx + 50.0 * u
+    }
+    let left = (x - half).max(b.x + b.w)
+    let right = (x + half).min(me.mic_btn.x)
     let y = (cy - 22.0 * u).max(me.bar.y)
-    Rect { x, y, w: (right - x).max(0.0), h: (cy + 22.0 * u).min(me.bar.y + me.bar.h) - y }
+    me.glep = Rect { x: left, y, w: right - left, h: me.bar.y + me.bar.h - y }
+    if v == 6 {
+        // Next to the mic, spread the cost over all five words instead of
+        // taking almost half the width of the rightmost suggestion.
+        let start = me.sugg[3].x
+        let gap = me.metrics.pill_gap
+        let w = ((left - start - 4.0 * gap) / 5.0).min(me.sugg[3].w)
+        let order: [u64; 5] = [3, 1, 0, 2, 4]
+        for j in 0..MAX_SUGG {
+            me.sugg[order[j]].x = start + j.to_f64() * (w + gap)
+            me.sugg[order[j]].w = w
+        }
+        return
+    }
+    for i in 0..MAX_SUGG {
+        let r = me.sugg[i]
+        if r.x >= right || r.x + r.w <= left { continue }
+        let edge = r.x + r.w
+        if r.x < left {
+            r.w = (left - r.x).max(0.0)
+        } else {
+            r.x = right
+            r.w = (edge - right).max(0.0)
+        }
+        me.sugg[i] = r
+    }
 }
 
 pub fn compute_geometry_for(
@@ -259,7 +298,8 @@ pub fn compute_geometry_for(
         h: grip,
     }
 
-    Geometry { metrics: m, bar, update_btn, mic_btn, menu_btn, close_btn, sugg, keys, resize_handle }
+    let glep = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    Geometry { metrics: m, bar, update_btn, glep, mic_btn, menu_btn, close_btn, sugg, keys, resize_handle }
 }
 
 // Shift-aware incremental delta tracker for bufferless layer-surface drags.
@@ -323,6 +363,26 @@ pub fn DragTracker.step(mut me: DragTracker, dx: f64, dy: f64, pos_x: f64, pos_y
     me.shift_x = me.shift_x + applied_x.to_f64()
     me.shift_y = me.shift_y + applied_y.to_f64()
     (applied_x, applied_y)
+}
+
+test "Glep spots stay clear of suggestions, controls and the number row" {
+    for w in [320.0f64, 749.0, 1080.0] {
+        for v in 1..10u64 {
+            for pad in [false, true] {
+                let g = compute_geometry_for(w, 300.0, pad, .Right, osk.nav.default_nav_slots())
+                g.place_glep(v)
+                let r = g.glep
+                assert r.w > 0.0 && r.h > 0.0
+                assert r.x >= g.update_btn.x + g.update_btn.w
+                assert r.x + r.w <= g.mic_btn.x
+                assert r.y + r.h <= g.bar.h + 0.001
+                for word in g.sugg {
+                    assert word.w > 0.0
+                    assert word.x + word.w <= r.x + 0.001 || word.x + 0.001 >= r.x + r.w
+                }
+            }
+        }
+    }
 }
 
 pub fn format_key_rects_json(geom: Geometry, w: u32, h: u32, suggs: Vec<str>) -> str {

@@ -1383,6 +1383,8 @@ priv fn dispatch_ipc_cmd(
     } else if cmd == "status" {
         let st = status_atom.with { a => a.load(.Acquire) }
         return ("${status_to_str(st)}\n", false)
+    } else if cmd == "version" {
+        return ("${osk.platform.APP_VERSION}\n", false)
     } else if cmd == "quit" {
         let _ = ctrl_ch.send(.Quit)
         if std.os.target() is .Windows { osk.win32.wake_signal(wake.win) } else { wake_signal(wake.fd) }
@@ -1487,6 +1489,14 @@ pub fn notify_daemon_suspend_hotkey() needs { std.sys.Env, std.sys.Unix, std.os.
 
 pub fn notify_daemon_quit() -> bool needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
     send_socket_cmd(socket_path(), "quit").is_some()
+}
+
+pub fn daemon_status() -> Option<str> needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    send_socket_cmd(socket_path(), "status")
+}
+
+pub fn daemon_version() -> Option<str> needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    send_socket_cmd(socket_path(), "version")
 }
 
 priv fn evdev_hotkey_loop(

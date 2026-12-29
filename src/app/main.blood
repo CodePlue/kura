@@ -13,6 +13,7 @@ priv fn usage() -> str {
     b.push_str("  --private                 Incognito mode: do not load, learn, or save user data\n")
     b.push_str("  --check-update            Check GitHub Releases for a newer version\n")
     b.push_str("  --update                  Download and install the latest GitHub Release\n")
+    b.push_str("  --rollback                Revert to the previous locally backed-up version (alias --revert)\n")
     b.push_str("  --selftest                Run the 81-case headless behavior contract\n")
     b.push_str("  --predict PREFIX          Print suggestions for PREFIX and exit\n")
     b.push_str("  --render OUT.PNG          Write a headless PNG snapshot (alias --snap)\n")
@@ -293,8 +294,24 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
                 write_line("Updating Kura v${osk.platform.APP_VERSION} -> v${info.version}...")
                 match osk.update.install_update(info, exe_path) {
                     .Ok(updated_path) => {
-                        osk.update.restart_voice_daemon(updated_path)
-                        write_line("Updated successfully.")
+                        let restarted = osk.update.restart_voice_daemon(updated_path)
+                        if restarted {
+                            let dv = osk.voice.daemon_version() ?? ""
+                            if !dv.is_empty() {
+                                write_line("Updated successfully (kura-voice v$dv ready).")
+                            } else {
+                                write_line("Updated successfully (kura-voice ready).")
+                            }
+                        } else {
+                            write_line("Updated successfully.")
+                        }
+                        if osk.config.config_path() is .Some(cp) {
+                            let cfg = osk.config.load()
+                            if !cfg.skipped_version.is_empty() {
+                                cfg.skipped_version = ""
+                                let _ = try { osk.config.save_to(cp, cfg, cfg.req_w, cfg.req_h)? } catch { std.sys.IoError { .. } => {} }
+                            }
+                        }
                         return 0
                     }
                     .Err(e) => {
@@ -306,6 +323,29 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
             .None => {
                 write_line("Kura v${osk.platform.APP_VERSION} is already up to date.")
                 return 0
+            }
+        }
+    }
+    if has_flag(args, "--rollback") || has_flag(args, "--revert") {
+        match osk.update.rollback_update(exe_path) {
+            .Ok(rb) => {
+                let restarted = osk.update.restart_voice_daemon(rb.exe_path)
+                if osk.config.config_path() is .Some(cp) && !rb.replaced_version.is_empty() {
+                    let cfg = osk.config.load()
+                    cfg.skipped_version = rb.replaced_version.clone()
+                    let _ = try { osk.config.save_to(cp, cfg, cfg.req_w, cfg.req_h)? } catch { std.sys.IoError { .. } => {} }
+                }
+                if restarted {
+                    let dv = osk.voice.daemon_version() ?? rb.previous_version.clone()
+                    write_line("Reverted Kura to v${rb.previous_version} (kura-voice v$dv ready).")
+                } else {
+                    write_line("Reverted Kura to v${rb.previous_version}.")
+                }
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("kura: rollback failed: $e")
+                return 1
             }
         }
     }

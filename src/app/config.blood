@@ -20,6 +20,7 @@ pub struct Config {
     pub voice_hotkey: str
     pub voice_hotkey_mode: osk.hotkey.HotkeyMode
     pub auto_check_updates: bool
+    pub skipped_version: str
 }
 
 pub fn Config.default() -> Config {
@@ -41,6 +42,7 @@ pub fn Config.default() -> Config {
         voice_hotkey: osk.hotkey.VoiceHotkey.default().format(),
         voice_hotkey_mode: .Toggle,
         auto_check_updates: true,
+        skipped_version: "",
     }
 }
 
@@ -177,6 +179,11 @@ pub fn parse_json(bytes: [u8]) -> Config {
             cfg.auto_check_updates = f.as_bool()?
         }
     } catch { std.json.Bad { .. } => {} }
+    let _ = try {
+        if c.get_field("skipped_version")? is .Some(f) {
+            cfg.skipped_version = f.as_str()?.trim().clone()
+        }
+    } catch { std.json.Bad { .. } => {} }
     cfg
 }
 
@@ -232,7 +239,8 @@ pub fn format_json(cfg: Config, width: i32, height: i32) -> str {
     b.push_str("  \"stream_dictation\": "); if cfg.stream_dictation { b.push_str("true") } else { b.push_str("false") }; b.push_str(",\n")
     b.push_str("  \"voice_hotkey\": "); osk.geometry.push_json_str(mut b, cfg.voice_hotkey); b.push_str(",\n")
     b.push_str("  \"voice_hotkey_mode\": "); osk.geometry.push_json_str(mut b, cfg.voice_hotkey_mode.as_str()); b.push_str(",\n")
-    b.push_str("  \"auto_check_updates\": "); if cfg.auto_check_updates { b.push_str("true") } else { b.push_str("false") }; b.push_str("\n}\n")
+    b.push_str("  \"auto_check_updates\": "); if cfg.auto_check_updates { b.push_str("true") } else { b.push_str("false") }; b.push_str(",\n")
+    b.push_str("  \"skipped_version\": "); osk.geometry.push_json_str(mut b, cfg.skipped_version); b.push_str("\n}\n")
     try { b.into_str()? } catch { std.Malformed { .. } => "{}" }
 }
 

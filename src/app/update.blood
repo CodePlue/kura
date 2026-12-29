@@ -21,9 +21,17 @@ pub struct UpdateEnv {
     pub mock_url: str
 }
 
+pub struct RollbackInfo {
+    pub previous_version: str
+    pub replaced_version: str
+    pub exe_path: str
+    pub backup_path: str
+}
+
 pub enum UpdateCmd {
     Check { env: UpdateEnv }
     Install { info: ReleaseInfo, exe_path: str, cache_dir: str, data_dir: str }
+    Rollback { exe_path: str, cache_dir: str }
     Shutdown
 }
 
@@ -32,6 +40,7 @@ pub enum UpdateEvent {
     UpToDate
     Progress { msg: str }
     Installed { version: str, exe_path: str }
+    Reverted { previous_version: str, replaced_version: str, exe_path: str }
     Failed { msg: str }
 }
 
@@ -81,6 +90,16 @@ pub fn is_newer(candidate: str, current: str) -> bool {
     if a.0 != b.0 { return a.0 > b.0 }
     if a.1 != b.1 { return a.1 > b.1 }
     a.2 > b.2
+}
+
+pub fn should_announce_update(candidate: str, current: str, skipped: str) -> bool {
+    let c = normalize_version(candidate)
+    if !is_newer(c, current) { return false }
+    let s = normalize_version(skipped)
+    if !s.is_empty() && parse_semver(c) == parse_semver(s) {
+        return false
+    }
+    true
 }
 
 priv fn asset_score(name: str, is_windows: bool) -> i32 {
@@ -555,6 +574,137 @@ priv fn chmod_exec(path: str) needs { osk.platform.Native } {
     }
 }
 
+priv fn rollback_dir(cache_dir: str) -> str {
+    std.path.join(cache_dir, "rollback")
+}
+
+priv fn rollback_meta_path(cache_dir: str) -> str {
+    std.path.join(rollback_dir(cache_dir), "rollback.json")
+}
+
+priv fn rollback_bin_path(cache_dir: str, is_win: bool) -> str {
+    std.path.join(rollback_dir(cache_dir), if is_win { "kura.exe.prev" } else { "kura.prev" })
+}
+
+priv fn save_rollback_backup(exe_path: str, cache_dir: str, previous_version: str, replaced_version: str) needs { std.sys.Fs, osk.platform.Native } {
+    if exe_path.is_empty() || cache_dir.is_empty() { return }
+    let is_win = std.os.target() is .Windows
+    let rdir = rollback_dir(cache_dir)
+    let _ = try { std.sys.Fs.make_dir_all(rdir)? } catch { std.sys.IoError { .. } => return }
+    let prev_bytes = try { std.sys.Fs.read(exe_path)? } catch { std.sys.IoError { .. } => return }
+    if prev_bytes.len() < 65536 { return }
+    let bpath = rollback_bin_path(cache_dir, is_win)
+    let wrote = try { std.sys.Fs.write_atomic(bpath, prev_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return }
+    if !is_win { chmod_exec(bpath) }
+    let jb = std.bytes.Bytes.with_capacity(256)
+    jb.push_str("{\n  \"previous_version\": "); osk.geometry.push_json_str(mut jb, normalize_version(previous_version)); jb.push_str(",\n")
+    jb.push_str("  \"replaced_version\": "); osk.geometry.push_json_str(mut jb, normalize_version(replaced_version)); jb.push_str(",\n")
+    jb.push_str("  \"exe_path\": "); osk.geometry.push_json_str(mut jb, exe_path); jb.push_str("\n}\n")
+    let _ = try { std.sys.Fs.write_atomic(rollback_meta_path(cache_dir), jb.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn rollback_info_with_dir(cache_dir: str) -> Option<RollbackInfo> needs { std.sys.Fs } {
+    if cache_dir.is_empty() { return .None }
+    let is_win = std.os.target() is .Windows
+    let meta_path = rollback_meta_path(cache_dir)
+    let bpath = rollback_bin_path(cache_dir, is_win)
+    let has_bin = try {
+        if std.sys.Fs.exists(bpath)? {
+            std.sys.Fs.stat(bpath)?.len >= 65536
+        } else { false }
+    } catch { std.sys.IoError { .. } => false }
+    if !has_bin { return .None }
+    let raw = try { std.sys.Fs.read(meta_path)? } catch { std.sys.IoError { .. } => return .None }
+    let c = std.json.Cursor.new(raw.view_of())
+    let prev_v = try {
+        match c.get_field("previous_version")? {
+            .Some(f) => normalize_version(f.as_str()?)
+            .None => return .None
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    if prev_v.is_empty() { return .None }
+    let repl_v = try {
+        match c.get_field("replaced_version")? {
+            .Some(f) => normalize_version(f.as_str()?)
+            .None => ""
+        }
+    } catch { std.json.Bad { .. } => "" }
+    let saved_exe = try {
+        match c.get_field("exe_path")? {
+            .Some(f) => f.as_str()?.clone()
+            .None => ""
+        }
+    } catch { std.json.Bad { .. } => "" }
+    .Some(RollbackInfo { previous_version: prev_v, replaced_version: repl_v, exe_path: saved_exe, backup_path: bpath })
+}
+
+pub fn rollback_info() -> Option<RollbackInfo> needs { std.sys.Env, std.sys.Fs } {
+    rollback_info_with_dir(osk.platform.cache_base_dir())
+}
+
+pub fn rollback_update_with_dirs(exe_path: str, cache_dir: str) -> Result<RollbackInfo, str> needs { std.sys.Fs, osk.platform.Native } {
+    let info = match rollback_info_with_dir(cache_dir) {
+        .Some(r) => r
+        .None => return .Err("No previous version backup found")
+    }
+    let target = if !exe_path.is_empty() { exe_path.clone() } else { info.exe_path.clone() }
+    if target.is_empty() { return .Err("Cannot determine executable path") }
+    if !can_self_update(target) {
+        return .Err("Read-only install — cannot revert executable")
+    }
+    let payload = try { std.sys.Fs.read(info.backup_path)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read rollback backup")
+    }
+    if payload.len() < 65536 {
+        return .Err("Rollback backup appears incomplete")
+    }
+    let is_win = std.os.target() is .Windows
+    let staged_target = "${target}.new"
+    let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+    let wrote = try { std.sys.Fs.write(staged_target, payload)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return .Err("Install path is not writable")
+    }
+    if is_win {
+        let old = "${target}.old"
+        let _ = try { std.sys.Fs.remove(old)? } catch { std.sys.IoError { .. } => {} }
+        let moved_old = try { std.sys.Fs.rename(target, old)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved_old {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not stage running executable")
+        }
+        let moved_new = try { std.sys.Fs.rename(staged_target, target)?; true } catch { std.sys.IoError { .. } => false }
+        if !moved_new {
+            let _ = try { std.sys.Fs.rename(old, target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not restore backup executable")
+        }
+    } else {
+        chmod_exec(staged_target)
+        if !run_linux_sh("${sh_quote(staged_target)} --version >/dev/null 2>&1") {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Rollback backup failed self-check (--version)")
+        }
+        let swapped = try { std.sys.Fs.rename(staged_target, target)?; true } catch { std.sys.IoError { .. } => false }
+        if !swapped {
+            let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
+            return .Err("Could not restore backup executable")
+        }
+    }
+    let _ = try { std.sys.Fs.remove(rollback_meta_path(cache_dir))? } catch { std.sys.IoError { .. } => {} }
+    let _ = try { std.sys.Fs.remove(info.backup_path)? } catch { std.sys.IoError { .. } => {} }
+    .Ok(RollbackInfo {
+        previous_version: info.previous_version,
+        replaced_version: info.replaced_version,
+        exe_path: target,
+        backup_path: "",
+    })
+}
+
+pub fn rollback_update(exe_path: str) -> Result<RollbackInfo, str> needs { std.sys.Env, std.sys.Fs, osk.platform.Native } {
+    rollback_update_with_dirs(exe_path, osk.platform.cache_base_dir())
+}
+
 pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str, data_dir: str) -> Result<str, str> needs { std.sys.Fs, osk.platform.Native } {
     if info.asset_url.is_empty() { return .Err("No release asset URL available") }
     if exe_path.is_empty() { return .Err("Cannot determine executable path") }
@@ -645,6 +795,7 @@ pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str
     }
 
     if is_win {
+        save_rollback_backup(exe_path, cache_dir, osk.platform.APP_VERSION, info.version)
         let old = "${exe_path}.old"
         let _ = try { std.sys.Fs.remove(old)? } catch { std.sys.IoError { .. } => {} }
         let moved_old = try { std.sys.Fs.rename(exe_path, old)?; true } catch { std.sys.IoError { .. } => false }
@@ -664,6 +815,7 @@ pub fn install_update_with_dirs(info: ReleaseInfo, exe_path: str, cache_dir: str
             let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
             return .Err("Downloaded binary failed self-check (--version)")
         }
+        save_rollback_backup(exe_path, cache_dir, osk.platform.APP_VERSION, info.version)
         let swapped = try { std.sys.Fs.rename(staged_target, exe_path)?; true } catch { std.sys.IoError { .. } => false }
         if !swapped {
             let _ = try { std.sys.Fs.remove(staged_target)? } catch { std.sys.IoError { .. } => {} }
@@ -698,29 +850,46 @@ pub fn relaunch_binary(exe_path: str) -> bool needs { osk.platform.Native } {
     run_linux_sh("nohup ${sh_quote(exe_path)} >/dev/null 2>&1 &")
 }
 
-// Restart a running background kura-voice daemon so updates take effect immediately
-// instead of leaving the old binary serving voice dictation over the IPC socket.
-pub fn restart_voice_daemon(exe_path: str) needs { std.sys.Env, std.sys.Unix, std.os.Libc, std.sys.Clock, osk.platform.Native } {
-    if exe_path.is_empty() { return }
-    if std.os.target() is .Linux {
-        if run_linux_sh("systemctl --user is-active --quiet kura-voice.service >/dev/null 2>&1") {
-            let _ = run_linux_sh("systemctl --user restart kura-voice.service >/dev/null 2>&1")
-            return
+// Restart a running background kura-voice daemon so updates/rollbacks take effect
+// immediately instead of leaving the old binary serving voice dictation over IPC.
+// Waits briefly if the user is actively dictating, then confirms the daemon came back.
+pub fn restart_voice_daemon(exe_path: str) -> bool needs { std.sys.Env, std.sys.Unix, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if exe_path.is_empty() { return false }
+    let had_systemd = (std.os.target() is .Linux)
+        && run_linux_sh("systemctl --user is-active --quiet kura-voice.service >/dev/null 2>&1")
+    let had_daemon = had_systemd || osk.voice.is_daemon_running()
+    if !had_daemon { return false }
+
+    // Wait up to 10s if the daemon is actively recording or finalizing speech.
+    for _ in 0..40u64 {
+        match osk.voice.daemon_status() {
+            .Some(st) => {
+                if st != "recording" && st != "finalizing" { break }
+            }
+            .None => break
         }
-        if osk.voice.is_daemon_running() {
+        osk.platform.sleep_ms(250)
+    }
+
+    if std.os.target() is .Linux {
+        if had_systemd {
+            let _ = run_linux_sh("systemctl --user restart kura-voice.service >/dev/null 2>&1")
+        } else {
             let _ = osk.voice.notify_daemon_quit()
             osk.platform.sleep_ms(200)
             let _ = run_linux_sh("nohup ${sh_quote(exe_path)} --voice-daemon >/dev/null 2>&1 &")
         }
-        return
+    } else if std.os.target() is .Windows {
+        let _ = osk.voice.notify_daemon_quit()
+        osk.platform.sleep_ms(200)
+        let _ = osk.win32.launch_detached_args(exe_path, "--voice-daemon")
     }
-    if std.os.target() is .Windows {
-        if osk.voice.is_daemon_running() {
-            let _ = osk.voice.notify_daemon_quit()
-            osk.platform.sleep_ms(200)
-            let _ = osk.win32.launch_detached_args(exe_path, "--voice-daemon")
-        }
+
+    for _ in 0..16u64 {
+        osk.platform.sleep_ms(150)
+        if osk.voice.is_daemon_running() { return true }
     }
+    false
 }
 
 pub fn worker_loop(
@@ -759,6 +928,24 @@ pub fn worker_loop(
                     }
                 }
             }
+            .Rollback { exe_path, cache_dir } => {
+                let _ = evt_ch.send(.Progress { msg: "Reverting to previous version..." })
+                osk.dictate.wake_notify(wake)
+                match rollback_update_with_dirs(exe_path, cache_dir) {
+                    .Ok(r) => {
+                        let _ = evt_ch.send(.Reverted {
+                            previous_version: r.previous_version,
+                            replaced_version: r.replaced_version,
+                            exe_path: r.exe_path,
+                        })
+                        osk.dictate.wake_notify(wake)
+                    }
+                    .Err(msg) => {
+                        let _ = evt_ch.send(.Failed { msg })
+                        osk.dictate.wake_notify(wake)
+                    }
+                }
+            }
         }
     }
 }
@@ -770,6 +957,9 @@ test "semver parsing and GitHub release asset selection" {
     assert is_newer("0.1.10", "0.1.2")
     assert !is_newer("0.1.0", "0.1.0")
     assert !is_newer("0.0.9", "0.1.0")
+    assert should_announce_update("0.2.3", "0.2.2", "")
+    assert !should_announce_update("0.2.3", "0.2.2", "0.2.3")
+    assert should_announce_update("0.2.4", "0.2.2", "0.2.3")
     assert sh_quote("a'b") == "'a'\\''b'"
 
     let sample = "{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/CodePlue/kura/releases/tag/v0.2.0\",\"assets\":[{\"name\":\"kura-linux-x86_64.tar.gz\",\"browser_download_url\":\"https://example.com/kura-linux-x86_64.tar.gz\"},{\"name\":\"kura-windows-x86_64.exe\",\"browser_download_url\":\"https://example.com/kura-windows-x86_64.exe\"},{\"name\":\"kura-windows-x86_64.zip\",\"browser_download_url\":\"https://example.com/kura-windows-x86_64.zip\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://example.com/SHA256SUMS.txt\"}]}"

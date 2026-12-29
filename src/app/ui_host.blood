@@ -303,9 +303,14 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
     }
     let wake = osk.dictate.WakeHandle { fd: wake_w, win: win_wake }
     let upd_env = osk.update.current_env()
-    if !state.preview.active && osk.update.update_check_enabled(state.auto_check_updates) {
-        state.update_check_pending = true
-        let _ = upd_cmd_ch.send(.Check { env: upd_env.clone() })
+    if !state.preview.active {
+        if osk.update.rollback_info_with_dir(upd_env.cache_dir) is .Some(rb) {
+            state.rollback_version = .Some(rb.previous_version)
+        }
+        if osk.update.update_check_enabled(state.auto_check_updates) {
+            state.update_check_pending = true
+            let _ = upd_cmd_ch.send(.Check { env: upd_env.clone() })
+        }
     }
 
     let inst_bound = false
@@ -367,8 +372,10 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 match upd_evt_ch.try_recv() {
                     .Ok(.Available { info }) => {
                         state.update_check_pending = false
-                        state.announce_update(move info, now)
-                        state.export_key_rects()
+                        if osk.update.should_announce_update(info.version, osk.platform.APP_VERSION, state.skipped_version) {
+                            state.announce_update(move info, now)
+                            state.export_key_rects()
+                        }
                     }
                     .Ok(.UpToDate) => {
                         state.update_check_pending = false
@@ -379,8 +386,20 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                     .Ok(.Installed { version, exe_path }) => {
                         state.update_downloading = false
                         state.update_available = .None
+                        state.skipped_version = ""
+                        state.save_config()
                         state.update_relaunch_path = .Some(exe_path)
                         state.show_toast("Updated to v$version — restarting...", now)
+                        state.begin_exit(now)
+                    }
+                    .Ok(.Reverted { previous_version, replaced_version, exe_path }) => {
+                        state.update_downloading = false
+                        state.update_available = .None
+                        state.rollback_version = .None
+                        state.skipped_version = replaced_version
+                        state.save_config()
+                        state.update_relaunch_path = .Some(exe_path)
+                        state.show_toast("Reverted to v$previous_version — restarting...", now)
                         state.begin_exit(now)
                     }
                     .Ok(.Failed { msg }) => {
@@ -477,8 +496,9 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 let _ = state.step_animations(osk.platform.now_ms())
             }
 
-            // Flush one-click update trigger
-            if state.take_update_cmd() == 1 {
+            // Flush one-click update / rollback trigger
+            let ucmd = state.take_update_cmd()
+            if ucmd == 1 {
                 if state.update_available is .Some(info) {
                     let _ = upd_cmd_ch.send(.Install {
                         info: info.clone(),
@@ -487,6 +507,11 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                         data_dir: upd_env.data_dir.clone(),
                     })
                 }
+            } else if ucmd == 2 {
+                let _ = upd_cmd_ch.send(.Rollback {
+                    exe_path: state.exe_path.clone(),
+                    cache_dir: upd_env.cache_dir.clone(),
+                })
             }
 
             // Flush any dictation command triggered by a button/touch click right away
@@ -643,7 +668,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
         // Tear down the overlay window before spawning the replacement so the
         // new instance does not mistake this exiting process for an active one.
         host.destroy()
-        osk.update.restart_voice_daemon(relaunch)
+        let _ = osk.update.restart_voice_daemon(relaunch)
         let _ = osk.update.relaunch_binary(relaunch)
     }
     0

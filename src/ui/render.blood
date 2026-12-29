@@ -401,9 +401,14 @@ priv fn draw_menu(g: osk.gfx.Canvas, s: osk.state.OskState, geom: osk.geometry.G
     g.round_rect(mr.nav_edit_btn.x, mr.nav_edit_btn.y, mr.nav_edit_btn.w, mr.nav_edit_btn.h, 6.0 * mr.scale, rgb(t.key), rgb(t.edge), 1.0)
     draw_text(g, mr.nav_edit_btn, edit_lbl, 12.0 * mr.scale, 500, rgb(t.key_txt), 0)
 
-    // Opening animation heading & 5x2 one-word pill grid
+    // Opening animation heading & optional offline Revert button
     let op_hdr = osk.geometry.Rect { x: mr.opening_heading_x, y: mr.opening_heading_y, w: mr.opening_heading_w, h: mr.opening_heading_h }
     draw_text(g, op_hdr, "Opening", 12.0 * mr.scale, 700, rgb(t.key_txt), 1)
+    if s.rollback_version is .Some(rv) {
+        let rb = mr.revert_update_btn
+        g.round_rect(rb.x, rb.y, rb.w, rb.h, 6.0 * mr.scale, rgb(t.key), rgb(t.edge), 1.0)
+        draw_text(g, rb, "Revert v$rv", 10.5 * mr.scale, 500, rgb(t.mod_txt), 0)
+    }
     let font_sz = m.font_menu() * k
     let item_r = m.menu_item_r() * k
     for idx in 0..mr.opening_cards.len() {

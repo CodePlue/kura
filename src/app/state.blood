@@ -122,6 +122,7 @@ pub struct MenuRects {
     pub opening_heading_w: f64
     pub opening_heading_h: f64
     pub opening_cards: Vec<osk.geometry.Rect>
+    pub revert_update_btn: osk.geometry.Rect
     pub theme_heading_x: f64
     pub theme_heading_y: f64
     pub theme_heading_w: f64
@@ -204,6 +205,14 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
     let opening_heading_y = y4 + control_h
     let opening_heading_w = left_w
     let opening_heading_h = m.menu_section_gap() * k
+    let rev_w = 104.0 * scale
+    let rev_h = (opening_heading_h * 0.72).max(20.0 * scale)
+    let revert_update_btn = osk.geometry.Rect {
+        x: left_x + left_w - rev_w,
+        y: opening_heading_y + (opening_heading_h - rev_h) * 0.5,
+        w: rev_w,
+        h: rev_h,
+    }
     let openings_y = opening_heading_y + opening_heading_h
     let o_cols = osk.metrics.OPENING_COLUMNS
     let o_gap = col_gap * 0.75
@@ -247,6 +256,7 @@ pub fn compute_menu_rects(geom: osk.geometry.Geometry, size_w: f64, size_h: f64)
         voice_mode_toggle, voice_mode_hold, voice_key_btn,
         nav_left, nav_right, nav_edit_btn,
         opening_heading_x, opening_heading_y, opening_heading_w, opening_heading_h, opening_cards,
+        revert_update_btn,
         theme_heading_x, theme_heading_y, theme_heading_w, theme_heading_h, theme_cards,
     }
 }
@@ -525,9 +535,11 @@ pub struct OskState {
     pub update_t: f64
     pub glep: osk.glep.Play
     pub update_available: Option<osk.update.ReleaseInfo>
+    pub rollback_version: Option<str>
+    pub skipped_version: str
     pub update_downloading: bool
     pub update_check_pending: bool
-    pub update_cmd: i32 // 0=none, 1=install_now
+    pub update_cmd: i32 // 0=none, 1=install_now, 2=rollback_now
     pub update_relaunch_path: Option<str>
     pub auto_check_updates: bool
     pub single_instance: bool
@@ -674,7 +686,8 @@ pub fn OskState.new_live(
         hover_chrome: 0,
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
         update_hover: 0.0, update_start_ms: .None, update_t: 1.0, glep: osk.glep.Play.idle(),
-        update_available: .None, update_downloading: false,
+        update_available: .None, rollback_version: .None, skipped_version: cfg.skipped_version.clone(),
+        update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
         auto_check_updates: cfg.auto_check_updates, single_instance: true, exe_path: "",
         menu_anim: 0.0, picker_anim: 0.0, last_picker_slot: 0,
@@ -784,7 +797,8 @@ pub fn OskState.new_ephemeral(
         hover_chrome: 0,
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
         update_hover: 0.0, update_start_ms: .None, update_t: 1.0, glep: osk.glep.Play.idle(),
-        update_available: .None, update_downloading: false,
+        update_available: .None, rollback_version: .None, skipped_version: "",
+        update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
         auto_check_updates: false, single_instance: false, exe_path: "",
         menu_anim: if menu_open { 1.0 } else { 0.0 }, picker_anim: 0.0, last_picker_slot: 0,
@@ -1268,6 +1282,7 @@ pub fn OskState.current_config(me: OskState) -> osk.config.Config {
         voice_hotkey: me.voice_hotkey.format(),
         voice_hotkey_mode: me.voice_hotkey_mode,
         auto_check_updates: me.auto_check_updates,
+        skipped_version: me.skipped_version.clone(),
     }
 }
 
@@ -2083,6 +2098,14 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
             }
             if mr.nav_edit_btn.contains(px, py) {
                 me.set_nav_edit_mode(!me.nav_edit_mode); return
+            }
+            if me.rollback_version.is_some() && !me.update_downloading && mr.revert_update_btn.contains(px, py) {
+                me.update_downloading = true
+                me.update_cmd = 2
+                me.menu_open = false
+                me.menu_anim = 0.0
+                me.redraw_needed = true
+                return
             }
             for idx in 0..mr.opening_cards.len() {
                 if mr.opening_cards[idx].contains(px, py) {

@@ -287,8 +287,8 @@ pub fn mostly_latin(text: str) -> bool {
         let cp: u32 = c
         if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= 0xC0 && cp <= 0x24F) {
             latin += 1
-        } else if cp >= 0x250 && !(cp >= 0x2000 && cp <= 0x206F) {
-            // Non-Latin script letter range (Cyrillic, CJK, Arabic, etc.), excluding general punctuation
+        } else if cp >= 0x250 && !(cp >= 0x2000 && cp <= 0x2BFF) {
+            // Non-Latin script letter range (Cyrillic, CJK, Arabic, etc.), excluding punctuation/arrows/symbols
             other += 1
         }
     }
@@ -974,7 +974,7 @@ pub fn stream_file_demo(path: str, step_ms: u64) -> Result<str, str> needs { std
 
 pub enum DictCmd {
     Preload { path: str, auto_download: bool }
-    StartRecord { model_path: str, auto_download: bool, streaming: bool, remove_fillers: bool, draft: osk.voice_text.Draft }
+    StartRecord { model_path: str, auto_download: bool, streaming: bool, remove_fillers: bool, live_preview: bool, draft: osk.voice_text.Draft }
     Shutdown
 }
 
@@ -1095,14 +1095,16 @@ pub fn worker_loop(
         let auto_dl = false
         let draft = osk.voice_text.parse("", "")
         let preload = false
+        let live_preview = true
         let path = match cmd {
             .Shutdown => break
             .Preload { path, auto_download } => { preload = true; auto_dl = auto_download; path }
-            .StartRecord { model_path, auto_download, streaming: live, remove_fillers: clean, draft: options } => {
+            .StartRecord { model_path, auto_download, streaming: live, remove_fillers: clean, live_preview: want_prev, draft: options } => {
                 draft = move options
                 auto_dl = auto_download
                 streaming = live
                 remove_fillers = clean
+                live_preview = want_prev
                 model_path
             }
         }
@@ -1129,6 +1131,7 @@ pub fn worker_loop(
         let scfg = osk.infer_cohere.StreamConfig.default()
         scfg.clean = remove_fillers && draft.mode != "verbatim" && draft.mode != "code" && !draft.commands
         scfg.revise = true
+        scfg.live_preview = live_preview
         // Commands require segmentation even when live insertion is disabled.
         streaming = streaming || draft.buffered || draft.hints.len() > 0
         let stream = osk.infer_cohere.CohereStream.new(scfg)
@@ -1267,6 +1270,7 @@ test "dictate dsp helpers and sound label filtering" {
     assert strip_sound_labels(" And so, my fellow Americans. ") == "And so, my fellow Americans."
     assert mostly_latin("And so my fellow Americans")
     assert mostly_latin("café crème déjà vu")
+    assert mostly_latin("→ ok")
     assert !mostly_latin("Продолжение следует")
     assert !mostly_latin("ご視聴ありがとうございました")
 

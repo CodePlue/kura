@@ -526,6 +526,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                             draft: osk.voice_text.load(profile),
                             streaming: state.stream_dictation && env_stream_ok,
                             remove_fillers: state.remove_fillers && env_fillers_ok,
+                            live_preview: preview,
                         })
                     }
                 }

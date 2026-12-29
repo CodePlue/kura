@@ -1993,6 +1993,7 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                         draft: osk.voice_text.load(profile),
                         streaming: stream_ok,
                         remove_fillers: fillers_ok,
+                        live_preview: !compact,
                     })
                 } else if want_stop {
                     last_hotkey_ms = osk.platform.now_ms()

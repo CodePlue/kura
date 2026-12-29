@@ -1405,7 +1405,8 @@ pub struct StreamConfig {
     pub pause_min_audio_ms: u64 // Minimum audio before silence triggers seal (default 900 ms)
     pub keep_overlap_ms: u64    // Quiet tail kept across seal for acoustic continuity (default 60 ms)
     pub silence_rms: f32        // Trailing frame RMS threshold for silence pause detection
-    pub revise: bool            // Re-decode the complete phrase without forced words in draft mode
+    pub revise: bool            // Re-decode the complete phrase without forced words
+    pub live_preview: bool      // Decode intermediate previews between seals (disable for compact pill)
     pub clean: bool             // `<|clean|>` vs `<|verbatim|>`
 }
 
@@ -1413,13 +1414,13 @@ pub fn StreamConfig.default() -> StreamConfig {
     StreamConfig {
         step_ms: 360,
         min_audio_ms: 420,
-        soft_window_ms: 8500,
-        max_window_ms: 14000,
+        soft_window_ms: 22000,
+        max_window_ms: 32000,
         pause_seal_ms: 1150,
         pause_min_audio_ms: 900,
         keep_overlap_ms: 60,
         silence_rms: 0.012f32,
-        revise: true, clean: true,
+        revise: true, live_preview: true, clean: true,
     }
 }
 
@@ -1687,7 +1688,7 @@ pub fn CohereStream.prepare_tick(mut me: CohereStream, chunk_16k: [f32]) -> Opti
     let want_soft_seal = me.pcm_buf.len() >= soft_win_s && me.trailing_silence_samples >= (550 * 16)
     let want_max_seal = me.pcm_buf.len() >= max_win_s
     let want_seal = want_pause_seal || want_soft_seal || want_max_seal
-    if !want_seal && (me.pcm_buf.len() < min_s || me.samples_since_tick < step_s) {
+    if !want_seal && (!me.cfg.live_preview || me.pcm_buf.len() < min_s || me.samples_since_tick < step_s) {
         return .None
     }
 
@@ -1750,9 +1751,10 @@ pub fn CohereStream.decode_tick(
         let raw_seg = detokenize_sp(model.file.tokens, hyp.view_of())
         let seg_txt = if want_pause_seal || want_soft_seal { raw_seg } else { strip_trailing_period(raw_seg) }
         me.finalized_text = join_segments(me.finalized_text, seg_txt)
-        // On pause seal, trailing silence is already >= pause_seal_ms; discard completely
-        // so the last word is never re-decoded as a duplicate on finish().
-        let keep_s = if want_pause_seal {
+        // Keep a short quiet tail only on soft seals when silence was actually detected;
+        // on pause seals (long silence) or hard max-window seals (mid-speech), discard cleanly
+        // so the boundary word is never re-decoded as a duplicate.
+        let keep_s = if want_pause_seal || !want_soft_seal {
             0u64
         } else if me.trailing_silence_samples > 0 {
             let lim = me.cfg.keep_overlap_ms * 16

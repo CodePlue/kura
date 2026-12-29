@@ -1,435 +1,553 @@
 namespace osk.update_motion
 
-// Local coordinates: one button is 32 units across. The reserved space before
-// the first suggestion gives the character two more button widths to its right.
+// A shot is sampled from absolute time. Each frame is one exposure, including
+// held drawings. No motion depends on the previous frame or display refresh.
 priv const PI: f64 = 3.141592653589793
+priv const DARK: u32 = 0x100e15ff
+priv const PAPER: u32 = 0xfff8e9ff
+priv const GOLD: u32 = 0xffd274ff
 
 priv fn sin(x: f64) -> f64 { std.f32.sin(x.to_f32()).to_f64() }
 priv fn cos(x: f64) -> f64 { std.f32.cos(x.to_f32()).to_f64() }
 priv fn ink(c: u32, a: f64) -> u32 { osk.platform.rgba(c, a) }
 priv fn mix(a: u32, b: u32, t: f64) -> u32 { osk.theme.mix_rgb(a, b, t) }
 
-priv fn ease(t: f64, lo: f64, hi: f64) -> f64 {
-    let p = ((t - lo) / (hi - lo)).clamp(0.0, 1.0)
-    p * p * (3.0 - 2.0 * p)
+@derive(Copy)
+priv struct Shot {
+    f: u64
+    accent: u32
+    pointer: Option<(f64, f64)>
 }
 
-priv fn beat(t: f64, start: f64, peak: f64, end: f64) -> f64 {
-    ease(t, start, peak) - ease(t, peak, end)
-}
-
-priv fn spring(t: f64, hit: f64, span: f64) -> f64 {
-    let p = (t - hit) / span
-    if p <= 0.0 || p >= 1.0 { return 0.0 }
-    sin(p * 8.0) * (1.0 - p) * (1.0 - p)
-}
-
-// Distance delays the response, so the impact travels along the key bed.
-pub fn key_bounce(v: u64, t: f64, distance: f64) -> f64 {
-    if distance >= 4.0 { return 0.0 }
-    let hit = match v {
-        1 => 0.53
-        2 => 0.62
-        3 => 0.60
-        4 => 0.61
-        5 => 0.54
-        6 => 0.64
-        7 => 0.64
-        8 => 0.565
-        _ => 0.44
+// The final drawing stays on the bezel. Pointer motion only changes Glep's
+// gaze, so the last frame can sit indefinitely without an animation timer.
+priv fn Shot.show(s: Shot, g: osk.gfx.Canvas, actor: osk.glep.Pose) needs { osk.platform.Native } {
+    let p = actor
+    if s.pointer is .Some(at) {
+        p.gaze_x = at.0.clamp(0.0, 1.0) - 1.0
+        p.gaze_y = 1.7 * at.1.clamp(0.0, 1.0) - 0.85
+        p.lid = 0.0
+        p.blink = if at.0 > 0.73 { 1.0 } else { 0.0 }
     }
-    let offset = distance * 0.023
-    let heavy = if v == 2 || v == 7 { 1.3 } else { 0.8 }
-    (heavy * spring(t, hit + offset, 0.18) + spring(t, 0.81 + offset, 0.10)) * (1.0 - distance / 4.0)
+    p.draw(g)
+}
+
+pub fn key_bounce(v: u64, t: f64, distance: f64) -> f64 {
+    if distance >= 3.0 { return 0.0 }
+    let timing = osk.preview.timing(v)
+    let frame = timing.frame(t)
+    let impact = timing.impact + distance.floor().to_u64()
+    if frame < impact { return 0.0 }
+    let depth = match frame - impact {
+        0 => 0.95
+        1 => 0.41
+        2 => -0.15
+        _ => 0.0
+    }
+    depth * (1.0 - distance / 3.0)
 }
 
 priv fn sparkle(g: osk.gfx.Canvas, x: f64, y: f64, r: f64, color: u32) needs { osk.platform.Native } {
-    if r < 0.15 { return }
     let w = r * 0.27
     let pts: [f64; 16] = [x, y - r, x + w, y - w, x + r, y, x + w, y + w, x, y + r, x - w, y + w, x - r, y, x - w, y - w]
     g.polyline(pts, 0.0, 0, color, true)
 }
 
-priv fn arrow(g: osk.gfx.Canvas, x: f64, y: f64, k: f64, color: u32) needs { osk.platform.Native } {
-    if k < 0.01 { return }
-    g.line(x, y - 7.25 * k, x, y + 3.0 * k, 2.3 * k, color)
-    let pts: [f64; 6] = [x - 4.84 * k, y - 1.38 * k, x, y + 3.46 * k, x + 4.84 * k, y - 1.38 * k]
-    g.polyline(pts, 2.3 * k, color, 0, false)
+priv fn arrow(g: osk.gfx.Canvas, x: f64, y: f64, color: u32) needs { osk.platform.Native } {
+    g.line(x, y - 7.25, x, y + 3.0, 2.3, color)
+    let pts: [f64; 6] = [x - 4.84, y - 1.38, x, y + 3.46, x + 4.84, y - 1.38]
+    g.polyline(pts, 2.3, color, 0, false)
 }
 
-priv fn burst(g: osk.gfx.Canvas, x: f64, y: f64, p: f64, color: u32) needs { osk.platform.Native } {
-    if p <= 0.0 || p >= 1.0 { return }
-    for i in 0..7u64 {
-        let a = i.to_f64() * 2.0 * PI / 7.0 + 0.3
-        let d = 7.0 + (if i % 2 == 0 { 13.0 } else { 9.0 }) * (2.0 - p) * p
-        sparkle(g, x + d * cos(a), y + d * sin(a), 3.0 * sin(p * PI), color)
-    }
-}
-
-// Glep follows the pointer, then winks at the button's right edge.
-pub fn greet(
-    g: osk.gfx.Canvas, b: osk.geometry.Rect, th: osk.theme.Theme, v: u64,
-    amount: f64, px: f64, py: f64,
-) needs { osk.platform.Native } {
-    let u = ((px - b.x) / b.w).clamp(0.0, 1.0)
-    let h = ((py - b.y) / b.h).clamp(0.0, 1.0)
-    let p = osk.glep.pose(36.0 + 3.0 * u, 44.0 - amount * (41.0 - 4.0 * h), 0.91)
-    p.gaze_y = 1.8 * h - 0.9
-    p.gaze_x = -1.0 + 0.6 * u
-    p.blink = ease(u, 0.65, 0.80)
-    p.lean = 0.13 - h * 0.20
-    p.phones = v == 6
+priv fn impact(g: osk.gfx.Canvas, x: f64, y: f64, color: u32) needs { osk.platform.Native } {
+    let star: [f64; 28] = [
+        -17.0, -9.0, -6.0, -6.0, -3.0, -18.0, 1.0, -5.0, 15.0, -13.0, 8.0, -1.0,
+        19.0, 3.0, 6.0, 5.0, 12.0, 15.0, 0.0, 9.0, -7.0, 18.0, -6.0, 6.0, -18.0, 7.0, -9.0, 0.0,
+    ]
     g.save()
-    g.translate(b.x + b.w * 0.5, b.y + b.h * 0.5)
-    g.scale_xy(b.h / 32.0, b.h / 32.0)
-    g.clip_round_rect(16.0, -22.0, 50.0, 44.0, 0.0)
-    p.draw(g)
-    sparkle(g, p.x - 15.0, p.y - 6.0, 3.1 * p.blink, ink(th.on_txt, 1.0))
-    g.reset_clip()
+    g.translate(x, y)
+    g.polyline(star, 1.0, DARK, color, true)
     g.restore()
 }
 
-// The last frame is shared by all performances, including reduced motion.
-priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, hover: f64, reduced: bool) needs { osk.platform.Native } {
-    let appear = ease(t, 0.70, 0.84)
-    if appear <= 0.0 { return }
-    let hit = spring(t, 0.81, 0.19)
-    let accent = mix(th.accent, 0xffffff, 0.25 * hover)
-    let color = ink(accent, appear)
+priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, hover: f64, reduced: bool) needs { osk.platform.Native } {
+    let color = ink(mix(th.accent, 0xffffff, 0.25 * hover), 1.0)
     let bg = mix(th.on_bg, th.accent, 0.28 * hover)
-    g.save()
-    let size = 0.55 + 0.45 * appear
-    g.scale_xy(size + 0.15 * hit, size - 0.14 * hit)
     if !reduced {
-        g.radial_glow(0.0, 0.0, 10.0, 22.0, ink(th.accent, appear * (0.24 + 0.14 * hover)), 0, 0.7, 0)
+        g.radial_glow(0.0, 0.0, 10.0, 22.0, ink(th.accent, 0.24 + 0.14 * hover), 0, 0.7, 0)
     }
-    g.circle(0.0, 0.0, 16.0, ink(bg, appear))
+    g.circle(0.0, 0.0, 16.0, ink(bg, 1.0))
     g.arc(0.0, 0.0, 15.38, -0.5 * PI, 1.5 * PI, 1.24, color)
     let tray: [f64; 8] = [-6.57, 3.8, -6.57, 6.91, 6.57, 6.91, 6.57, 3.8]
     g.polyline(tray, 2.3, color, 0, false)
-    let drop = ease(t, 0.74, 0.82)
-    arrow(g, 0.0, -10.0 * (1.0 - drop) + 3.4 * hit, drop, color)
-    g.restore()
+    arrow(g, 0.0, 0.0, color)
 }
 
 pub fn draw(
     g: osk.gfx.Canvas, b: osk.geometry.Rect, s: f64, th: osk.theme.Theme,
-    v: u64, t: f64, hover: f64, reduced: bool,
+    v: u64, t: f64, hover: f64, reduced: bool, pointer: Option<(f64, f64)>,
 ) needs { osk.platform.Native } {
+    let timing = osk.preview.timing(v)
+    let f = timing.frame(t)
     let cx = b.x + b.w * 0.5
     let cy = b.y + b.h * 0.5
-    let wake = ease(t, 0.02, 0.15)
-    if wake < 1.0 {
-        let gap = (s * 0.095).max(3.8) * (1.0 + 0.75 * beat(t, 0.0, 0.06, 0.14))
-        let color = ink(mix(th.mod_txt, th.accent, wake), 0.42 + 0.58 * wake)
+    // Leave the grip where it is until a prop actually makes contact.
+    let last = match v {
+        3 => 9
+        5 => 5
+        6 => 2
+        7 => 14
+        8 => 3
+        9 => 11
+        _ => timing.impact
+    }
+    let insert = v == 2 && f >= 16 && f < 21
+    if (f < last && !insert) || (v == 9 && f >= 24 && f < timing.impact) {
+        let gap = (s * 0.095).max(3.8)
+        let color = ink(th.mod_txt, 0.42)
         for row in 0..3u64 {
             let y = cy + (row.to_f64() - 1.0) * gap
-            let r = (s * 0.028).max(1.1) * (1.0 + 0.65 * wake)
-            let dx = gap * (0.5 + 0.38 * wake)
-            g.circle(cx - dx, y, r, color)
-            g.circle(cx + dx, y, r, color)
+            let r = (s * 0.028).max(1.1)
+            g.circle(cx - gap * 0.5, y, r, color)
+            g.circle(cx + gap * 0.5, y, r, color)
         }
-        if t <= 0.0 { return }
     }
+    if f == 0 { return }
     g.save()
     g.translate(cx, cy)
     g.scale_xy(b.h / 32.0, b.h / 32.0)
-    badge(g, th, t, hover, reduced)
-    if t < 1.0 && !reduced {
-        let enter = ease(t, 0.065, 0.155) + 0.15 * spring(t, 0.155, 0.13)
+    if f >= timing.button { badge(g, th, hover, reduced) }
+    if !reduced {
+        // 32 units per button. Crop close-ups at the bezel and keep passing
+        // objects inside the space reserved before the first suggestion.
+        g.clip_round_rect(-22.0, -22.0, 105.0, 44.0, 0.0)
+        let shot = Shot { f, accent: ink(th.accent, 1.0), pointer: if f == timing.end { pointer } else { .None } }
         match v {
-            2 => spit(g, th, t, enter)
-            3 => chatter(g, th, t, enter)
-            4 => kickflip(g, th, t, enter)
-            5 => fly_snack(g, th, t, enter)
-            6 => scratch(g, th, t, enter)
-            7 => snooze(g, th, t, enter)
-            8 => plunger(g, th, t, enter)
-            9 => magic(g, th, t, enter)
-            _ => tablet(g, th, t, enter)
+            2 => spit(g, shot)
+            3 => chatter(g, shot)
+            4 => kickflip(g, shot)
+            5 => fly_snack(g, shot)
+            6 => scratch(g, shot)
+            7 => snooze(g, shot)
+            8 => plunger(g, shot)
+            9 => magic(g, shot)
+            _ => tablet(g, shot)
         }
+        g.reset_clip()
     }
     g.restore()
 }
 
-// Keep the feet planted when the character ducks out of the top bar.
-priv fn actor(t: f64, enter: f64, target: f64) -> osk.glep.Pose {
-    let walk = ease(t, 0.09, 0.29)
-    let duck = ease(t, 0.78, 0.94)
-    let p = osk.glep.pose(target * walk, 2.4 + 18.0 * duck, enter * (1.0 - duck))
-    p.step = sin(4.0 * PI * walk)
-    p.y -= p.step.abs() * 1.3
-    p.bend = 0.38 * p.step
-    p.blink = beat(t, 0.27, 0.294, 0.32)
-    p
-}
-
-// A seated pose uses the full height of the reference, including the beanbag.
-priv fn lounge(t: f64, enter: f64) -> osk.glep.Pose {
-    let arrive = ease(t, 0.065, 0.23)
-    let sink = ease(t, 0.73, 0.91)
-    let p = osk.glep.pose(43.0 * arrive, -4.2 + 25.0 * sink + 1.1 * spring(t, 0.23, 0.13), 0.76 * enter * (1.0 - sink))
+// Already on the beanbag. The first swipe does nothing. After a close-up
+// of the offending tablet, a single impatient tap launches the arrow.
+priv fn tablet(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    let p = osk.glep.pose(44.0, -4.0, 0.76)
     p.seated = true
-    p.bend = 0.25 * sin(18.0 * t)
-    p
-}
-
-// A bored scroll, a double take, then a flick straight out of the tablet.
-priv fn tablet(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = lounge(t, enter)
     p.tablet = true
-    p.swipe = 0.53 * beat(t, 0.26, 0.34, 0.42) + beat(t, 0.48, 0.56, 0.69)
-    p.blink = beat(t, 0.39, 0.42, 0.45)
-    p.gaze_y = 0.84 - 1.5 * beat(t, 0.49, 0.59, 0.74)
-    p.jaw = 0.42 * beat(t, 0.56, 0.65, 0.71)
-    p.lean = 0.10 * spring(t, 0.54, 0.17)
-    p.draw(g)
-    let fly = ease(t, 0.52, 0.77)
-    let scale = ease(t, 0.50, 0.59) * (1.0 - ease(t, 0.73, 0.81))
-    g.save()
-    g.translate(33.0 * (1.0 - fly), 3.0 - 15.0 * sin(PI * fly))
-    g.rotate(-2.0 * PI * fly)
-    arrow(g, 0.0, 0.0, scale * 1.2, ink(th.accent, 1.0))
-    g.restore()
-    burst(g, 0.0, 0.0, ease(t, 0.71, 0.94), ink(th.on_txt, 1.0))
-}
-
-// A long deadpan pause before the spitball hits the glass.
-priv fn spit(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = actor(t, enter, 47.0)
-    let wind = beat(t, 0.29, 0.45, 0.51)
-    let snap = spring(t, 0.46, 0.22)
-    p.x += 5.0 * wind - 9.0 * snap
-    p.lean = 0.24 * wind - 0.35 * snap
-    p.bend += 0.65 * snap
-    p.jaw = beat(t, 0.40, 0.47, 0.52) + 0.4 * beat(t, 0.52, 0.56, 0.61)
-    p.blink += beat(t, 0.45, 0.49, 0.54)
-    p.draw(g)
-    let fly = ease(t, 0.48, 0.62)
-    let splat = ease(t, 0.62, 0.77)
-    let goo = ink(0xc3f677, ease(t, 0.47, 0.5) * (1.0 - splat))
-    let x = 36.0 * (1.0 - fly)
-    let y = 3.0 - 8.0 * sin(PI * fly)
-    g.line(x, y, x + 8.0 * sin(PI * fly), y, 5.0, goo)
-    for i in 0..8u64 {
-        let a = i.to_f64() * PI * 0.25
-        let r = (12.0 + 3.0 * cos(3.0 * a)) * splat
-        g.line(x, y, x + r * cos(a), y + r * sin(a), 4.2, goo)
+    p.lid = 0.34
+    p.gaze_y = 0.84
+    if f >= 8 && f < 12 { p.swipe = if f < 10 { 0.9 } else { 0.28 } }
+    if f >= 18 && f < 20 { p.blink = 1.0 }
+    if f >= 22 && f < 33 {
+        p.x = 56.0
+        p.y = -10.0
+        p.size = 1.85
+        p.lid = if f < 29 { 0.45 } else { 0.0 }
+        p.swipe = if f < 29 { 0.0 } else { 0.73 }
     }
-    arrow(g, 0.0, 0.0, beat(t, 0.61, 0.73, 0.81), ink(th.accent, 1.0))
+    if f >= 33 && f < 40 {
+        p.swipe = if f == 33 { 0.3 } else { 1.0 }
+        let dt = (f - 33).to_f64()
+        arrow(g, 33.0 - 5.5 * dt, 3.0 - dt * (6.0 - dt), s.accent)
+    }
+    if f >= 39 && f < 52 { p.gaze_y = -0.36; p.lid = 0.0 }
+    if f == 39 { impact(g, 0.0, 0.0, PAPER) }
+    if f >= 58 && f < 61 { p.swipe = 0.56 }
+    s.show(g, p)
 }
 
-// The squiggles in the speech bubble resolve into the download arrow.
-priv fn chatter(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = actor(t, enter, 43.0)
-    let talk = ease(t, 0.23, 0.33) - ease(t, 0.56, 0.62)
-    p.jaw = (0.5 + 0.47 * sin(98.0 * t + 1.1 * sin(28.0 * t))) * talk
-    p.lean = 0.08 * sin(41.0 * t) * talk
-    p.bend += p.jaw * 0.35
-    p.hand_x -= 5.0 * talk
-    p.hand_y -= (5.0 + 2.0 * sin(56.0 * t)) * talk
-    p.draw(g)
-    let k = ease(t, 0.24, 0.34) - ease(t, 0.67, 0.76)
-    if k > 0.01 {
-        g.save()
-        g.translate(2.0, -3.0)
-        g.scale_xy(k, k)
-        g.round_rect(-17.0, -11.0, 35.0, 23.0, 8.0, 0xfffdf2ff, 0x100e15ff, 1.3)
-        let tail: [f64; 6] = [13.0, 2.0, 24.0, 8.0, 12.0, 7.0]
-        g.polyline(tail, 0.0, 0, 0xfffdf2ff, true)
-        let quiet = ease(t, 0.51, 0.60)
-        for i in 0..6u64 {
-            let x = i.to_f64() * 4.1 - 12.0
-            let h = (3.0 + 2.6 * sin(68.0 * t + i.to_f64() * 2.7)) * (1.0 - quiet)
-            g.line(x, -h, x + 1.0, h, 2.2, ink(0x181322, 1.0 - quiet))
+// Cut in on a stare and hold it uncomfortably long. The spit travels
+// on ones. The little drip arrives well after the larger splat.
+priv fn spit(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    let p = osk.glep.pose(48.0, 3.0, 1.0)
+    if f < 5 { return }
+    if f >= 16 && f < 21 {
+        osk.glep.stare(g, f >= 19)
+        return
+    }
+    if f < 24 {
+        p.size = 2.36
+        p.x = 41.0
+        p.y = 0.0
+        p.gaze_y = 0.0
+        if f >= 21 { p.gaze_x = -0.95; p.jaw = 0.38 }
+    }
+    if f >= 24 && f < 27 { p.lean = 0.22; p.jaw = 0.8; p.bend = 0.6 }
+    if f >= 27 && f < 30 { p.lean = -0.16; p.jaw = 0.2; p.blink = 1.0; p.bend = 0.9 }
+    if f >= 46 { p.gaze_x = 0.45; p.gaze_y = -0.32 }
+    s.show(g, p)
+    if f >= 27 && f < 31 {
+        let d = (f - 27).to_f64()
+        g.line(34.0 - 9.0 * d, 1.5, 39.0 - 7.2 * d, 1.5, 4.0, 0xc3ef78ff)
+    }
+    if f >= 31 && f < 35 {
+        impact(g, 0.0, 1.0, 0xc3ef78ff)
+        g.circle(0.0, 0.0, 10.0, 0xc3ef78ff)
+    }
+    if f >= 35 && f < 49 {
+        let y = if f < 44 { 10.0 } else { 10.0 + (f - 44).to_f64() * 3.5 }
+        g.circle(-11.0, y, 2.4, 0xc3ef78ff)
+    }
+}
+
+// Two fast phrases, silence, then one last syllable. Mouth shapes are
+// exposed for uneven numbers of frames independently of the head.
+priv fn chatter(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    let y = match f { 1 | 2 => 39.0, 3 | 4 => 26.0, 5 | 6 => 14.0, _ => 4.0 }
+    let p = osk.glep.pose(44.0, y, 1.0)
+    let jaw = match f {
+        9 | 10 | 15 | 16 | 17 | 25 | 26 | 49 | 50 => 1.0
+        11 | 12 | 19 | 20 | 23 | 28 | 29 | 30 | 51 => 0.45
+        _ => 0.0
+    }
+    p.jaw = jaw
+    p.lean = if f >= 23 && f <= 30 { 0.13 } else { 0.0 }
+    if f >= 31 && f < 49 { p.gaze_x = 0.45; p.lid = 0.42 }
+    if f == 44 || f == 45 { p.blink = 1.0 }
+    p.hand_x -= 6.0 * jaw
+    p.hand_y -= 4.0 * jaw
+    if f >= 52 {
+        p.hand_x = -10.5
+        p.hand_y = 6.1
+        p.gaze_y = -0.1
+    }
+    s.show(g, p)
+    if f >= 9 && f < 52 {
+        g.round_rect(-17.0, -12.0, 35.0, 23.0, 8.0, PAPER, DARK, 1.3)
+        let tail: [f64; 6] = [13.0, 2.0, 25.0, 7.0, 12.0, 7.0]
+        g.polyline(tail, 0.0, 0, PAPER, true)
+        if f >= 49 { arrow(g, 0.0, 1.0, DARK) }
+        else if f >= 31 {
+            for i in 0..3u64 { g.circle(-6.0 + i.to_f64() * 6.0, 2.0, 1.7, DARK) }
+        } else {
+            let h = 3.0 + 3.6 * jaw
+            let scribble: [f64; 16] = [-12.0, 1.0, -9.0, -h, -6.0, h, -2.0, -h, 0.0, 3.0, 5.0, -h, 7.0, h, 12.0, -3.0]
+            g.polyline(scribble, 2.0, DARK, 0, false)
         }
-        arrow(g, 0.0, 2.0, quiet * 1.13, 0x151321ff)
-        g.restore()
     }
-    burst(g, 0.0, -3.0, ease(t, 0.64, 0.85), ink(th.on_txt, 1.0))
 }
 
-priv fn kickflip(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let roll = ease(t, 0.08, 0.36)
-    let leave = ease(t, 0.65, 0.90)
-    let air = ease(t, 0.34, 0.61)
-    let lift = sin(PI * air)
-    let p = osk.glep.pose(53.0 * roll - 36.0 * air + 47.0 * leave, 3.0 - 6.0 * lift, 0.86 * enter * (1.0 - leave))
-    p.lean = 0.13 * sin(2.0 * PI * air)
-    p.step = 0.75
-    p.shades = ease(t, 0.24, 0.35)
-    p.bend = 0.48 * lift
-    p.hand_x -= lift * 8.0
-    p.draw(g)
-    // Roll the deck about its long axis under his feet. Its upturned
-    // ends become the tray as the board slides into the button.
-    let slide = ease(t, 0.65, 0.81)
-    let k = enter * (1.0 - 0.49 * slide)
-    if k > 0.01 && slide < 1.0 {
-        let roll_y = cos(2.0 * PI * air)
-        let x = (53.0 * roll - 36.0 * air) * (1.0 - slide)
-        let y = 18.3 - 1.5 * lift - 11.4 * slide
-        let lip = (2.0 + 1.5 * slide) * roll_y
-        g.save()
-        g.translate(x, y)
-        g.scale_xy(k, k)
+// The board stops at the grip. Its passenger obeys inertia. Give the empty
+// board a beat before Glep checks whether anybody saw him.
+priv fn kickflip(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    if f < 4 { return }
+    let x = if f < 23 { (23 - f).to_f64() * 5.2 } else { 0.0 }
+    if f < 33 {
+        let flip = if f >= 12 && f <= 22 { (f - 12).to_f64() * PI / 5.0 } else { 0.0 }
+        let roll = cos(flip)
+        let y = if f < 23 { 17.9 - 1.6 * (1.0 - roll) } else { 6.9 }
+        let lip = roll * 2.3
         for i in 0..2u64 {
-            g.circle(-7.0 + 14.0 * i.to_f64(), 2.6 * roll_y, 1.9 * (1.0 - slide), 0xffdd81ff)
+            if f < 24 || i == 0 {
+                g.circle(x - 7.0 + 14.0 * i.to_f64(), y + 2.4 * roll, 1.85, GOLD)
+            }
         }
-        let deck: [f64; 8] = [-13.0, -lip, -10.0, 0.0, 10.0, 0.0, 13.0, -lip]
-        g.polyline(deck, 3.1, ink(th.accent, 1.0 - slide * slide), 0, false)
-        g.restore()
+        let deck: [f64; 8] = [x - 13.0, y - lip, x - 10.0, y, x + 10.0, y, x + 13.0, y - lip]
+        g.polyline(deck, 2.9, s.accent, 0, false)
     }
-    burst(g, 15.0, 10.0, ease(t, 0.60, 0.76), 0xffda75ff)
+    // A stray wheel bounces up, then drops as the arrow into the deck.
+    if f >= 24 && f < 33 {
+        let d = (f - 24).to_f64()
+        let h = 3.0 - d * (8.0 - d)
+        if f < 30 { g.circle(7.0 - d, h, 2.1, GOLD) }
+        else { arrow(g, 0.0, h, s.accent) }
+    }
+    if f < 28 {
+        let air = if f > 11 && f < 23 { (f - 11).to_f64() / 12.0 } else { 0.0 }
+        let crash = if f > 22 { (f - 22).to_f64() } else { 0.0 }
+        let p = osk.glep.pose(x - crash * 9.5, 3.4 - 21.0 * air * (1.0 - air), 0.86)
+        p.shades = 1.0
+        p.tuck = if air > 0.0 { 0.9 } else { 0.0 }
+        p.step = 0.7
+        p.lean = -0.55 * crash
+        p.bend = if air > 0.0 { 0.8 } else { 0.0 }
+        s.show(g, p)
+        if f == 23 { impact(g, 0.0, 1.0, GOLD) }
+    } else if f >= 40 {
+        let p = osk.glep.pose(39.0, if f < 43 { 30.0 } else { 15.0 }, 1.0)
+        p.lean = -0.14
+        p.gaze_x = if f < 49 { -0.92 } else { 0.68 }
+        s.show(g, p)
+    }
 }
 
-priv fn fly_snack(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = actor(t, enter, 47.0)
-    let buzz = ease(t, 0.15, 0.51)
-    let catch = ease(t, 0.49, 0.54) - ease(t, 0.54, 0.61)
-    let chew = beat(t, 0.61, 0.64, 0.67) + beat(t, 0.67, 0.70, 0.73)
-    p.gaze_y = sin(4.0 * PI * buzz)
-    p.jaw = catch + 0.56 * chew
-    p.blink += beat(t, 0.60, 0.65, 0.70)
-    p.lean = -0.14 * catch + 0.10 * chew
-    let fx = 7.0 - 13.0 * sin(3.0 * PI * buzz)
-    let fy = -4.0 + 11.0 * sin(4.0 * PI * buzz)
-    let x = if t < 0.54 { fx } else { 37.0 - 30.0 * catch }
-    let y = if t < 0.54 { fy } else { 4.0 - 8.0 * catch }
-    if catch > 0.01 {
-        g.line(39.0, 4.0, 39.0 - 32.0 * catch, 4.0 - 8.0 * catch, 2.7, 0xff7693ff)
+priv fn fly_snack(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    if f < 5 { return }
+    // The fly is still when the tongue strikes, then jumps to the other
+    // side of his head. Only the eye follows it during the hold.
+    let x = if f < 13 { 1.0 } else if f < 22 { 15.0 } else if f < 34 { 58.0 } else { 10.0 }
+    let y = if f < 13 { 0.0 } else if f < 22 { -5.0 } else if f < 34 { 5.0 } else { -1.0 }
+    if f >= 11 {
+        let p = osk.glep.pose(43.0, 2.0, 1.0)
+        p.gaze_x = if f >= 23 && f < 36 { 0.95 } else { -0.94 }
+        p.gaze_y = if f < 34 { -0.15 } else { 0.0 }
+        p.jaw = match f {
+            20 | 21 | 22 | 23 | 39 | 40 | 41 | 42 | 43 => 0.95
+            46 | 47 | 52 => 0.46
+            _ => 0.0
+        }
+        if f == 24 || f == 25 { p.blink = 1.0 }
+        if f >= 44 { p.lid = 0.47 }
+        if p.jaw > 0.9 {
+            let tip = match f { 20 | 23 | 39 | 43 => 24.0, 21 | 22 => 12.0, _ => 10.0 }
+            g.line(37.0, 4.0, tip, if f < 30 { -3.0 } else { -1.0 }, 2.9, 0xff7693ff)
+        }
+        s.show(g, p)
     }
-    let k = ease(t, 0.12, 0.20) - ease(t, 0.57, 0.61)
-    for i in 0..2u64 {
-        let dx = (i.to_f64() * 2.0 - 1.0) * (2.9 + sin(152.0 * t))
-        g.line(x, y, x + dx, y - 3.0, 2.6 * k, 0xd2f7ffff)
+    if f < 42 {
+        let wing = if f % 2 == 0 { 3.3 } else { 1.3 }
+        g.line(x, y, x - wing, y - 3.0, 2.5, 0xd2f7ffff)
+        g.line(x, y, x + wing, y - 3.0, 2.5, 0xd2f7ffff)
+        g.circle(x, y, 2.6, GOLD)
+        g.circle(x, y, 1.65, DARK)
     }
-    g.circle(x, y, k * 2.65, 0xe4c958ff)
-    g.circle(x, y, k * 1.7, 0x12121aff)
-    p.draw(g)
-    burst(g, 7.0, -4.0, ease(t, 0.53, 0.72), ink(th.on_txt, 1.0))
-    let burp = ease(t, 0.69, 0.80)
-    arrow(g, 34.0 * (1.0 - burp), 2.0 - 7.0 * sin(burp * PI), beat(t, 0.68, 0.73, 0.81), ink(th.accent, 1.0))
+    if f >= 44 && f < 48 { arrow(g, 8.0 * (47 - f).to_f64(), 1.0, s.accent) }
+    // One wing didn't quite go down.
+    if f >= 53 {
+        let twitch = if f == 56 || f == 58 { 3.1 } else { 0.0 }
+        g.line(35.0, 2.5, 26.5, 5.0 - twitch, 2.1, 0xd2f7ffff)
+    }
 }
 
-// Three needle drops. The last one spins the record into the button.
-priv fn scratch(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let beat_t = ease(t, 0.25, 0.68)
-    let groove = sin(beat_t * PI * 6.0)
-    let p = actor(t, enter, 39.0)
+// The scratch freezes mid-beat. A look at the viewer, one tiny nudge,
+// then the record sails into the grip.
+priv fn scratch(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    if f < 2 { return }
+    let groove = match f / 2 {
+        1 | 5 | 7 => -1.0
+        2 | 4 | 8 => 0.35
+        3 | 6 | 9 => 1.0
+        _ => 0.0
+    }
+    let p = osk.glep.pose(43.0, 2.0, 1.0)
     p.phones = true
-    p.lean = 0.14 * groove
-    p.bend = 0.38 * groove + 0.1
-    p.hand_x = -11.0 + 4.0 * groove
-    p.hand_y = 7.7
-    p.blink += beat(t, 0.40, 0.49, 0.56)
-    p.draw(g)
-    let spin = ease(t, 0.61, 0.79)
-    let k = ease(t, 0.10, 0.25) * (1.0 - ease(t, 0.73, 0.82))
-    if k > 0.01 {
+    p.lean = 0.12 * groove
+    p.bend = 0.31 * groove
+    if f >= 26 && f < 35 { p.gaze_x = 0.70; p.gaze_y = 0.0 }
+    if f >= 35 && f < 37 { p.blink = 1.0 }
+    if f >= 52 {
+        p.hand_x = 7.4
+        p.hand_y = 3.5
+        p.lid = 0.32
+    }
+    if f < 41 {
+        p.hand_x = if f < 38 { -8.4 + 2.8 * groove } else { -12.0 }
+        p.hand_y = 8.0
+    }
+    if f < 46 {
+        let fly = if f < 39 { 0.0 } else { (f - 39).to_f64() / 6.0 }
         g.save()
-        g.translate(21.0 * (1.0 - spin), 13.0 * (1.0 - spin))
-        g.scale_xy(k, k * (0.38 + 0.62 * spin))
-        g.rotate(1.7 * groove + spin * 3.0 * PI)
+        g.translate(24.0 * (1.0 - fly), 12.0 * (1.0 - fly) - 10.0 * sin(PI * fly))
+        g.scale_xy(1.0, 0.40 + 0.60 * fly)
+        g.rotate(1.75 * groove + 2.0 * PI * fly)
         g.circle(0.0, 0.0, 13.0, 0x171621ff)
-        g.arc(0.0, 0.0, 12.5, 0.0, 2.0 * PI, 1.5, ink(th.on_txt, 1.0))
+        g.arc(0.0, 0.0, 12.5, 0.0, 2.0 * PI, 1.5, PAPER)
         g.arc(0.0, 0.0, 9.4, 0.5, 1.96, 1.8, 0xbaaed7ff)
         g.arc(0.0, 0.0, 8.0, 3.65, 4.9, 1.2, 0xbaaed7ff)
         g.circle(0.0, 0.0, 5.0, 0xff5c6aff)
-        g.circle(0.0, 0.0, 1.5, 0x1a1922ff)
+        g.circle(0.0, 0.0, 1.5, DARK)
         g.restore()
+        if f < 39 {
+            for i in 0..4u64 {
+                let x = i.to_f64() * 4.0 - 8.0
+                let h = if f >= 20 { 0.1 } else { 8.0 + 6.0 * sin(i.to_f64() + groove * 2.0) }
+                g.line(x, 6.0, x, 6.0 - h, 2.5, s.accent)
+            }
+        }
     }
-    for i in 0..5u64 {
-        let x = i.to_f64() * 4.0 - 11.0
-        let h = 3.0 + 10.0 * (0.5 + 0.5 * sin(48.0 * t + i.to_f64()))
-        g.line(x, 9.0, x, 9.0 - h, 2.5, ink(th.accent, enter * (1.0 - spin)))
-    }
+    s.show(g, p)
 }
 
-priv fn snooze(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = lounge(t, enter)
-    let wake = ease(t, 0.45, 0.51)
-    let slap = beat(t, 0.56, 0.64, 0.75)
-    p.blink = 1.0 - wake + ease(t, 0.66, 0.72)
-    p.lean = 0.07 * sin(34.0 * t) - 0.24 * slap
-    p.jaw = 0.38 * (1.0 - wake) * (1.0 + sin(33.0 * t)) + 0.62 * beat(t, 0.47, 0.55, 0.62)
-    p.y -= 3.0 * spring(t, 0.46, 0.16)
-    let ring = ease(t, 0.31, 0.4) - ease(t, 0.62, 0.70)
-    if ring > 0.01 {
+// No eye opening, even for the slap. The alarm gets one last ring.
+priv fn snooze(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    let p = osk.glep.pose(33.0, -4.0, 0.76)
+    p.seated = true
+    p.blink = 1.0
+    p.jaw = if f < 10 || (f > 24 && f < 32) || f > 57 { 0.38 } else { 0.0 }
+    if f >= 14 && f < 37 {
+        let shake = if f < 20 || f > 26 { if f % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 }
         g.save()
-        g.translate(4.0 + 1.4 * sin(138.0 * t), 7.0)
-        g.rotate(0.24 * sin(95.0 * t))
-        g.scale_xy(ring, ring)
+        g.translate(12.0 + 1.3 * shake, 10.0)
+        g.rotate(0.22 * shake)
         g.circle(-6.7, -7.0, 4.1, 0xff5c5cff)
         g.circle(6.7, -7.0, 4.1, 0xff5c5cff)
         g.circle(0.0, 0.0, 9.2, 0xe54b4bff)
-        g.circle(0.0, 0.0, 6.9, 0xfff1caff)
-        g.line(0.0, -4.5, 0.0, 0.0, 1.7, 0x171320ff)
-        g.line(0.0, 0.0, 3.6, 1.2, 1.7, 0x171320ff)
+        g.circle(0.0, 0.0, 6.9, PAPER)
+        g.line(0.0, -4.5, 0.0, 0.0, 1.7, DARK)
+        g.line(0.0, 0.0, 3.6, 1.2, 1.7, DARK)
         g.restore()
     }
-    p.hand_x -= 47.0 * slap
-    p.hand_y -= 14.0 * slap
-    p.draw(g)
-    burst(g, 5.0, 4.0, ease(t, 0.61, 0.82), ink(th.on_txt, 1.0))
+    if f >= 33 && f < 40 {
+        p.hand_x = if f < 36 { -10.0 } else { -18.5 }
+        p.hand_y = if f < 36 { 2.0 } else { 8.0 }
+    }
+    if f == 36 { impact(g, 15.0, 3.0, PAPER) }
+    if f == 52 || f == 53 {
+        g.arc(0.0, 0.0, 19.0, -2.9, -2.3, 1.8, GOLD)
+        g.arc(0.0, 0.0, 19.0, -0.84, -0.24, 1.8, GOLD)
+    }
+    if f >= 54 && f <= 57 { p.blink = 0.0; p.lid = 0.44 }
+    s.show(g, p)
 }
 
-priv fn plunger(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let p = actor(t, enter, 39.0)
-    let press = beat(t, 0.29, 0.35, 0.405) + beat(t, 0.405, 0.45, 0.50) + beat(t, 0.50, 0.565, 0.60)
-    let jump = ease(t, 0.57, 0.74)
-    let reach = ease(t, 0.19, 0.29) - ease(t, 0.57, 0.64)
-    p.hand_x -= 18.0 * reach
-    p.hand_y -= 11.0 * reach - 6.0 * press
-    p.lean = 0.08 * press + 0.48 * sin(PI * jump)
-    p.x += 16.0 * jump
-    p.jaw = 0.91 * sin(PI * jump)
-    p.bend = 0.67 * press
-    p.gaze_y = 0.9 - 1.8 * jump
-    let a = ease(t, 0.10, 0.24) * (1.0 - jump)
-    g.round_rect(5.0, 11.0, 23.0, 7.0, 2.0, ink(0x918b9e, a), 0, 0.0)
-    g.round_rect(8.0, 3.0 + 5.0 * press, 17.0, 9.0 - 5.0 * press, 3.0, ink(0xff4949, a), 0, 0.0)
-    p.draw(g)
-    burst(g, 16.0, 6.0, jump, 0xffd56bff)
-    arrow(g, 16.0 * (1.0 - jump), 6.0 - 17.0 * sin(PI * jump), beat(t, 0.57, 0.65, 0.78), ink(th.accent, 1.0))
+// One hesitant push, then absolutely nothing. Cut from the explosion
+// directly to the same pose with the hat blown sideways and smoking.
+priv fn plunger(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    if f < 3 { return }
+    if f < 45 {
+        let top = if f < 23 { 5.0 } else { 11.0 }
+        g.round_rect(11.0, top, 13.0, 16.0 - top, 2.8, 0xfa4339ff, DARK, 1.0)
+        g.line(14.0, top + 2.0, 19.0, top + 2.0, 1.3, 0xffb0a0ff)
+        g.round_rect(7.0, 14.0, 21.0, 6.5, 1.4, 0x625968ff, DARK, 1.1)
+        for i in 0..3u64 {
+            let x = 10.0 + i.to_f64() * 6.0
+            g.line(x, 18.9, x + 2.4, 15.8, 2.1, GOLD)
+        }
+    }
+    if f < 7 { return }
+    if f >= 45 && f < 48 {
+        impact(g, 0.0, 0.0, GOLD)
+        impact(g, 31.0, 2.0, if f == 46 { DARK } else { 0xff6026ff })
+        impact(g, 17.0, -3.0, PAPER)
+        return
+    }
+    let y = match f { 7 => -30.0, 8 => -18.0, 9 => -6.0, 10 | 11 => 7.0, _ => 3.0 }
+    let p = osk.glep.pose(34.0, y, 1.0)
+    if f < 12 { p.tuck = 1.0; p.bend = 0.7 }
+    if f >= 15 && f < 29 {
+        p.hand_x = -13.0
+        p.hand_y = if f < 23 { 0.5 } else { 7.0 }
+    }
+    if f >= 23 && f < 26 { p.blink = 1.0 }
+    if f >= 36 && f < 45 { p.gaze_x = 0.9; p.lid = 0.35 }
+    if f >= 48 {
+        p.bend = 2.35
+        p.jaw = if f < 61 { 0.57 } else { 0.0 }
+        p.gaze_x = 0.0
+        p.gaze_y = 0.0
+        if f >= 59 && f < 61 { p.blink = 1.0 }
+    }
+    s.show(g, p)
+    if f >= 48 {
+        for i in 0..4u64 {
+            let x = 34.0 + 2.2 * i.to_f64()
+            g.line(x - 1.3, 8.5, x, 7.0, 0.86, 0x574234ff)
+        }
+        if f < 64 {
+            let h = ((f - 48) / 2).to_f64()
+            for i in 0..3u64 {
+                let t = h + i.to_f64()
+                g.circle(59.0 + 2.5 * sin(t * 1.8), -8.0 - t * 2.7, 1.9 + t * 0.38, 0xbab0b0cf)
+            }
+        }
+    }
 }
 
-// The wand pulls the six original dots into a spinning constellation.
-priv fn magic(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
-    let walk = ease(t, 0.13, 0.34)
-    let flick = beat(t, 0.34, 0.44, 0.63)
-    let spell = ease(t, 0.31, 0.77)
-    let vanish = ease(t, 0.67, 0.83)
-    let x = 44.0 * walk + 3.0 * flick
-    let y = 3.0 * enter + 1.25 * sin(t * 23.0)
-    let k = enter * (1.0 - vanish)
-    let p = osk.glep.pose(x, y, k)
-    p.lean = 0.19 * flick
-    p.bend = 0.44 * spring(t, 0.4, 0.2)
-    p.blink = beat(t, 0.33, 0.36, 0.39)
-    p.jaw = flick * (0.54 + 0.4 * sin(83.0 * t))
-    p.hand_x = -12.0 * walk
-    p.hand_y = 10.0 - 2.0 * walk
-    p.step = sin(4.0 * PI * walk)
-    let tip = x - 18.0 - 6.0 * flick
-    let tip_y = y - 12.0 + 9.0 * flick
-    let gold = ink(0xffd779, 1.0)
-    if k > 0.1 && walk > 0.2 {
-        let hand_x = x + k * (p.hand_x * cos(p.lean) - p.hand_y * sin(p.lean))
-        let hand_y = y + k * (p.hand_y * cos(p.lean) + p.hand_x * sin(p.lean))
-        g.line(hand_x, hand_y, tip, tip_y, 2.2 * k, ink(th.on_txt, k * walk))
-        sparkle(g, tip, tip_y, (4.2 + 2.5 * flick) * k * walk, gold)
+// A grand gesture gets one pathetic spark. Hold for the reaction,
+// cut in on the wand inspection, then use it as a blunt instrument.
+priv fn magic(g: osk.gfx.Canvas, s: Shot) needs { osk.platform.Native } {
+    let f = s.f
+    let y = match f { 1 | 2 | 3 => 33.0, 4 | 5 => 17.0, 6 | 7 => 0.0, _ => 3.0 }
+    let p = osk.glep.pose(39.0, y, 1.0)
+    p.hand_x = -11.0
+    p.hand_y = 8.0
+    let angle = match f {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 => 1.25
+        8 | 9 | 10 => 1.65
+        11 | 12 => 0.81
+        13 | 14 => 0.28
+        15 | 16 => 0.72
+        17 | 18 => 1.05
+        19 | 20 => 0.26
+        42 | 43 | 44 => 1.76
+        45 => 1.35
+        46 => 0.83
+        47 | 48 => 0.32
+        _ => 0.55
     }
-    p.draw(g)
-    let radius = 17.0 * sin(PI * spell)
-    for i in 0..6u64 {
-        let a = PI * (i.to_f64() / 3.0 + 2.4 * spell)
-        let x0 = tip * (1.0 - ease(t, 0.31, 0.5))
-        let y0 = tip_y * (1.0 - ease(t, 0.31, 0.5))
-        let c = if i % 2 == 0 { th.accent } else { 0xffd779u32 }
-        g.arc(x0, y0, radius, a - 0.72, a, 1.4, ink(c, 0.64 * sin(PI * spell)))
-        sparkle(g, x0 + radius * cos(a), y0 + radius * sin(a), 3.4 * sin(PI * spell), ink(c, 1.0))
+    if f >= 11 && f < 21 {
+        p.bend = 0.76
+        p.jaw = if f < 15 || f > 18 { 0.82 } else { 0.0 }
     }
-    burst(g, 0.0, 0.0, ease(t, 0.69, 0.98), gold)
-    burst(g, 43.0, 0.0, vanish, ink(th.on_txt, 1.0))
+    if f >= 11 && f < 24 {
+        let t = ((f - 11) / 2).to_f64()
+        let radius = if t < 4.0 { 4.5 + 3.2 * t } else { 13.9 - 6.6 * (t - 4.0) }
+        for i in 0..6u64 {
+            let a = i.to_f64() * PI / 3.0 + t * 0.88
+            sparkle(g, radius * cos(a), radius * sin(a), 3.0, if i % 2 == 0 { GOLD } else { s.accent })
+        }
+    }
+    // After the fizzle, the unaltered grip is visible again.
+    if f == 25 || f == 26 { p.blink = 1.0 }
+    if f >= 32 && f < 42 {
+        p.size = 2.14
+        p.x = 52.0
+        p.y = -3.0
+        p.hand_x = -10.8
+        p.hand_y = 10.5
+        p.lid = if f < 38 { 0.0 } else { 0.54 }
+        p.gaze_y = 0.0
+    }
+    if f >= 42 && f < 47 { p.lid = 0.46; p.bend = -0.26 }
+    if f == 47 || f == 48 {
+        p.x = 33.0
+        p.blink = 1.0
+        p.bend = 1.1
+        p.jaw = 1.0
+    }
+    if f >= 49 {
+        p.gaze_y = -0.08
+        p.hand_x = -6.0
+        if f >= 59 { p.lid = 0.38 }
+    }
+    let hx = p.x + p.hand_x * p.size
+    let hy = p.y + p.hand_y * p.size
+    // The wand tilts toward the camera for the inspection insert.
+    let length = if f >= 49 { 8.5 } else if p.size > 1.0 { 30.0 } else { 21.5 }
+    let a = if p.size > 1.0 { 1.03 } else { angle }
+    let tx = hx - length * cos(a)
+    let ty = hy - length * sin(a)
+    g.line(hx, hy, tx, ty, 3.6 * p.size, DARK)
+    g.line(hx, hy, tx, ty, 1.9 * p.size, 0xa576e4ff)
+    if f < 49 {
+        g.line(tx, ty, tx + 3.7 * p.size * cos(a), ty + 3.7 * p.size * sin(a), 2.3 * p.size, PAPER)
+    } else {
+        g.line(tx, ty, tx - 1.4, ty + 0.6, 1.8, GOLD)
+    }
+    s.show(g, p)
+    if f >= 8 && f < 22 { sparkle(g, tx, ty, 5.0, GOLD) }
+    if f == 23 || f == 24 { sparkle(g, 0.0, 0.0, 2.5, GOLD) }
+    if f == 47 || f == 48 { impact(g, 0.0, 0.0, if f == 47 { PAPER } else { GOLD }) }
+    if f >= 49 && f < 55 {
+        let t = (f - 49).to_f64()
+        sparkle(g, 13.0 + 1.6 * t, -10.0 - t, 5.1 - 0.88 * t, GOLD)
+        sparkle(g, -12.0 - t, 11.0 + t, 4.0 - 0.7 * t, PAPER)
+    }
+    if f >= 49 && f < 60 {
+        let t = (f - 49).to_f64()
+        g.save()
+        g.translate(24.0 - t * 0.5, 6.0 + t * (0.65 * t - 4.4))
+        g.rotate(0.78 * t)
+        g.line(-5.5, 0.0, 5.5, 0.0, 2.2, 0xa576e4ff)
+        g.line(-5.5, 0.0, -2.3, 0.0, 2.3, PAPER)
+        g.restore()
+    }
 }

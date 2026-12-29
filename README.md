@@ -144,7 +144,9 @@ kura --backend auto|vk|uinput|win32|noop
 
 Run `./kura --new-instance --preview 1` to try the transition without checking for or installing updates. Tap **1–9** on the on-screen keyboard to switch or replay a variation. Tap the download icon to replay it, or **0** to restore the drag grip. Reduced motion skips straight to the button.
 
-In a normal session, a new release turns the grip into the download button using **9 · Abracadabra**. Hover over the button to see Glep peek over the number row. Move toward the right edge for a wink. The rest of the empty top bar still moves the keyboard.
+In a normal session, a new release turns the grip into the download button using **9 · Abracadabra**. Once the button appears, you can click it even while Glep finishes reacting. He stays beside it and follows the pointer over the button. Move toward the right edge for a wink. The rest of the empty top bar still moves the keyboard.
+
+Each scene uses a 24 fps timeline with held poses, close-ups and single-frame impacts. Use `--render` with `--preview N --update-ms M` to inspect a particular drawing. The time starts after the brief replay delay.
 
 ## Building from Source
 

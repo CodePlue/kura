@@ -71,18 +71,35 @@ pub fn PreviewState.update_variant(me: PreviewState) -> u64 {
     if me.active { me.variant } else { DEFAULT_VARIANT }
 }
 
-pub fn PreviewState.update_duration(me: PreviewState) -> u64 {
-    match me.update_variant() {
-        1 => 2280
-        2 => 1720
-        3 => 2140
-        4 => 2020
-        5 => 1960
-        6 => 2320
-        7 => 2440
-        8 => 2080
-        _ => 1940
+// Authored exposures on a 24 fps timeline. The button becomes interactive
+// on its first visible frame, even if a reaction continues after the gag.
+@derive(Copy)
+pub struct Timing {
+    pub end: u64
+    pub impact: u64
+    pub button: u64
+}
+
+pub fn timing(v: u64) -> Timing {
+    match v {
+        1 => Timing { end: 64, impact: 39, button: 40 }
+        2 => Timing { end: 54, impact: 31, button: 35 }
+        3 => Timing { end: 68, impact: 51, button: 52 }
+        4 => Timing { end: 53, impact: 23, button: 33 }
+        5 => Timing { end: 62, impact: 41, button: 48 }
+        6 => Timing { end: 63, impact: 44, button: 46 }
+        7 => Timing { end: 66, impact: 36, button: 37 }
+        8 => Timing { end: 68, impact: 45, button: 48 }
+        _ => Timing { end: 67, impact: 47, button: 49 }
     }
+}
+
+pub fn Timing.frame(me: Timing, t: f64) -> u64 {
+    (t * me.end.to_f64()).floor().to_u64()
+}
+
+pub fn PreviewState.update_duration(me: PreviewState) -> u64 {
+    (timing(me.update_variant()).end * 1000 + 23) / 24
 }
 
 // Intercepts OSK number keys 0-9 while preview mode is active, returning the toast label.

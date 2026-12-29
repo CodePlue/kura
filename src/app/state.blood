@@ -2097,7 +2097,8 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
             return
         }
         // A press on the grip during the transition must never trigger an install.
-        if me.update_t < 1.0 {
+        let timing = osk.preview.timing(me.preview.update_variant())
+        if timing.frame(me.update_t) < timing.button {
             me.begin_move(px, py, now)
             return
         }
@@ -2369,8 +2370,10 @@ pub fn OskState.step_animations(mut me: OskState, now: u64) -> bool {
     let r10 = approach(me.update_hover, if me.pointer_inside && me.hover_chrome == 5 { 1.0 } else { 0.0 }, dt, 42.0)
     me.update_hover = r10.0; if r10.1 { moved = true }
     if me.update_start_ms is .Some(start) && !me.summon_pending && me.summon_start_ms.is_none() && now >= start {
+        let timing = osk.preview.timing(me.preview.update_variant())
+        let before = timing.frame(me.update_t)
         me.sample_update(osk.motion.elapsed(now, start))
-        moved = true
+        if before != timing.frame(me.update_t) { moved = true }
     }
     if me.update_downloading && !me.reduced_motion {
         me.voice_pill_now = now
@@ -2771,6 +2774,27 @@ test "grip reveal preserves drag until ready and settles without a timer" {
     }
 }
 
+test "update target switches from drag to download on the first button frame" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let st = OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.reduced_motion = false
+        st.set_update_preview("1.2.3")
+        st.reveal_update(100)
+        let b = st.geometry().update_btn
+        let x = b.x + b.w * 0.5
+        let y = b.y + b.h * 0.5
+        let timing = osk.preview.timing(st.preview.update_variant())
+        let visible = 100 + (timing.button * st.preview.update_duration() + timing.end - 1) / timing.end
+        let _ = st.poll_timers(visible - 1)
+        st.on_button(BTN_LEFT, true, x, y, visible - 1)
+        assert st.drag_mode == DRAG_MOVE && st.take_update_cmd() == 0
+        st.on_button(BTN_LEFT, false, x, y, visible - 1)
+        let _ = st.poll_timers(visible)
+        st.on_button(BTN_LEFT, true, x, y, visible)
+        assert st.update_t < 1.0 && st.update_downloading && st.take_update_cmd() == 1
+    }
+}
+
 test "grip previews replay without installing and respect reduced motion" {
     provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
         let lang = osk.language.load("data")?
@@ -2788,7 +2812,7 @@ test "grip previews replay without installing and respect reduced motion" {
         assert !st.shows_update()
         let b = st.geometry().update_btn
         for i in 1..10u64 {
-            let now = i * 3000
+            let now = i * 3200
             st.press_key(i, now)
             st.release_key(false, now + 10)
             assert st.preview.variant == i && st.shows_update()
@@ -2800,11 +2824,11 @@ test "grip previews replay without installing and respect reduced motion" {
             st.on_button(BTN_LEFT, true, b.x + 4.0, b.y + 4.0, end + 50)
             assert st.update_t == 0.0 && st.take_update_cmd() == 0
         }
-        st.press_key(10, 30000)
-        st.release_key(false, 30010)
+        st.press_key(10, 33000)
+        st.release_key(false, 33010)
         assert st.preview.variant == 0 && !st.shows_update() && st.update_start_ms.is_none()
         st.reduced_motion = true
-        st.press_key(1, 31000)
+        st.press_key(1, 34000)
         assert st.shows_update() && st.update_t == 1.0 && st.update_start_ms.is_none()
     }
 }

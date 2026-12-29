@@ -138,8 +138,9 @@ pub fn compute_geometry_for(
     let mic_x = (menu_btn.x - m.pill_gap - icon_w).max(0.0)
     let mic_btn = Rect { x: mic_x, y: pill_y, w: icon_w, h: m.pill_h }
 
-    let left_edge = m.margin + 0.5 * m.g + m.pill_h + m.pill_gap
-    let update_btn = Rect { x: left_edge, y: pill_y, w: icon_w, h: m.pill_h }
+    // The grip and update button occupy the same slot.
+    let update_btn = Rect { x: m.margin + 0.5 * m.g, y: pill_y, w: icon_w, h: m.pill_h }
+    let left_edge = update_btn.x + update_btn.w + m.pill_gap
     let right_reserved = w - mic_btn.x + m.pill_gap
     let side_pad = right_reserved.max(left_edge)
     let pills_avail = (w - 2.0 * side_pad).max(0.0).min(m.s * 12.0)

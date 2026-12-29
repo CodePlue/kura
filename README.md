@@ -133,11 +133,18 @@ kura --render out.png --scale 2     # Headless high-DPI PNG render
 kura --theme Abyss --menu           # Preview theme and Control Center
 kura --opening railgun --summon 240 # Preview opening animation
 kura --voice-preview 1500           # Preview voice dictation pill
-kura --update-preview 0.2.0         # Preview top-bar update download button
+kura --render ready.png --update-preview 0.2.0  # Show the settled download button
+kura --render frame.png --preview 3 --update-ms 240  # Sample Catch halfway through
 kura --backend auto|vk|uinput|win32|noop
 ```
 
 ---
+
+### Preview the update button
+
+Run `./kura --new-instance --preview 1` to try the transition without checking for or installing updates. Tap **1–9** on the on-screen keyboard to switch or replay a variation. Tap the download icon to replay it, or **0** to restore the drag grip. Reduced motion skips straight to the button.
+
+In a normal session, a new release turns the grip into the download button using **1 · Fold**. The rest of the empty top bar still moves the keyboard.
 
 ## Building from Source
 

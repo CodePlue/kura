@@ -126,19 +126,9 @@ priv fn compress(g: osk.gfx.Canvas, r: osk.geometry.Rect, depth: f64, lift: f64)
 priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometry.Geometry, t: osk.theme.Theme) needs { osk.platform.Native } {
     let m = geom.metrics
     let pill_y = m.pill_y()
-    // Subtle left grip cue matching Rune's 2x3 vertical dots, aligned to the
-    // left keycap edge and top-bar button centerline.
-    let gx = m.margin + 0.5 * m.g + m.pill_h * 0.5
-    let gy = pill_y + m.pill_h * 0.5
-    let dot_col = rgba(t.mod_txt, 0.42)
-    let dr = (m.s * 0.028).max(1.1)
-    let dx = (m.s * 0.095).max(3.8)
-    let dy = (m.s * 0.095).max(3.8)
-    for r in 0..3u64 {
-        let cy = gy + (r.to_f64() - 1.0) * dy
-        g.circle(gx - dx * 0.5, cy, dr, dot_col)
-        g.circle(gx + dx * 0.5, cy, dr, dot_col)
-    }
+    let ub = geom.update_btn
+    let progress = if s.shows_update() { s.update_t } else { 0.0 }
+    osk.preview.draw_update_mark(g, ub, m.s, t, s.preview.update_variant(), progress, s.update_hover, s.reduced_motion)
 
     if s.nav_edit_mode {
         let eb = osk.state.compute_nav_edit_bar_rects(geom)
@@ -232,48 +222,17 @@ priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometr
         }
     }
 
-    // One-click update download button beside the left drag grip (appears when a newer release exists)
-    if !s.nav_edit_mode && (s.update_available.is_some() || s.update_downloading) {
-        let ub = geom.update_btn
-        let ucx = ub.x + ub.w * 0.5
-        let ucy = ub.y + ub.h * 0.5
-        let ur = ub.h * 0.5
-        if !s.reduced_motion {
-            g.radial_glow(ucx, ucy, ur * 0.6, ur * 1.45, rgba(t.accent, 0.22 + 0.14 * s.update_hover), rgba(t.accent, 0.0), 0.55, 0)
-        }
-        let ubg = rgb(mix(t.on_bg, mix(t.on_bg, t.accent, 0.28), s.update_hover))
-        let ubd = rgb(mix(t.accent, 0xffffff, 0.22 * s.update_hover))
-        let ufg = rgb(mix(t.accent, 0xffffff, 0.25 * s.update_hover))
-        g.round_rect(ub.x, ub.y, ub.w, ub.h, m.pill_r, ubg, ubd, 1.1)
-        if s.update_downloading && !s.reduced_motion {
-            let orbit_pos = ((s.voice_pill_now % 900).to_f64() / 900.0)
-            let cols = hold_comet_colors(t)
-            let ins = 0.35
-            draw_comet_arc(
-                g,
-                ub.x + ins, ub.y + ins,
-                ub.w - 2.0 * ins, ub.h - 2.0 * ins,
-                m.pill_r - ins,
-                orbit_pos, 0.45, 18, cols.1, 0.9, 1.2, 0.65,
-            )
-        }
-        // Crisp vector download icon: vertical stem + downward chevron + bottom tray
-        let sz = ub.h * 0.54
-        let sw = (sz * 0.13).clamp(1.25, 2.0)
-        g.line(ucx, ucy - sz * 0.42, ucx, ucy + sz * 0.16, sw, ufg)
-        let chev: [f64; 6] = [
-            ucx - sz * 0.28, ucy - sz * 0.08,
-            ucx, ucy + sz * 0.20,
-            ucx + sz * 0.28, ucy - sz * 0.08,
-        ]
-        g.polyline(chev, sw, ufg, 0, false)
-        let tray: [f64; 8] = [
-            ucx - sz * 0.38, ucy + sz * 0.22,
-            ucx - sz * 0.38, ucy + sz * 0.40,
-            ucx + sz * 0.38, ucy + sz * 0.40,
-            ucx + sz * 0.38, ucy + sz * 0.22,
-        ]
-        g.polyline(tray, sw, ufg, 0, false)
+    if !s.nav_edit_mode && s.update_downloading && !s.reduced_motion {
+        let orbit_pos = (s.voice_pill_now % 900).to_f64() / 900.0
+        let cols = hold_comet_colors(t)
+        let ins = 0.35
+        draw_comet_arc(
+            g,
+            ub.x + ins, ub.y + ins,
+            ub.w - 2.0 * ins, ub.h - 2.0 * ins,
+            m.pill_r - ins,
+            orbit_pos, 0.45, 18, cols.1, 0.9, 1.2, 0.65,
+        )
     }
 
     // Mic button (smooth armed transition + sound-reactive listening halo + processing orbit)
@@ -609,7 +568,7 @@ priv fn KeyCache.prepare(mut me: KeyCache, g: osk.gfx.Canvas, s: osk.state.OskSt
 priv fn KeyCache.reuse_header(mut me: KeyCache, s: osk.state.OskState, geom: osk.geometry.Geometry) -> i32 {
     if s.toast_msg.is_some() || !(s.dict_state is .Idle) || s.voice_pill_visible || s.mic_armed_anim > 0.003 || s.menu_anim != 0.0
         || s.mic_hover != 0.0 || s.menu_hover != 0.0 || s.close_hover != 0.0
-        || s.update_available.is_some() || s.update_downloading || s.update_hover != 0.0 {
+        || s.shows_update() || s.update_hover != 0.0 {
         return 0
     }
     let tab = s.ctl.tab_accepts_prediction()

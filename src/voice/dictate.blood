@@ -5,7 +5,7 @@ namespace osk.dictate
 pub const TARGET_RATE: u64 = 16000
 pub const MODEL_FILE: str = "cohere-transcribe-2-nano-q4_k.gguf"
 pub const MODEL_URL: str = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q4_k.gguf"
-pub const SPEECH_CONTRAST: f32 = 6.0f32
+pub const SPEECH_CONTRAST: f32 = 2.0f32
 pub const DIGITAL_SILENCE_RMS: f32 = 0.0001f32
 pub const WAVE_WINDOW_MS: u64 = 30
 pub const TOKENS_PER_SEC: f32 = 6.0f32
@@ -844,8 +844,11 @@ priv fn lowercase_sentence_start_if_plain(text: str) -> str {
         if bs[end] >= 'A' && bs[end] <= 'Z' { return text.clone() }
         end += 1
     }
-    // Keep standalone "I" and contractions ("I'm", "I've", "I'll", "I'd")
+    // Keep standalone "I", contractions ("I'm", "I've", "I'll", "I'd"), and honorifics ("Mr.", "Dr.")
     if bs[first] == 'I' && (end == first + 1 || bs[first + 1] == '\'') {
+        return text.clone()
+    }
+    if end < n && bs[end] == '.' && end - first <= 4 {
         return text.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)

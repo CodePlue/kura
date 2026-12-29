@@ -1220,14 +1220,15 @@ pub fn ffn_gate_up_swiglu_seq_par(
     std.tasks.par_for_chunks_mut(mut out_t[0..(out_dim * seq_len)], rows_per_chunk * seq_len) { ci, mut slice =>
         let r0 = ci * rows_per_chunk
         let nr = slice.len() / seq_len
-        let wbuf = Vec.with_capacity<f32>(if in_dim <= 2048 { 0 } else { in_dim * 3 })
-        if in_dim > 2048 { for _ in 0..(in_dim * 3) { wbuf.push(0.0f32) } }
-        let u3_heap = Vec.with_capacity<f32>(if seq_len <= 1024 { 0 } else { seq_len * 3 })
-        if seq_len > 1024 { for _ in 0..(seq_len * 3) { u3_heap.push(0.0f32) } }
-        let wstack = [0.0f32; 6144]
-        let ustack = [0.0f32; 3072]
         let use_ws = in_dim <= 2048
         let use_us = seq_len <= 1024
+        let use_stack = use_ws && use_us
+        let wbuf = Vec.with_capacity<f32>(if use_stack { 0 } else { in_dim * 3 })
+        if !use_stack { for _ in 0..(in_dim * 3) { wbuf.push(0.0f32) } }
+        let u3_heap = Vec.with_capacity<f32>(if use_stack { 0 } else { seq_len * 3 })
+        if !use_stack { for _ in 0..(seq_len * 3) { u3_heap.push(0.0f32) } }
+        let wstack = [0.0f32; 6144]
+        let ustack = [0.0f32; 3072]
         let dr: u64 = 0
         while dr + 3 <= nr {
             let r = r0 + dr
@@ -1436,12 +1437,13 @@ pub fn conv_pw1_glu_seq_par(
         let nr = slice.len() / seq_len
         let use_ws = in_dim <= 2048
         let use_gs = seq_len <= 1024
+        let use_stack = use_ws && use_gs
         let wstack = [0.0f32; 6144]
         let gstack = [0.0f32; 3072]
-        let wbuf = Vec.with_capacity<f32>(if use_ws { 0 } else { in_dim * 3 })
-        if !use_ws { for _ in 0..(in_dim * 3) { wbuf.push(0.0f32) } }
-        let g3 = Vec.with_capacity<f32>(if use_gs { 0 } else { seq_len * 3 })
-        if !use_gs { for _ in 0..(seq_len * 3) { g3.push(0.0f32) } }
+        let wbuf = Vec.with_capacity<f32>(if use_stack { 0 } else { in_dim * 3 })
+        if !use_stack { for _ in 0..(in_dim * 3) { wbuf.push(0.0f32) } }
+        let g3 = Vec.with_capacity<f32>(if use_stack { 0 } else { seq_len * 3 })
+        if !use_stack { for _ in 0..(seq_len * 3) { g3.push(0.0f32) } }
         let dr: u64 = 0
         while dr + 3 <= nr {
             let r = r0 + dr

@@ -1411,8 +1411,8 @@ pub struct StreamConfig {
 
 pub fn StreamConfig.default() -> StreamConfig {
     StreamConfig {
-        step_ms: 270,
-        min_audio_ms: 300,
+        step_ms: 360,
+        min_audio_ms: 420,
         soft_window_ms: 8500,
         max_window_ms: 14000,
         pause_seal_ms: 1150,
@@ -1541,14 +1541,17 @@ priv fn strip_trailing_period(s: str) -> str {
 priv fn CohereStream.observe_level(mut me: CohereStream, rms: f32) {
     if rms < 0.0001f32 { return }
     if !me.noise_init {
-        // Clamp initial seed so an opening key-click or immediate speech doesn't pin floor high
-        me.noise_floor = if rms < 0.02f32 { rms } else { 0.01f32 }
+        // Seed conservatively below frame 0 so immediate speech onset (e.g. hold-to-talk)
+        // does not pin the noise floor above the speaker's own voice.
+        let seed = rms * 0.65f32
+        me.noise_floor = if seed < 0.015f32 { seed } else { 0.008f32 }
         me.noise_init = true
     } else {
         // Never learn the noise floor from comfortably loud speech frames:
         // otherwise long speech raises the threshold above itself and gets marked as silence.
-        if rms > me.threshold() * 2.0f32 { return }
-        let rate = if rms < me.noise_floor { 0.35f32 } else { 0.05f32 }
+        let max_track = if me.threshold() * 2.0f32 > 0.005f32 { me.threshold() * 2.0f32 } else { 0.005f32 }
+        if rms > max_track { return }
+        let rate = if rms < me.noise_floor { 0.45f32 } else { 0.05f32 }
         let limit = if me.noise_floor * 1.6f32 > 0.004f32 { me.noise_floor * 1.6f32 } else { 0.004f32 }
         let sample = if rms < limit { rms } else { limit }
         me.noise_floor += (sample - me.noise_floor) * rate
@@ -1556,11 +1559,11 @@ priv fn CohereStream.observe_level(mut me: CohereStream, rms: f32) {
 }
 
 priv fn CohereStream.threshold(me: CohereStream) -> f32 {
-    if !me.noise_init { return 0.002f32 }
-    // Allow threshold to rise cleanly above real laptop/room noise (up to 0.035)
-    // while staying sensitive to quiet studio speech (-24 dB) when noise_floor is low.
-    let hi = if me.cfg.silence_rms > 0.035f32 { me.cfg.silence_rms } else { 0.035f32 }
-    (me.noise_floor * 2.5f32).clamp(0.002f32, hi)
+    if !me.noise_init { return 0.0008f32 }
+    // Track room/fan noise with a gentle 1.8x (+5 dB) margin so low-SNR speech
+    // and quiet laptop microphones (-55 dBFS) still register reliably.
+    let hi = if me.cfg.silence_rms > 0.030f32 { me.cfg.silence_rms } else { 0.030f32 }
+    (me.noise_floor * 1.8f32).clamp(0.0008f32, hi)
 }
 
 priv fn has_sustained_speech(pcm: [f32], silence_rms: f32) -> bool {
@@ -1642,6 +1645,7 @@ pub struct StreamTick {
     rms: f32
     want_seal: bool
     want_pause_seal: bool
+    want_soft_seal: bool
     t0: u64
 }
 
@@ -1696,17 +1700,17 @@ pub fn CohereStream.prepare_tick(mut me: CohereStream, chunk_16k: [f32]) -> Opti
 
     let rms = me.window_rms()
     // Skip decoding pure room noise or single mechanical key-click spikes before speech starts,
-    // keeping a short acoustic pre-roll so the first spoken consonant is never clipped.
+    // keeping a generous acoustic pre-roll (400 ms) so soft opening words are never clipped.
     let pre_speech_quiet = me.committed_tokens.len() == 0 && !has_sustained_speech(me.pcm_buf.view_of(), me.threshold())
     if rms < 0.0001f32 || pre_speech_quiet {
-        let keep_s = if me.cfg.keep_overlap_ms < 120 { 120u64 * 16 } else { me.cfg.keep_overlap_ms * 16 }
+        let keep_s = if me.cfg.keep_overlap_ms < 400 { 400u64 * 16 } else { me.cfg.keep_overlap_ms * 16 }
         if me.pcm_buf.len() > keep_s {
             me.trim_window(keep_s)
         }
         return .None
     }
 
-    .Some(StreamTick { cached: cached && !me.cfg.revise, rms, want_seal, want_pause_seal, t0 })
+    .Some(StreamTick { cached: cached && !me.cfg.revise, rms, want_seal, want_pause_seal, want_soft_seal, t0 })
 }
 
 pub fn CohereStream.decode_tick(
@@ -1716,6 +1720,7 @@ pub fn CohereStream.decode_tick(
 ) -> StreamUpdate needs { std.tasks.Tasks } {
     let want_seal = tick.want_seal
     let want_pause_seal = tick.want_pause_seal
+    let want_soft_seal = tick.want_soft_seal
     let t0 = tick.t0
     let rms = tick.rms
     if want_seal && me.cfg.revise { me.committed_tokens.clear() }
@@ -1741,10 +1746,9 @@ pub fn CohereStream.decode_tick(
     let sealed = false
     if want_seal {
         // Seal current window: commit entire hypothesis into `finalized_text` and trim cleanly at the quiet tail.
-        // If forced by window length (not a genuine long pause), drop a synthetic trailing period so
-        // mid-sentence rollovers do not break a sentence in two.
+        // Only drop a synthetic trailing period when hard-sealing mid-speech (no pause detected).
         let raw_seg = detokenize_sp(model.file.tokens, hyp.view_of())
-        let seg_txt = if want_pause_seal { raw_seg } else { strip_trailing_period(raw_seg) }
+        let seg_txt = if want_pause_seal || want_soft_seal { raw_seg } else { strip_trailing_period(raw_seg) }
         me.finalized_text = join_segments(me.finalized_text, seg_txt)
         // On pause seal, trailing silence is already >= pause_seal_ms; discard completely
         // so the last word is never re-decoded as a duplicate on finish().
@@ -1766,17 +1770,25 @@ pub fn CohereStream.decode_tick(
         while lcp < lim && me.prev_hyp[lcp] == hyp[lcp] {
             lcp += 1
         }
-        // Hold back at least one full trailing word (plus any trailing punctuation) so the
-        // acoustic frontier is never prematurely prefix-locked on a misheard word or early period.
-        let last_word_end = hyp.len()
-        while last_word_end > base_c && is_punct_token(model.file.tokens, hyp[last_word_end - 1]) {
-            last_word_end -= 1
+        // Hold back at least two trailing words (plus any trailing punctuation) so the
+        // acoustic frontier is never prematurely prefix-locked on a mid-word guess.
+        let safe_end = hyp.len()
+        while safe_end > base_c && is_punct_token(model.file.tokens, hyp[safe_end - 1]) {
+            safe_end -= 1
         }
-        if lcp >= last_word_end && last_word_end > base_c {
-            lcp = last_word_end - 1
-            while lcp > base_c && !token_begins_new_word(model.file.tokens, hyp[lcp]) {
-                lcp -= 1
+        let held_words: u64 = 0
+        while held_words < 2 && safe_end > base_c {
+            safe_end -= 1
+            while safe_end > base_c && !token_begins_new_word(model.file.tokens, hyp[safe_end]) {
+                safe_end -= 1
             }
+            while safe_end > base_c && is_punct_token(model.file.tokens, hyp[safe_end - 1]) {
+                safe_end -= 1
+            }
+            held_words += 1
+        }
+        if lcp > safe_end {
+            lcp = safe_end
         }
         // Snap back to a SentencePiece word boundary (`▁`) or punctuation token so words never split!
         while lcp > base_c && lcp < hyp.len() && !token_starts_word(model.file.tokens, hyp[lcp]) {
@@ -1827,9 +1839,8 @@ pub fn CohereStream.finish(
         if rms >= 0.0001f32 && !quiet_tail {
             let revise = me.cfg.revise && me.committed_tokens.len() > 0
             if revise { me.committed_tokens.clear() }
-            let silence_only = me.trailing_silence_samples >= me.samples_since_tick + 2400
-            if !revise && (me.samples_since_tick == 0 || silence_only) && me.prev_hyp.len() > 0 {
-                // Zero-cost finish: audio was already decoded on the last tick!
+            if !revise && me.samples_since_tick == 0 && me.prev_hyp.len() > 0 {
+                // Zero-cost finish: no new audio arrived since the last tick!
                 let seg_txt = detokenize_sp(model.file.tokens, me.prev_hyp.view_of())
                 me.finalized_text = join_segments(me.finalized_text, seg_txt)
             } else {
@@ -2127,9 +2138,9 @@ test "infer_cohere detokenize and synthetic tiny forward pass" {
         // 4. Adaptive noise floor ignores leading zeroed DMA frames and rises cleanly
         let ns = CohereStream.new(StreamConfig.default())
         ns.observe_level(0.0f32)
-        assert !ns.noise_init && ns.threshold() == 0.002f32
-        ns.observe_level(0.0083f32)
-        assert ns.noise_init && ns.threshold() > 0.018f32 && ns.threshold() < 0.025f32
+        assert !ns.noise_init && ns.threshold() == 0.0008f32
+        for _ in 0..40u64 { ns.observe_level(0.0083f32) }
+        assert ns.noise_init && ns.threshold() > 0.012f32 && ns.threshold() < 0.018f32
 
         // 5. Speech energy must never raise the learned background floor
         let sp = CohereStream.new(StreamConfig.default())
@@ -2144,12 +2155,12 @@ test "stream only schedules inference after sustained speech" {
     let st = CohereStream.new(StreamConfig.default())
     let quiet = [0.0f32; 480]
     let speech = [0.1f32; 480]
-    // First 300 ms window, then two 270 ms ticks. A single spike in
+    // First 420 ms window (14 chunks), then 360 ms ticks (12 chunks). A single spike in
     // the second window should not light up the processing indicator.
-    for _ in 0..10u64 { assert st.prepare_tick(quiet) is .None }
+    for _ in 0..14u64 { assert st.prepare_tick(quiet) is .None }
     assert st.prepare_tick(speech) is .None
-    for _ in 0..8u64 { assert st.prepare_tick(quiet) is .None }
-    for _ in 0..8u64 { assert st.prepare_tick(speech) is .None }
+    for _ in 0..11u64 { assert st.prepare_tick(quiet) is .None }
+    for _ in 0..11u64 { assert st.prepare_tick(speech) is .None }
     if st.prepare_tick(speech) is .Some(tick) { assert !tick.cached }
     else { assert false }
 }

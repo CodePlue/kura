@@ -87,8 +87,8 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             source "$HOME/.cargo/env"
           fi
-          cargo install xwin --version 0.6.7 --locked
-          xwin --accept-license --arch x86_64 --sdk-version 10.0.22621 splat --output "$RUNNER_TEMP/xwin-sdk"
+          cargo install xwin --version 0.10.0 --locked
+          xwin --cache-dir "$RUNNER_TEMP/xwin-cache" --accept-license --arch x86_64 --sdk-version 10.0.22621 splat --output "$RUNNER_TEMP/xwin-sdk"
           echo "XWIN_SPLAT_DIR=$RUNNER_TEMP/xwin-sdk" >> "$GITHUB_ENV"
 
       - name: Build and package Linux and Windows

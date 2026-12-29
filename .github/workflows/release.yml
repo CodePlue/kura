@@ -1,0 +1,149 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag to check out for a manual run"
+        required: true
+        default: "main"
+      version:
+        description: "Version for a manual run, without the leading v"
+        required: true
+        default: "0.2.1"
+      publish:
+        description: "Publish the GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Kura
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_REF: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Set release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tag="$GITHUB_REF_NAME"
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Expected a tag like v0.2.1, got '$tag'" >&2
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            version="$INPUT_VERSION"
+            tag="v$version"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a version like 0.2.1, got '$version'" >&2
+            exit 1
+          fi
+          python3 scripts/release-version.py "$version"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+        with:
+          version: "0.0.26"
+          token: ${{ github.token }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            binutils clang lld llvm pkg-config \
+            libwayland-dev libcairo2-dev libpango1.0-dev \
+            libxkbcommon-dev libpulse-dev libsqlite3-dev
+
+      - name: Install xwin and the Windows SDK
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            source "$HOME/.cargo/env"
+          fi
+          cargo install xwin --version 0.6.7 --locked
+          xwin --accept-license --arch x86_64 --sdk-version 10.0.22621 splat --output "$RUNNER_TEMP/xwin-sdk"
+          echo "XWIN_SPLAT_DIR=$RUNNER_TEMP/xwin-sdk" >> "$GITHUB_ENV"
+
+      - name: Build and package Linux and Windows
+        run: ./scripts/package-release.sh "$RUNNER_TEMP/kura-release"
+
+      - name: Verify release artifacts and versions
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/kura-release"
+          for file in kura-linux-x86_64.tar.gz kura-windows-x86_64.zip kura-windows-x86_64.exe SHA256SUMS.txt; do
+            test -s "$dist/$file"
+          done
+          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+
+          mkdir -p "$RUNNER_TEMP/linux-release-check"
+          tar -xzf "$dist/kura-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/linux-release-check"
+          actual="$("$RUNNER_TEMP/linux-release-check/kura" --version)"
+          if [[ "$actual" != "kura $EXPECTED_VERSION" ]]; then
+            echo "Linux binary reports '$actual', expected 'kura $EXPECTED_VERSION'" >&2
+            exit 1
+          fi
+          if ! strings "$dist/kura-windows-x86_64.exe" | grep -Fx "$EXPECTED_VERSION" >/dev/null; then
+            echo "Windows binary does not contain expected version $EXPECTED_VERSION" >&2
+            exit 1
+          fi
+          echo "Verified Linux and Windows release version $EXPECTED_VERSION"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kura-release-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/kura-release
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Refusing to publish $TAG because the tag does not exist" >&2
+            exit 1
+          fi
+          dist="$RUNNER_TEMP/kura-release"
+          notes="Kura v${VERSION}
+
+          Built and verified Linux and Windows x86_64 binaries."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Kura v${VERSION}" --notes "$notes"
+            gh release upload "$TAG" "$dist"/* --clobber
+          else
+            gh release create "$TAG" "$dist"/* --title "Kura v${VERSION}" --notes "$notes"
+          fi

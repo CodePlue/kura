@@ -17,7 +17,7 @@ pub const PILL_SURF_W: i32 = 280
 pub const PILL_SURF_H: i32 = 76
 pub const PILL_MARGIN_TOP: i32 = 16
 priv const VOICE_INPUT_RGB: u32 = 0xFF9B42
-priv const VOICE_OUTPUT_RGB: u32 = 0x65E6C4
+priv const VOICE_OUTPUT_RGB: u32 = 0xFF9B42
 priv const REF_BODY_W: f64 = 166.0
 priv const REF_BODY_H: f64 = 30.0
 

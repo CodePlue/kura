@@ -1419,7 +1419,7 @@ pub fn StreamConfig.default() -> StreamConfig {
         pause_min_audio_ms: 900,
         keep_overlap_ms: 60,
         silence_rms: 0.012f32,
-        revise: false, clean: true,
+        revise: true, clean: true,
     }
 }
 
@@ -1682,9 +1682,9 @@ pub fn CohereStream.prepare_tick(mut me: CohereStream, chunk_16k: [f32]) -> Opti
     let pause_min_s = me.cfg.pause_min_audio_ms * 16
 
     // Seal on natural phrase pause (>= pause_seal_ms silence), OR once past soft_window_ms
-    // at a real clause pause (>= 320 ms quiet), OR at hard max_window_ms.
+    // at a real clause pause (>= 550 ms quiet), OR at hard max_window_ms.
     let want_pause_seal = me.pcm_buf.len() >= pause_min_s && me.trailing_silence_samples >= pause_seal_s
-    let want_soft_seal = me.pcm_buf.len() >= soft_win_s && me.trailing_silence_samples >= (320 * 16)
+    let want_soft_seal = me.pcm_buf.len() >= soft_win_s && me.trailing_silence_samples >= (550 * 16)
     let want_max_seal = me.pcm_buf.len() >= max_win_s
     let want_seal = want_pause_seal || want_soft_seal || want_max_seal
     if !want_seal && (me.pcm_buf.len() < min_s || me.samples_since_tick < step_s) {
@@ -1723,7 +1723,7 @@ pub fn CohereStream.decode_tick(
     let want_soft_seal = tick.want_soft_seal
     let t0 = tick.t0
     let rms = tick.rms
-    if want_seal && me.cfg.revise { me.committed_tokens.clear() }
+    if me.cfg.revise { me.committed_tokens.clear() }
     let hyp = if tick.cached {
         me.prev_hyp.clone()
     } else {
@@ -1762,6 +1762,11 @@ pub fn CohereStream.decode_tick(
         }
         me.trim_window(keep_s)
         sealed = true
+    } else if me.cfg.revise {
+        // Unforced revising mode: keep `committed_tokens` empty so the bidirectional encoder
+        // never permanently prefix-locks a misheard mid-sentence word. The full phrase is
+        // committed cleanly once a pause seal, max-window seal, or stop arrives.
+        me.prev_hyp = move hyp
     } else {
         // LocalAgreement-2: longest common prefix between `prev_hyp` and `hyp`
         let base_c = me.committed_tokens.len()

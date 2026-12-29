@@ -698,6 +698,31 @@ pub fn relaunch_binary(exe_path: str) -> bool needs { osk.platform.Native } {
     run_linux_sh("nohup ${sh_quote(exe_path)} >/dev/null 2>&1 &")
 }
 
+// Restart a running background kura-voice daemon so updates take effect immediately
+// instead of leaving the old binary serving voice dictation over the IPC socket.
+pub fn restart_voice_daemon(exe_path: str) needs { std.sys.Env, std.sys.Unix, std.os.Libc, std.sys.Clock, osk.platform.Native } {
+    if exe_path.is_empty() { return }
+    if std.os.target() is .Linux {
+        if run_linux_sh("systemctl --user is-active --quiet kura-voice.service >/dev/null 2>&1") {
+            let _ = run_linux_sh("systemctl --user restart kura-voice.service >/dev/null 2>&1")
+            return
+        }
+        if osk.voice.is_daemon_running() {
+            let _ = osk.voice.notify_daemon_quit()
+            osk.platform.sleep_ms(200)
+            let _ = run_linux_sh("nohup ${sh_quote(exe_path)} --voice-daemon >/dev/null 2>&1 &")
+        }
+        return
+    }
+    if std.os.target() is .Windows {
+        if osk.voice.is_daemon_running() {
+            let _ = osk.voice.notify_daemon_quit()
+            osk.platform.sleep_ms(200)
+            let _ = osk.win32.launch_detached_args(exe_path, "--voice-daemon")
+        }
+    }
+}
+
 pub fn worker_loop(
     cmd_ch: view std.sync.Channel<UpdateCmd>,
     evt_ch: view std.sync.Channel<UpdateEvent>,

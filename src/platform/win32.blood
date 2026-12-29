@@ -1500,6 +1500,14 @@ pub fn launch_detached(exe_path: str) -> bool needs { osk.platform.Native } {
     osk.platform.Native.win_shell_execute_w(0, wop.view_of(), wexe.view_of(), 0, 0, 1) > 32
 }
 
+pub fn launch_detached_args(exe_path: str, args: str) -> bool needs { osk.platform.Native } {
+    if !(std.os.target() is .Windows) || exe_path.is_empty() { return false }
+    let wop = osk.platform.to_utf16_nul("open")
+    let wexe = osk.platform.to_utf16_nul(exe_path)
+    let wargs = osk.platform.to_utf16_nul(args)
+    osk.platform.Native.win_shell_execute_args_w(0, wop.view_of(), wexe.view_of(), wargs.view_of(), 0, 0) > 32
+}
+
 // Hide the auto-spawned console window when launched by double-clicking osk.exe
 // in Windows Explorer, while keeping stdout intact when invoked from a terminal.
 pub fn hide_owned_console() needs { osk.platform.Native } {

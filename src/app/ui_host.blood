@@ -642,6 +642,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
         // Tear down the overlay window before spawning the replacement so the
         // new instance does not mistake this exiting process for an active one.
         host.destroy()
+        osk.update.restart_voice_daemon(relaunch)
         let _ = osk.update.relaunch_binary(relaunch)
     }
     0

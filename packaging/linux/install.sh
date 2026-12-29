@@ -145,6 +145,12 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
 fi
 
+# Restart running kura-voice systemd user service so the new binary takes effect immediately
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet kura-voice.service 2>/dev/null; then
+    echo "Restarting kura-voice.service..."
+    systemctl --user restart kura-voice.service || true
+fi
+
 # Runtime shared library check
 if command -v ldd >/dev/null 2>&1; then
     MISSING_LIBS="$(ldd "${BIN_DIR}/kura" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ' | sed 's/ *$//')"

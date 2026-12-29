@@ -292,7 +292,8 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
             .Some(info) => {
                 write_line("Updating Kura v${osk.platform.APP_VERSION} -> v${info.version}...")
                 match osk.update.install_update(info, exe_path) {
-                    .Ok(_) => {
+                    .Ok(updated_path) => {
+                        osk.update.restart_voice_daemon(updated_path)
                         write_line("Updated successfully.")
                         return 0
                     }

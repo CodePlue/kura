@@ -1026,6 +1026,8 @@ pub shareable extern service Native {
     // Shell32: detached process launch for seamless self-update relaunch
     @target(os: "windows")
     fn win_shell_execute_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    @target(os: "windows")
+    fn win_shell_execute_args_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], @ptr params: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
 }
 
 // =========================================================================

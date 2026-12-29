@@ -1128,7 +1128,7 @@ pub fn worker_loop(
         std.sync.Shared.with_mutex(meter) { mut st => st = osk.voice.OscState.empty() }
         let scfg = osk.infer_cohere.StreamConfig.default()
         scfg.clean = remove_fillers && draft.mode != "verbatim" && draft.mode != "code" && !draft.commands
-        scfg.revise = draft.buffered
+        scfg.revise = true
         // Commands require segmentation even when live insertion is disabled.
         streaming = streaming || draft.buffered || draft.hints.len() > 0
         let stream = osk.infer_cohere.CohereStream.new(scfg)

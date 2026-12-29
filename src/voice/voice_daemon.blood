@@ -1485,6 +1485,10 @@ pub fn notify_daemon_suspend_hotkey() needs { std.sys.Env, std.sys.Unix, std.os.
     let _ = send_socket_cmd(socket_path(), "suspend-hotkey")
 }
 
+pub fn notify_daemon_quit() -> bool needs { std.sys.Env, std.sys.Unix, std.os.Libc, osk.platform.Native } {
+    send_socket_cmd(socket_path(), "quit").is_some()
+}
+
 priv fn evdev_hotkey_loop(
     wake_r: i32,
     cfg_mu: view std.sync.Shared<std.sync.Mutex<EvdevSharedCfg>>,
@@ -1760,7 +1764,7 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
     let motion = PillMotion.empty()
     let quit_requested = false
 
-    std.sys.Stdio.eprintln("osk-voice: listening on $sock (backend=${backend.name()}, model=$model_path)")
+    std.sys.Stdio.eprintln("osk-voice: v${osk.platform.APP_VERSION} listening on $sock (backend=${backend.name()}, model=$model_path)")
 
     let bind_ok = false
     scope {

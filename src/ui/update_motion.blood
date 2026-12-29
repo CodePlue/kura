@@ -17,19 +17,87 @@ priv struct Shot {
     f: u64
     accent: u32
     pointer: Option<(f64, f64)>
+    play: osk.glep.Play
 }
 
-// The final drawing stays on the bezel. Pointer motion only changes Glep's
-// gaze, so the last frame can sit indefinitely without an animation timer.
+// The pointer is in scene coordinates, so it can move freely between
+// the button, Glep's eye and the point of his hat.
 priv fn Shot.show(s: Shot, g: osk.gfx.Canvas, actor: osk.glep.Pose) needs { osk.platform.Native } {
     let p = actor
     if s.pointer is .Some(at) {
-        p.gaze_x = at.0.clamp(0.0, 1.0) - 1.0
-        p.gaze_y = 1.7 * at.1.clamp(0.0, 1.0) - 0.85
+        p.gaze_x = ((at.0 - p.x) / 14.0).clamp(-1.0, 1.0)
+        p.gaze_y = ((at.1 - p.y) / 15.0).clamp(-1.0, 1.0)
         p.lid = 0.0
-        p.blink = if at.0 > 0.73 { 1.0 } else { 0.0 }
+        p.blink = if at.0 > 7.0 && at.0 <= 16.0 { 1.0 } else { 0.0 }
+        if at.0 > p.x && at.1 < p.y {
+            p.bend += (1.0 - p.bend) * ((p.y - at.1) / 15.0).min(1.0)
+        }
+    }
+    let f = s.play.frame
+    if s.play.taps == 1 {
+        p.blink = if f < 14 { 1.0 } else { 0.0 }
+        p.bend = match f { 0 | 1 | 2 => 1.25, 3 | 4 => -0.25, _ => 0.24 }
+        p.tuck = if f < 4 { 0.9 } else { 0.0 }
+        p.jaw = if f >= 4 && f < 10 { 0.25 } else { 0.0 }
+    } else if s.play.taps == 2 {
+        p.step = if f < 9 { 1.0 } else { 0.0 }
+        p.tuck = if f < 2 || (f >= 9 && f < 12) { 0.8 } else { 0.0 }
+        p.bend = if f < 9 { 1.32 } else { 0.3 }
+        p.blink = if f == 10 || f == 11 { 1.0 } else { 0.0 }
+        p.jaw = match f { 2 | 3 | 4 | 7 | 8 | 13 | 14 => 1.0, _ => 0.0 }
+        p.lid = if f >= 15 { 0.42 } else { 0.0 }
+    } else if s.play.taps == 3 {
+        p.lid = if f < 4 || f >= 25 { 0.52 } else { 0.0 }
+        p.blink = if f == 18 || f == 19 { 1.0 } else { 0.0 }
+        p.gaze_x = if f < 20 { -0.93 } else { 0.88 }
+        p.gaze_y = -0.3
+        p.bend = 0.12
     }
     p.draw(g)
+}
+
+// Move the whole drawing with its props. The badge and clip stay put.
+priv fn play_offset(play: osk.glep.Play, v: u64) -> f64 {
+    let f = play.frame
+    if play.taps == 1 { return match f { 0 | 1 | 2 => 3.0, 3 | 4 => -1.5, _ => 0.0 } }
+    if play.taps == 2 {
+        return match f {
+            0 | 1 | 9 | 10 => 3.0
+            2 | 8 => -4.0
+            3 | 7 => -7.0
+            4 | 5 | 6 => -9.0
+            _ => 0.0
+        }
+    }
+    if play.taps == 3 {
+        if f < 4 || f >= 28 { return 0.0 }
+        if f == 4 || f == 13 || f == 14 { return 30.0 }
+        if f < 13 { return 50.0 }
+        if f >= 26 { return -1.5 }
+        return match v { 1 | 7 => 18.0, 4 => -1.0, _ => 11.0 }
+    }
+    0.0
+}
+
+priv fn pat_marks(g: osk.gfx.Canvas, play: osk.glep.Play, v: u64) needs { osk.platform.Native } {
+    let f = play.frame
+    if play.taps == 1 && f >= 3 && f < 20 {
+        let t = ((f - 3) / 2).to_f64()
+        let x = if v == 8 { 69.0 } else { 62.0 }
+        g.save()
+        g.translate(x + 1.3 * sin(t), 1.0 - 2.1 * t)
+        let size = if f < 5 || f >= 17 { 0.58 } else { 1.0 }
+        g.scale_xy(size, size)
+        let heart: [f64; 24] = [0.0, 5.2, -5.2, 0.0, -5.4, -2.7, -4.1, -4.4, -1.8, -4.5, 0.0, -2.6, 1.8, -4.5, 4.1, -4.4, 5.4, -2.7, 5.2, 0.0, 3.1, 2.3, 1.2, 4.3]
+        g.polyline(heart, 0.9, DARK, 0xff719aff, true)
+        g.line(-3.4, -2.1, -2.6, -2.8, 1.2, PAPER)
+        g.restore()
+    }
+    if play.taps == 2 && f >= 2 && f <= 9 {
+        let x = if f < 6 { 68.0 } else { 70.0 }
+        g.line(x, -9.0, x - 1.0, -3.0, 2.4, GOLD)
+        g.circle(x - 1.5, 1.1, 1.4, GOLD)
+    }
 }
 
 pub fn key_bounce(v: u64, t: f64, distance: f64) -> f64 {
@@ -70,22 +138,21 @@ priv fn impact(g: osk.gfx.Canvas, x: f64, y: f64, color: u32) needs { osk.platfo
     g.restore()
 }
 
-priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, hover: f64, reduced: bool) needs { osk.platform.Native } {
-    let color = ink(mix(th.accent, 0xffffff, 0.25 * hover), 1.0)
-    let bg = mix(th.on_bg, th.accent, 0.28 * hover)
-    if !reduced {
-        g.radial_glow(0.0, 0.0, 10.0, 22.0, ink(th.accent, 0.24 + 0.14 * hover), 0, 0.7, 0)
-    }
-    g.circle(0.0, 0.0, 16.0, ink(bg, 1.0))
-    g.arc(0.0, 0.0, 15.38, -0.5 * PI, 1.5 * PI, 1.24, color)
+priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, hover: f64) needs { osk.platform.Native } {
+    // Keep the entire hit target. Only the small glyph is visible at rest.
+    let color = ink(mix(th.mod_txt, th.accent, 0.22 + 0.78 * hover), 1.0)
+    if hover > 0.0 { g.circle(0.0, 0.0, 12.8, ink(th.key_hov, hover)) }
+    g.save()
+    g.scale_xy(0.83, 0.83)
     let tray: [f64; 8] = [-6.57, 3.8, -6.57, 6.91, 6.57, 6.91, 6.57, 3.8]
     g.polyline(tray, 2.3, color, 0, false)
     arrow(g, 0.0, 0.0, color)
+    g.restore()
 }
 
 pub fn draw(
     g: osk.gfx.Canvas, b: osk.geometry.Rect, s: f64, th: osk.theme.Theme,
-    v: u64, t: f64, hover: f64, reduced: bool, pointer: Option<(f64, f64)>,
+    v: u64, t: f64, hover: f64, reduced: bool, pointer: Option<(f64, f64)>, play: osk.glep.Play,
 ) needs { osk.platform.Native } {
     let timing = osk.preview.timing(v)
     let f = timing.frame(t)
@@ -116,12 +183,14 @@ pub fn draw(
     g.save()
     g.translate(cx, cy)
     g.scale_xy(b.h / 32.0, b.h / 32.0)
-    if f >= timing.button { badge(g, th, hover, reduced) }
+    if f >= timing.button { badge(g, th, hover) }
     if !reduced {
         // 32 units per button. Crop close-ups at the bezel and keep passing
         // objects inside the space reserved before the first suggestion.
         g.clip_round_rect(-22.0, -22.0, 105.0, 44.0, 0.0)
-        let shot = Shot { f, accent: ink(th.accent, 1.0), pointer: if f == timing.end { pointer } else { .None } }
+        let shot = Shot { f, accent: ink(th.accent, 1.0), pointer: if f == timing.end { pointer } else { .None }, play }
+        g.save()
+        g.translate(0.0, play_offset(play, v))
         match v {
             2 => spit(g, shot)
             3 => chatter(g, shot)
@@ -133,6 +202,8 @@ pub fn draw(
             9 => magic(g, shot)
             _ => tablet(g, shot)
         }
+        g.restore()
+        pat_marks(g, play, v)
         g.reset_clip()
     }
     g.restore()

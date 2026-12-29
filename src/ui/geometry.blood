@@ -111,6 +111,20 @@ priv fn cell_rect(m: osk.metrics.Metrics, col_units: i32, row: u64, width_units:
     }
 }
 
+// Local scene coordinates are in units of 1/32 button height. Keep the
+// character's target clear of the download button, suggestions and keys.
+pub fn Geometry.glep_rect(me: Geometry, v: u64) -> Rect {
+    let b = me.update_btn
+    let u = b.h / 32.0
+    let cx = b.x + b.w * 0.5
+    let cy = b.y + b.h * 0.5
+    let eye = match v { 2 => 48.0, 7 | 8 => 34.0, 4 | 9 => 39.0, _ => 44.0 }
+    let x = (cx + (eye - 21.0) * u).max(b.x + b.w)
+    let right = (cx + (eye + 24.0) * u).min(me.sugg[3].x)
+    let y = (cy - 22.0 * u).max(me.bar.y)
+    Rect { x, y, w: (right - x).max(0.0), h: (cy + 22.0 * u).min(me.bar.y + me.bar.h) - y }
+}
+
 pub fn compute_geometry_for(
     w: f64,
     h: f64,

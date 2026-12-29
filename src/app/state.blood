@@ -24,6 +24,7 @@ pub const DRAG_MOVE: i32 = 1
 pub const DRAG_RESIZE: i32 = 2
 pub const DRAG_PILL: i32 = 3
 pub const DRAG_NAV_SLOT: i32 = 4
+pub const DRAG_GLEP: i32 = 5
 
 @derive(Copy)
 pub struct KeyAnim {
@@ -510,7 +511,7 @@ pub struct OskState {
     pub key_anims: Vec<KeyAnim>
     pub sugg_anims: Vec<SuggAnim>
     pub sugg_targets: Vec<str>
-    pub hover_chrome: i32 // 0=none, 1=mic, 2=menu, 3=close, 4=resize, 5=update
+    pub hover_chrome: i32 // 0=none, 1=mic, 2=menu, 3=close, 4=resize, 5=update, 6=Glep
     pub mic_hover: f64
     pub mic_armed_anim: f64
     pub menu_hover: f64
@@ -519,6 +520,7 @@ pub struct OskState {
     pub update_hover: f64
     pub update_start_ms: Option<u64>
     pub update_t: f64
+    pub glep: osk.glep.Play
     pub update_available: Option<osk.update.ReleaseInfo>
     pub update_downloading: bool
     pub update_check_pending: bool
@@ -668,7 +670,7 @@ pub fn OskState.new_live(
         sugg_targets: ["", "", "", "", ""],
         hover_chrome: 0,
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
-        update_hover: 0.0, update_start_ms: .None, update_t: 1.0,
+        update_hover: 0.0, update_start_ms: .None, update_t: 1.0, glep: osk.glep.Play.idle(),
         update_available: .None, update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
         auto_check_updates: cfg.auto_check_updates, single_instance: true, exe_path: "",
@@ -778,7 +780,7 @@ pub fn OskState.new_ephemeral(
         sugg_targets: init_targets,
         hover_chrome: 0,
         mic_hover: 0.0, mic_armed_anim: 0.0, menu_hover: 0.0, close_hover: 0.0, resize_hover: 0.0,
-        update_hover: 0.0, update_start_ms: .None, update_t: 1.0,
+        update_hover: 0.0, update_start_ms: .None, update_t: 1.0, glep: osk.glep.Play.idle(),
         update_available: .None, update_downloading: false,
         update_check_pending: false, update_cmd: 0, update_relaunch_path: .None,
         auto_check_updates: false, single_instance: false, exe_path: "",
@@ -970,7 +972,21 @@ pub fn OskState.shows_update(me: OskState) -> bool {
     me.update_available.is_some() || me.update_downloading
 }
 
+pub fn OskState.announce_update(mut me: OskState, move info: osk.update.ReleaseInfo, now: u64) {
+    // Checking again can refresh asset URLs for the same version.
+    let fresh = match me.update_available {
+        .Some(previous) => previous.version != info.version
+        .None => true
+    }
+    me.update_available = .Some(info)
+    if fresh {
+        me.preview.shuffle(now)
+        me.reveal_update(now)
+    }
+}
+
 pub fn OskState.reveal_update(mut me: OskState, now: u64) {
+    me.glep = osk.glep.Play.idle()
     // Leave a short beat to see the starting grip when replaying a preview.
     let animate = !me.reduced_motion && me.preview.update_variant() != 0
     me.update_start_ms = if animate { .Some(now + (if me.preview.active { 150 } else { 0 })) } else { .None }
@@ -983,6 +999,10 @@ pub fn OskState.sample_update(mut me: OskState, ms: u64) {
         (ms.to_f64() / me.preview.update_duration().to_f64()).min(1.0)
     }
     if me.update_t >= 1.0 { me.update_start_ms = .None }
+}
+
+pub fn OskState.can_pat(me: OskState) -> bool {
+    me.shows_update() && me.update_t >= 1.0 && !me.reduced_motion && !me.menu_open && !me.update_downloading
 }
 
 pub fn OskState.take_update_cmd(mut me: OskState) -> i32 {
@@ -1614,6 +1634,12 @@ pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { 
     let dx = px - me.drag_start_px
     let dy = py - me.drag_start_py
 
+    if me.drag_mode == DRAG_GLEP {
+        if (dx * dx + dy * dy).sqrt() >= PILL_DRAG_THRESHOLD {
+            me.begin_move(px, py, now)
+            return
+        }
+    }
     if me.drag_mode == DRAG_PILL {
         if !me.pill_drag_active && (dx * dx + dy * dy).sqrt() >= PILL_DRAG_THRESHOLD {
             me.pill_drag_active = true
@@ -1712,8 +1738,9 @@ pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { 
         else if geom.close_btn.contains(px, py) { 3 }
         else if !me.menu_open && geom.resize_handle.contains(px, py) { 4 }
         else if me.shows_update() && geom.update_btn.contains(px, py) { 5 }
+        else if me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) { 6 }
         else { 0 }
-    let follow_pointer = next_chrome == 5 && !me.reduced_motion && !me.update_downloading
+    let follow_pointer = (next_chrome == 5 || next_chrome == 6) && !me.reduced_motion && !me.update_downloading
     if next_chrome != me.hover_chrome || follow_pointer {
         me.hover_chrome = next_chrome
         me.redraw_needed = true
@@ -1773,6 +1800,7 @@ pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { 
 
 pub fn OskState.on_leave(mut me: OskState, now: u64) needs { osk.platform.Native, std.Unsafe } {
     me.pointer_inside = false
+    if me.drag_mode == DRAG_GLEP { me.drag_mode = DRAG_NONE }
     if me.drag_mode == DRAG_PILL && !me.pill_drag_active {
         me.sugg_anims[me.drag_pill_idx].stroke = .None
         me.drag_mode = DRAG_NONE
@@ -1870,6 +1898,14 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     let geom = me.hit.geom
 
     if !pressed {
+        if me.drag_mode == DRAG_GLEP {
+            me.drag_mode = DRAG_NONE
+            if button == BTN_LEFT && me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) {
+                me.glep.pat(now)
+                me.redraw_needed = true
+            }
+            return
+        }
         if me.drag_mode == DRAG_PILL {
             let was_drag = me.pill_drag_active
             let pidx = me.drag_pill_idx
@@ -2091,8 +2127,15 @@ pub fn OskState.on_button(mut me: OskState, button: i32, pressed: bool, px: f64,
     }
 
     // 3. Top bar controls
+    if me.can_pat() && geom.glep_rect(me.preview.update_variant()).contains(px, py) {
+        me.drag_mode = DRAG_GLEP
+        me.drag_start_px = px
+        me.drag_start_py = py
+        return
+    }
     if me.shows_update() && !me.menu_open && geom.update_btn.contains(px, py) {
         if me.preview.active {
+            me.preview.shuffle(now)
             me.reveal_update(now)
             return
         }
@@ -2242,7 +2285,7 @@ pub fn OskState.has_active_animations(me: OskState) -> bool {
     if (me.resize_hover - want_rbtn).abs() > 0.003 { return true }
     let want_ubtn = if me.pointer_inside && me.hover_chrome == 5 { 1.0 } else { 0.0 }
     if (me.update_hover - want_ubtn).abs() > 0.003 { return true }
-    if me.update_start_ms.is_some() || (me.update_downloading && !me.reduced_motion) { return true }
+    if me.glep.start.is_some() || me.update_start_ms.is_some() || (me.update_downloading && !me.reduced_motion) { return true }
 
     for i in 0..5u64 {
         let sa = me.sugg_anims[i]
@@ -2375,6 +2418,7 @@ pub fn OskState.step_animations(mut me: OskState, now: u64) -> bool {
         me.sample_update(osk.motion.elapsed(now, start))
         if before != timing.frame(me.update_t) { moved = true }
     }
+    if me.glep.advance(now) { moved = true }
     if me.update_downloading && !me.reduced_motion {
         me.voice_pill_now = now
         moved = true
@@ -2795,6 +2839,66 @@ test "update target switches from drag to download on the first button frame" {
     }
 }
 
+test "an update chooses one scene across opening and repeated availability events" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let st = OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.reduced_motion = false
+        st.summon_pending = true
+        st.arcane_summon = false
+        for i in 0..2u64 {
+            let info = osk.update.ReleaseInfo {
+                version: "1.2.3", asset_url: "", asset_name: "", sums_url: "", html_url: "",
+            }
+            if i == 0 {
+                st.announce_update(move info, 37)
+                assert st.preview.variant == 2 && !st.preview.active
+                st.on_first_frame(40)
+                let _ = st.poll_timers(40 + osk.motion.OPEN_MS)
+                assert st.preview.variant == 2 && st.update_t == 0.0
+                let _ = st.poll_timers(3200)
+            } else {
+                st.announce_update(move info, 3300)
+                assert st.preview.variant == 2 && st.update_t == 1.0 && st.update_start_ms.is_none()
+            }
+        }
+    }
+}
+
+test "tap Glep without downloading and drag through the same target" {
+    provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
+        let st = OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.reduced_motion = false
+        st.set_update_preview("1.2.3")
+        let g = st.geometry()
+        let r = g.glep_rect(st.preview.update_variant())
+        assert r.x >= g.update_btn.x + g.update_btn.w && r.x + r.w <= g.sugg[3].x
+        let x = (r.x + 0.5 * r.w).round()
+        let y = (r.y + 0.5 * r.h).round()
+        st.on_motion(x, y, 1)
+        assert st.hover_chrome == 6
+        for tap in 1..4u64 {
+            let now = tap * 200
+            st.on_button(BTN_LEFT, true, x, y, now)
+            st.on_button(BTN_LEFT, false, x, y, now + 10)
+            assert st.glep.taps == tap && st.has_active_animations()
+            assert st.take_update_cmd() == 0 && !st.update_downloading
+            let _ = st.poll_timers(now + 110)
+            assert st.glep.frame == 2
+        }
+        let _ = st.poll_timers(2100)
+        assert st.glep.taps == 0 && !st.has_active_animations()
+        st.on_button(BTN_LEFT, true, x, y, 2200)
+        st.on_motion(x + PILL_DRAG_THRESHOLD - 1.0, y, 2210)
+        assert st.drag_mode == DRAG_GLEP
+        st.on_motion(x + PILL_DRAG_THRESHOLD, y, 2220)
+        assert st.drag_mode == DRAG_MOVE
+        st.on_button(BTN_LEFT, false, x, y, 2240)
+        assert st.glep.taps == 0 && st.take_update_cmd() == 0
+        st.reduced_motion = true
+        assert !st.can_pat()
+    }
+}
+
 test "grip previews replay without installing and respect reduced motion" {
     provide { std.sys.Host, osk.platform.Native, std.Unsafe } {
         let lang = osk.language.load("data")?
@@ -2822,6 +2926,7 @@ test "grip previews replay without installing and respect reduced motion" {
             let _ = st.poll_timers(end)
             assert st.update_t == 1.0 && st.update_start_ms.is_none()
             st.on_button(BTN_LEFT, true, b.x + 4.0, b.y + 4.0, end + 50)
+            assert st.preview.variant != i && st.preview.variant != 0
             assert st.update_t == 0.0 && st.take_update_cmd() == 0
         }
         st.press_key(10, 33000)

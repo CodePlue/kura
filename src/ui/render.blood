@@ -129,10 +129,12 @@ priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometr
     let ub = geom.update_btn
     let progress = if s.shows_update() { s.update_t } else { 0.0 }
     let variant = s.preview.update_variant()
-    let pointer: Option<(f64, f64)> = if s.update_hover > 0.0 && !s.reduced_motion && !s.update_downloading {
-        .Some(((s.hover_x - ub.x) / ub.w, (s.hover_y - ub.y) / ub.h))
+    let tracking = s.pointer_inside && (s.hover_chrome == 5 || s.hover_chrome == 6)
+    let pointer: Option<(f64, f64)> = if tracking && s.can_pat() {
+        let u = ub.h / 32.0
+        .Some(((s.hover_x - ub.x - ub.w * 0.5) / u, (s.hover_y - ub.y - ub.h * 0.5) / u))
     } else { .None }
-    osk.update_motion.draw(g, ub, m.s, t, variant, progress, s.update_hover, s.reduced_motion, pointer)
+    osk.update_motion.draw(g, ub, m.s, t, variant, progress, s.update_hover, s.reduced_motion, pointer, s.glep)
 
     if s.nav_edit_mode {
         let eb = osk.state.compute_nav_edit_bar_rects(geom)
@@ -1314,6 +1316,8 @@ test "update scenes hold their own ending and react to hover" {
         }
         let b = st.geometry().update_btn
         st.update_hover = 1.0
+        st.pointer_inside = true
+        st.hover_chrome = 5
         st.hover_x = b.x
         st.hover_y = b.y + b.h * 0.5
         assert render_headless_png(mut st, out, 120)
@@ -1321,6 +1325,31 @@ test "update scenes hold their own ending and react to hover" {
         st.hover_x = b.x + b.w * 0.9
         assert render_headless_png(mut st, out, 120)
         assert std.sys.Fs.read(out)? != peek
+    }
+}
+
+test "Glep tap reactions draw and settle across scenes" {
+    provide { std.sys.Host, osk.platform.Native } {
+        let st = osk.state.OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.reduced_motion = false
+        let dir = std.r#test.TempDir.with_prefix("osk-pat-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let out = std.path.join(dir.path(), "pat.png")
+        for v in 1..10u64 {
+            st.preview.enable(v)
+            assert render_headless_png(mut st, out, 120)
+            let idle = std.sys.Fs.read(out)?
+            for tap in 1..4u64 {
+                let now = tap * 760
+                st.glep.pat(now)
+                assert st.glep.advance(now + (if tap == 3 { 710 } else { 210 }))
+                assert render_headless_png(mut st, out, 120)
+                assert std.sys.Fs.read(out)? != idle
+            }
+            assert st.glep.advance(4000)
+            assert render_headless_png(mut st, out, 120)
+            assert std.sys.Fs.read(out)? == idle
+        }
     }
 }
 

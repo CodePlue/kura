@@ -8,6 +8,36 @@ priv const SHADE: u32 = 0x6abe64ff
 priv const LIT: u32 = 0xbbe394ff
 priv const PAPER: u32 = 0xfffefaff
 
+// Repeated taps during the same reaction escalate the gag. No idle ticks.
+@derive(Copy)
+pub struct Play {
+    pub start: Option<u64>
+    pub taps: u64
+    pub frame: u64
+}
+
+pub fn Play.idle() -> Play { Play { start: .None, taps: 0, frame: 0 } }
+
+pub fn Play.pat(mut me: Play, now: u64) {
+    me.taps = me.taps % 3 + 1
+    me.start = .Some(now)
+    me.frame = 0
+}
+
+pub fn Play.advance(mut me: Play, now: u64) -> bool {
+    if me.start is .Some(start) {
+        let f = osk.motion.elapsed(now, start) * 24 / 1000
+        if f >= (if me.taps == 3 { 32 } else { 22 }) {
+            me.start = .None
+            me.taps = 0
+            me.frame = 0
+            return true
+        }
+        if f != me.frame { me.frame = f; return true }
+    }
+    false
+}
+
 @derive(Copy)
 pub struct Pose {
     pub x: f64

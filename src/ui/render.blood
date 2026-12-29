@@ -128,7 +128,12 @@ priv fn draw_bar(g: osk.gfx.Canvas, mut s: osk.state.OskState, geom: osk.geometr
     let pill_y = m.pill_y()
     let ub = geom.update_btn
     let progress = if s.shows_update() { s.update_t } else { 0.0 }
-    osk.preview.draw_update_mark(g, ub, m.s, t, s.preview.update_variant(), progress, s.update_hover, s.reduced_motion)
+    let variant = s.preview.update_variant()
+    osk.update_motion.draw(g, ub, m.s, t, variant, progress, s.update_hover, s.reduced_motion)
+    if progress > 0.92 && s.update_hover > 0.0 && !s.reduced_motion && !s.update_downloading {
+        let amount = s.update_hover * ((progress - 0.92) / 0.08).min(1.0)
+        osk.update_motion.greet(g, ub, t, variant, amount, s.hover_x, s.hover_y)
+    }
 
     if s.nav_edit_mode {
         let eb = osk.state.compute_nav_edit_bar_rects(geom)
@@ -842,10 +847,14 @@ priv fn draw_key_cell(
         h: (cell.rect.h - 2.0 * pad).max(1.0),
     }
 
-    let moving = !s.reduced_motion && ka.1.depth != 0.0 && well.is_none()
+    // Only the uncached top row reacts to the landing. Hit targets stay fixed.
+    let bounce = if cell.row == 0 && s.update_t > 0.0 && s.update_t < 1.0 && s.shows_update() && !s.reduced_motion {
+        osk.update_motion.key_bounce(s.preview.update_variant(), s.update_t, kr.x / m.unit_x)
+    } else { 0.0 }
+    let moving = !s.reduced_motion && (ka.1.depth != 0.0 || bounce != 0.0) && well.is_none()
     if moving {
         g.save()
-        compress(g, kr, ka.1.depth, 0.0)
+        compress(g, kr, ka.1.depth + bounce, 0.0)
     }
     if summoning {
         let ks = osk.summon.key_summon_state(s.size_w, s.size_h, cell.rect, st_t)
@@ -912,7 +921,7 @@ priv fn draw_key_cell(
         let inset = if opening {
             osk.motion.opening_inset(s.size_w, s.size_h, cell.rect, s.summon_elapsed_ms)
         } else { 0.0 }
-        let holding = moving && ka.1.held_ms > 0
+        let holding = moving && ka.1.depth != 0.0 && ka.1.held_ms > 0
         g.round_rect(kr.x + inset, kr.y + inset, kr.w - 2.0 * inset, kr.h - 2.0 * inset,
             m.key_r, bg, bd, bw)
         osk.preview.draw_keycap_overlay(g, s.preview, kr, m.key_r, is_mod_style, is_enter, key_active, 1.0, t)
@@ -1259,6 +1268,44 @@ test "cached keys match fresh frames through motion, casing and layout changes" 
                 assert std.sys.Fs.read(cached)? == std.sys.Fs.read(fresh)?
             }
         }
+    }
+}
+
+test "update characters share the same idle frames and react to hover" {
+    provide { std.sys.Host, osk.platform.Native } {
+        let st = osk.state.OskState.new_ephemeral(osk.language.Language.empty(), .None, .None, .None, false)
+        st.reduced_motion = false
+        let dir = std.r#test.TempDir.with_prefix("osk-update-")?
+        defer { let _ = try { dir.close()? } catch { std.sys.IoError { .. } => {} } }
+        let out = std.path.join(dir.path(), "grip.png")
+        assert render_headless_png(mut st, out, 120)
+        let grip = std.sys.Fs.read(out)?
+        st.set_update_preview("1.2.3")
+        assert render_headless_png(mut st, out, 120)
+        let button = std.sys.Fs.read(out)?
+        assert button != grip
+        for v in 1..10u64 {
+            st.preview.enable(v)
+            st.sample_update(0)
+            assert render_headless_png(mut st, out, 120)
+            assert std.sys.Fs.read(out)? == grip
+            st.sample_update(st.preview.update_duration() / 2)
+            assert render_headless_png(mut st, out, 120)
+            let mid = std.sys.Fs.read(out)?
+            assert mid != grip && mid != button
+            st.sample_update(st.preview.update_duration())
+            assert render_headless_png(mut st, out, 120)
+            assert std.sys.Fs.read(out)? == button
+        }
+        let b = st.geometry().update_btn
+        st.update_hover = 1.0
+        st.hover_x = b.x
+        st.hover_y = b.y + b.h * 0.5
+        assert render_headless_png(mut st, out, 120)
+        let peek = std.sys.Fs.read(out)?
+        st.hover_x = b.x + b.w * 0.9
+        assert render_headless_png(mut st, out, 120)
+        assert std.sys.Fs.read(out)? != peek
     }
 }
 

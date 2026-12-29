@@ -1,0 +1,515 @@
+namespace osk.update_motion
+
+// Local coordinates: one button is 32 units across. The reserved space before
+// the first suggestion gives the character two more button widths to its right.
+priv const PI: f64 = 3.141592653589793
+
+priv fn sin(x: f64) -> f64 { std.f32.sin(x.to_f32()).to_f64() }
+priv fn cos(x: f64) -> f64 { std.f32.cos(x.to_f32()).to_f64() }
+priv fn ink(c: u32, a: f64) -> u32 { osk.platform.rgba(c, a) }
+priv fn mix(a: u32, b: u32, t: f64) -> u32 { osk.theme.mix_rgb(a, b, t) }
+
+priv fn ease(t: f64, lo: f64, hi: f64) -> f64 {
+    let p = ((t - lo) / (hi - lo)).clamp(0.0, 1.0)
+    p * p * (3.0 - 2.0 * p)
+}
+
+priv fn beat(t: f64, start: f64, peak: f64, end: f64) -> f64 {
+    ease(t, start, peak) - ease(t, peak, end)
+}
+
+priv fn spring(t: f64, hit: f64, span: f64) -> f64 {
+    let p = (t - hit) / span
+    if p <= 0.0 || p >= 1.0 { return 0.0 }
+    sin(p * 8.0) * (1.0 - p) * (1.0 - p)
+}
+
+// Distance delays the response, so the impact travels along the key bed.
+pub fn key_bounce(v: u64, t: f64, distance: f64) -> f64 {
+    if distance >= 4.0 { return 0.0 }
+    let hit = match v {
+        1 => 0.53
+        2 => 0.47
+        3 => 0.59
+        4 => 0.41
+        5 => 0.6
+        6 => 0.52
+        7 => 0.48
+        8 => 0.62
+        _ => 0.61
+    }
+    let offset = distance * 0.023
+    let heavy = if v == 2 || v == 7 { 1.3 } else { 0.8 }
+    (heavy * spring(t, hit + offset, 0.18) + spring(t, 0.81 + offset, 0.10)) * (1.0 - distance / 4.0)
+}
+
+priv fn sparkle(g: osk.gfx.Canvas, x: f64, y: f64, r: f64, color: u32) needs { osk.platform.Native } {
+    if r < 0.15 { return }
+    let w = r * 0.27
+    let pts: [f64; 16] = [x, y - r, x + w, y - w, x + r, y, x + w, y + w, x, y + r, x - w, y + w, x - r, y, x - w, y - w]
+    g.polyline(pts, 0.0, 0, color, true)
+}
+
+priv fn heart(g: osk.gfx.Canvas, x: f64, y: f64, r: f64, color: u32) needs { osk.platform.Native } {
+    if r < 0.1 { return }
+    g.line(x - r * 0.52, y - r * 0.36, x, y + r * 0.30, r * 1.04, color)
+    g.line(x + r * 0.52, y - r * 0.36, x, y + r * 0.30, r * 1.04, color)
+}
+
+priv fn arrow(g: osk.gfx.Canvas, x: f64, y: f64, k: f64, color: u32) needs { osk.platform.Native } {
+    if k < 0.01 { return }
+    g.line(x, y - 7.25 * k, x, y + 3.0 * k, 2.3 * k, color)
+    let pts: [f64; 6] = [x - 4.84 * k, y - 1.38 * k, x, y + 3.46 * k, x + 4.84 * k, y - 1.38 * k]
+    g.polyline(pts, 2.3 * k, color, 0, false)
+}
+
+priv fn burst(g: osk.gfx.Canvas, x: f64, y: f64, p: f64, color: u32) needs { osk.platform.Native } {
+    if p <= 0.0 || p >= 1.0 { return }
+    for i in 0..7u64 {
+        let a = i.to_f64() * 2.0 * PI / 7.0 + 0.3
+        let d = 7.0 + (if i % 2 == 0 { 13.0 } else { 9.0 }) * (2.0 - p) * p
+        sparkle(g, x + d * cos(a), y + d * sin(a), 3.0 * sin(p * PI), color)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Mood {
+    Curious
+    Glad
+    Squeeze
+    Asleep
+    Amazed
+    Love
+    Dazzled
+    Wink
+}
+
+// An elastic body with a fixed baseline for anticipation, takeoff and impact.
+// The eyes, cheeks and mouth travel together when the character looks around.
+priv fn buddy(
+    g: osk.gfx.Canvas, th: osk.theme.Theme, v: u64, x: f64, y: f64,
+    size: f64, squash: f64, tilt: f64, look: f64, mood: Mood,
+) needs { osk.platform.Native } {
+    if size < 0.02 { return }
+    let shell = ink(mix(th.accent, 0xffffff, 0.14), 1.0)
+    if size < 0.35 {
+        sparkle(g, x, y, size * 14.0, shell)
+        return
+    }
+    let shade = ink(mix(th.accent, th.on_bg, 0.37), 1.0)
+    let dark = ink(th.ink, 1.0)
+    let light = ink(0xffffff, 0.93)
+    g.save()
+    g.translate(x, y + squash * size * 10.0)
+    g.rotate(tilt)
+    g.scale_xy(size * (1.0 + squash * 0.65), size * (1.0 - squash))
+    if v == 1 {
+        for i in 0..2u64 {
+            let side = if i == 0 { -1.0 } else { 1.0 }
+            let ear: [f64; 6] = [side * 11.5, -3.0, side * 10.8, -13.0, side * 2.0, -7.0]
+            g.polyline(ear, 1.6, shell, shell, true)
+            g.line(side * 8.9, -9.8, side * 8.3, -7.7, 2.1, shade)
+        }
+    }
+    g.round_rect(-12.5, -10.3, 25.0, 22.2, 10.2, shade, 0, 0.0)
+    g.round_rect(-12.5, -10.8, 25.0, 20.8, 10.1, shell, 0, 0.0)
+    g.arc(-2.3, -0.8, 8.2, 3.95, 4.55, 1.45, ink(0xffffff, 0.55))
+    if v == 9 {
+        let hat: [f64; 8] = [-8.0, -7.8, -4.0, -17.7, 2.0, -18.5, 6.5, -7.8]
+        g.polyline(hat, 1.0, light, ink(0x8063d9, 1.0), true)
+        g.line(-10.5, -8.1, 9.0, -9.0, 2.6, ink(0xffd46c, 1.0))
+        sparkle(g, -1.2, -13.4, 3.0, light)
+    }
+    g.translate(look * 2.5, 0.0)
+    for i in 0..2u64 {
+        let side = if i == 0 { -1.0 } else { 1.0 }
+        let ex = 5.0 * side
+        g.line(ex + side * 1.3, 2.7, ex + side * 3.4, 2.7, 1.9, ink(0xff7889, 0.78))
+        match mood {
+            .Glad => g.arc(ex, 0.0, 2.1, PI, 2.0 * PI, 1.8, dark)
+            .Asleep => g.arc(ex, -1.0, 2.2, 0.18, PI - 0.18, 1.65, dark)
+            .Love => heart(g, ex, -1.0, 3.3, ink(0xca154f, 1.0))
+            .Dazzled => sparkle(g, ex, -1.0, 4.2, dark)
+            .Squeeze => {
+                g.line(ex + side * 1.5, -3.4, ex - side * 1.5, -1.0, 1.8, dark)
+                g.line(ex + side * 1.5, 0.9, ex - side * 1.5, -1.0, 1.8, dark)
+            }
+            _ => {
+                if mood is .Wink && i == 0 {
+                    g.arc(ex, 0.0, 2.1, PI, 2.0 * PI, 1.8, dark)
+                    continue
+                }
+                let w = if mood is .Amazed { 5.0 } else { 3.9 }
+                g.line(ex, -2.5, ex, -0.1, w, dark)
+                g.circle(ex + 0.6, -2.6, 0.78, light)
+            }
+        }
+    }
+    if mood is .Amazed || mood is .Asleep {
+        g.circle(0.0, 4.1, if mood is .Asleep { 1.25 } else { 2.25 }, dark)
+    } else if mood is .Squeeze {
+        g.line(-1.6, 4.1, 1.6, 4.1, 1.6, dark)
+    } else {
+        g.arc(0.0, 2.4, 2.4, 0.12, PI - 0.12, 1.65, dark)
+    }
+    g.restore()
+}
+
+priv fn paw(g: osk.gfx.Canvas, th: osk.theme.Theme, x: f64, y: f64) needs { osk.platform.Native } {
+    g.circle(x, y, 3.6, ink(th.ink, 1.0))
+    g.circle(x, y, 2.7, ink(mix(th.accent, 0xffffff, 0.45), 1.0))
+}
+
+// Peek over the number row on hover. Pointer events drive the head tilt and
+// wink directly, so staying under a stationary pointer costs no timer.
+pub fn greet(
+    g: osk.gfx.Canvas, b: osk.geometry.Rect, th: osk.theme.Theme, v: u64,
+    amount: f64, px: f64, py: f64,
+) needs { osk.platform.Native } {
+    let u = ((px - b.x) / b.w).clamp(0.0, 1.0)
+    let h = ((py - b.y) / b.h).clamp(0.0, 1.0)
+    let x = 30.0 + u * 4.0
+    let y = 34.0 - amount * (28.0 - 5.0 * h)
+    let mood = if u > 0.68 { Mood.Wink } else { Mood.Curious }
+    g.save()
+    g.translate(b.x + b.w * 0.5, b.y + b.h * 0.5)
+    g.scale_xy(b.h / 32.0, b.h / 32.0)
+    g.clip_round_rect(16.0, -22.0, 42.0, 44.0, 0.0)
+    buddy(g, th, v, x, y, 0.88, 0.0, 0.20 - 0.47 * h, -1.0 + 0.8 * u, mood)
+    paw(g, th, x - 8.0, y + 9.0)
+    paw(g, th, x + 8.0, y + 9.0)
+    if mood is .Wink { sparkle(g, x + 15.0, y - 7.0, 3.3, ink(0xffda75, 1.0)) }
+    g.reset_clip()
+    g.restore()
+}
+
+// The last frame is shared by all performances, including reduced motion.
+priv fn badge(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, hover: f64, reduced: bool) needs { osk.platform.Native } {
+    let appear = ease(t, 0.70, 0.84)
+    if appear <= 0.0 { return }
+    let hit = spring(t, 0.81, 0.19)
+    let accent = mix(th.accent, 0xffffff, 0.25 * hover)
+    let color = ink(accent, appear)
+    let bg = mix(th.on_bg, th.accent, 0.28 * hover)
+    g.save()
+    let size = 0.55 + 0.45 * appear
+    g.scale_xy(size + 0.15 * hit, size - 0.14 * hit)
+    if !reduced {
+        g.radial_glow(0.0, 0.0, 10.0, 22.0, ink(th.accent, appear * (0.24 + 0.14 * hover)), 0, 0.7, 0)
+    }
+    g.circle(0.0, 0.0, 16.0, ink(bg, appear))
+    g.arc(0.0, 0.0, 15.38, -0.5 * PI, 1.5 * PI, 1.24, color)
+    let tray: [f64; 8] = [-6.57, 3.8, -6.57, 6.91, 6.57, 6.91, 6.57, 3.8]
+    g.polyline(tray, 2.3, color, 0, false)
+    let drop = ease(t, 0.74, 0.82)
+    arrow(g, 0.0, -10.0 * (1.0 - drop) + 3.4 * hit, drop, color)
+    g.restore()
+}
+
+pub fn draw(
+    g: osk.gfx.Canvas, b: osk.geometry.Rect, s: f64, th: osk.theme.Theme,
+    v: u64, t: f64, hover: f64, reduced: bool,
+) needs { osk.platform.Native } {
+    let cx = b.x + b.w * 0.5
+    let cy = b.y + b.h * 0.5
+    let wake = ease(t, 0.02, 0.15)
+    if wake < 1.0 {
+        let gap = (s * 0.095).max(3.8) * (1.0 + 0.75 * beat(t, 0.0, 0.06, 0.14))
+        let color = ink(mix(th.mod_txt, th.accent, wake), 0.42 + 0.58 * wake)
+        for row in 0..3u64 {
+            let y = cy + (row.to_f64() - 1.0) * gap
+            let r = (s * 0.028).max(1.1) * (1.0 + 0.65 * wake)
+            let dx = gap * (0.5 + 0.38 * wake)
+            g.circle(cx - dx, y, r, color)
+            g.circle(cx + dx, y, r, color)
+        }
+        if t <= 0.0 { return }
+    }
+    g.save()
+    g.translate(cx, cy)
+    g.scale_xy(b.h / 32.0, b.h / 32.0)
+    badge(g, th, t, hover, reduced)
+    if t < 1.0 && !reduced {
+        let enter = ease(t, 0.065, 0.155) + 0.15 * spring(t, 0.155, 0.13)
+        match v {
+            2 => sneeze(g, th, t, enter)
+            3 => snack(g, th, t, enter)
+            4 => peek(g, th, t, enter)
+            5 => firefly(g, th, t, enter)
+            6 => crush(g, th, t, enter)
+            7 => alarm(g, th, t, enter)
+            8 => fishing(g, th, t, enter)
+            9 => magic(g, th, t, enter)
+            _ => pounce(g, th, t, enter)
+        }
+    }
+    g.restore()
+}
+
+// Stalk the errant star, leap onto it and somersault home with the prize.
+priv fn pounce(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let crouch = beat(t, 0.22, 0.36, 0.43)
+    let leap = ease(t, 0.36, 0.53)
+    let roll = ease(t, 0.58, 0.81)
+    let catch = ease(t, 0.5, 0.55)
+    let x = 44.0 * (leap - roll) - 3.5 * crouch
+    let y = 5.5 * enter - 11.0 * sin(PI * leap) - 9.0 * sin(PI * roll) - 5.5 * roll
+    let star_x = 65.0 - 17.0 * ease(t, 0.14, 0.48) - 48.0 * roll
+    let star_y = 11.5 - 13.0 * sin(PI * ease(t, 0.15, 0.44)) - 11.5 * roll
+    let gold = ink(0xffda75, 1.0)
+    let k = enter * (1.0 - ease(t, 0.70, 0.81))
+    let squash = 0.38 * crouch - 0.15 * sin(PI * leap) + 0.5 * spring(t, 0.53, 0.14)
+    let mood = if t < 0.34 { Mood.Curious } else if t < 0.52 { Mood.Amazed } else { Mood.Glad }
+    buddy(g, th, 1, x, y, k, squash, 0.24 * sin(PI * leap) - 2.0 * PI * roll, 1.0 - catch, mood)
+    let star = ease(t, 0.12, 0.22) * (1.0 - ease(t, 0.68, 0.81))
+    sparkle(g, star_x, star_y, star * 7.1, gold)
+    if t > 0.41 && t < 0.67 {
+        let reach = beat(t, 0.41, 0.51, 0.67)
+        for i in 0..2u64 {
+            let side = if i == 0 { -1.0 } else { 1.0 }
+            paw(g, th, x + side * (10.0 - 4.0 * reach) + 4.0 * reach, y + 7.0)
+        }
+    }
+    burst(g, 47.0, 6.0, ease(t, 0.51, 0.71), gold)
+    burst(g, 0.0, 0.0, ease(t, 0.78, 1.0), ink(th.on_txt, 1.0))
+}
+
+// A tickle, two little false starts, then a sneeze that fires an arrow.
+priv fn sneeze(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let breath = 0.42 * beat(t, 0.15, 0.25, 0.31) + beat(t, 0.28, 0.43, 0.49)
+    let blast = ease(t, 0.44, 0.55)
+    let back = ease(t, 0.60, 0.81)
+    let x = 38.0 * ease(t, 0.12, 0.31) + 8.0 * breath + 12.0 * blast
+    let y = 4.0 - 7.0 * breath + 5.0 * spring(t, 0.47, 0.19)
+    let mood = if t < 0.42 { Mood.Amazed } else if t < 0.61 { Mood.Squeeze } else { Mood.Curious }
+    let k = enter * (1.0 - ease(t, 0.76, 0.94))
+    buddy(g, th, 2, x, y + 16.0 * ease(t, 0.76, 0.94), k, -0.21 * breath + 0.5 * spring(t, 0.47, 0.19), 0.33 * breath - 0.46 * beat(t, 0.43, 0.49, 0.62), -1.0, mood)
+    for i in 0..3u64 {
+        let h = i.to_f64() - 1.0
+        let speed = ease(t, 0.46, 0.66)
+        g.line(32.0 - 28.0 * speed, 2.0 + 11.0 * h * speed, 33.0 - 15.0 * speed, 2.0 + 8.0 * h * speed, 1.7, ink(th.on_txt, sin(PI * speed)))
+    }
+    let fly = ease(t, 0.46, 0.64)
+    g.save()
+    g.translate(36.0 * (1.0 - fly), 1.0 - 9.0 * sin(PI * fly) - 5.0 * back)
+    g.rotate(1.57 * (1.0 - back))
+    arrow(g, 0.0, 0.0, 1.35 * blast * (1.0 - ease(t, 0.74, 0.81)), ink(th.accent, 1.0))
+    g.restore()
+    burst(g, 0.0, 0.0, ease(t, 0.64, 0.92), ink(th.on_txt, 1.0))
+}
+
+// Count off three bites, each one bigger. The full belly flips into the badge.
+priv fn snack(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let chew = 0.0
+    let fed = 0.0
+    for i in 0..3u64 {
+        let start = 0.12 + i.to_f64() * 0.15
+        let fly = ease(t, start, start + 0.17)
+        let bite = start + 0.17
+        let a = ease(t, start, start + 0.045) * (1.0 - ease(t, bite - 0.015, bite + 0.01))
+        let x = 10.0 + 56.0 * (1.0 - fly)
+        let y = 4.0 + 4.5 * sin(2.0 * PI * fly)
+        if i == 2 { arrow(g, x, y, a, ink(0xffda75, 1.0)) }
+        else { g.circle(x, y, (2.5 + i.to_f64()) * a, ink(th.on_txt, 1.0)) }
+        chew += spring(t, bite, 0.14)
+        fed += ease(t, bite, bite + 0.06)
+    }
+    let flip = ease(t, 0.65, 0.78)
+    let bite_open = sin(PI * ease(t, 0.20, 0.65) * 3.0)
+    g.save()
+    g.scale_xy((1.0 - flip).max(0.001), 1.0 - 0.58 * flip)
+    let mood = if chew > 0.12 { Mood.Squeeze } else if t > 0.60 { Mood.Glad } else { Mood.Amazed }
+    if flip < 0.985 {
+        buddy(g, th, 3, 3.0 + 2.0 * bite_open, 1.0, enter * (0.90 + 0.115 * fed), 0.43 * chew, 0.08 * bite_open, 0.85, mood)
+    }
+    g.restore()
+    burst(g, 0.0, 0.0, ease(t, 0.73, 0.99), ink(0xffda75, 1.0))
+}
+
+// Use the bezel above Esc as a ledge. The hands stay in view when the
+// character ducks under it to fetch the update.
+priv fn peek(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let dip = ease(t, 0.15, 0.25)
+    let peep = ease(t, 0.27, 0.41)
+    let hide = ease(t, 0.49, 0.58)
+    let push = ease(t, 0.58, 0.70)
+    let sink = ease(t, 0.73, 0.91)
+    let x = 5.0 * (dip - hide)
+    let y = 30.0 * dip - 20.0 * peep + 24.0 * hide - 19.0 * push + 21.0 * sink
+    g.clip_round_rect(-22.0, -22.0, 96.0, 44.0, 0.0)
+    let mood = if t > 0.57 { Mood.Squeeze } else { Mood.Curious }
+    let gaze = sin(2.0 * PI * ease(t, 0.28, 0.52))
+    buddy(g, th, 4, x, y, enter, 0.12 * spring(t, 0.41, 0.1), -0.09 * gaze, gaze, mood)
+    let lift = ease(t, 0.55, 0.69)
+    let ay = 35.0 - 43.0 * lift + 8.0 * ease(t, 0.69, 0.81)
+    arrow(g, 0.0, ay, 1.26 * (1.0 - ease(t, 0.74, 0.81)), ink(th.accent, 1.0))
+    if t > 0.17 && t < 0.82 {
+        let hands = ease(t, 0.17, 0.24) - ease(t, 0.71, 0.82)
+        let py = 26.0 - 7.5 * hands - 18.0 * lift * hands
+        paw(g, th, x - 9.0, py)
+        paw(g, th, x + 9.0, py)
+    }
+    g.reset_clip()
+}
+
+// A winged light leads the gaze, lands on the forehead and lifts the body.
+priv fn firefly(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let flight = ease(t, 0.11, 0.61)
+    let out = sin(PI * flight)
+    let x = 57.0 * out
+    let y = -14.0 * flight + 9.0 * sin(4.0 * PI * flight)
+    let k = ease(t, 0.10, 0.18) * (1.0 - ease(t, 0.68, 0.8))
+    let light = 0xffe980u32
+    let lifted = ease(t, 0.61, 0.75)
+    let size = enter * (1.0 - ease(t, 0.67, 0.78))
+    let by = 3.0 + 3.2 * sin(2.0 * PI * flight) - 11.0 * lifted
+    let mood = if t < 0.58 { Mood.Curious } else { Mood.Dazzled }
+    buddy(g, th, 5, 6.0 * out, by, size, 0.28 * spring(t, 0.60, 0.16), -0.17 * out, out, mood)
+    if k > 0.0 {
+        for i in 1..7u64 {
+            let u = (flight - i.to_f64() * 0.022).max(0.0)
+            g.circle(57.0 * sin(PI * u), -14.0 * u + 9.0 * sin(4.0 * PI * u), k * (1.6 - 0.17 * i.to_f64()), ink(light, 0.7))
+        }
+        let fy = y + 6.0 * ease(t, 0.50, 0.60) - 5.0 * lifted + 12.0 * ease(t, 0.69, 0.81)
+        g.radial_glow(x, fy, 1.4, 13.0 * k, ink(light, 0.74), ink(light, 0.18), 0.44, 0)
+        for i in 0..2u64 {
+            let side = if i == 0 { -1.0 } else { 1.0 }
+            let wing = 3.5 + 2.7 * sin(116.0 * t)
+            g.line(x, fy, x + side * wing * k, fy - 3.3 * k, 3.3 * k, ink(th.on_txt, 0.94))
+        }
+        g.circle(x, fy, 3.2 * k, ink(light, 1.0))
+        g.circle(x - 0.6, fy - 0.9, 1.35 * k, ink(0xffffff, 1.0))
+    }
+    burst(g, 0.0, -4.0, ease(t, 0.64, 0.89), ink(light, 1.0))
+}
+
+// Run out to meet the arrow. Hold it tight, then let it slide into its slot.
+priv fn crush(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let meet = ease(t, 0.23, 0.52)
+    let slide = ease(t, 0.60, 0.81)
+    let hug = beat(t, 0.45, 0.56, 0.71)
+    let ax = 60.0 - 27.0 * meet - 33.0 * slide
+    let x = 21.0 * meet + 10.0 * slide
+    let y = 4.0 - 4.3 * sin(3.0 * PI * meet) + 5.0 * spring(t, 0.52, 0.14)
+    let pink = ink(0xff668f, 1.0)
+    let mood = if t < 0.22 { Mood.Curious } else if t < 0.53 { Mood.Love } else { Mood.Glad }
+    let exit = ease(t, 0.76, 0.92)
+    buddy(g, th, 6, x, y + 15.0 * exit, enter * (1.0 - exit), 0.12 * hug, 0.23 * hug, 0.85 - 1.85 * slide, mood)
+    let a = ease(t, 0.12, 0.23) * (1.0 - ease(t, 0.74, 0.81))
+    arrow(g, ax, 1.0, 1.34 * a, ink(0xffffff, 1.0))
+    if hug > 0.01 {
+        g.line(x + 3.0, y + 4.0, x + 3.0 + 12.0 * hug, y + 3.0, 4.5, ink(th.accent, 1.0))
+        paw(g, th, x + 3.0 + 12.0 * hug, y + 3.0)
+    }
+    for i in 0..3u64 {
+        let u = ease(t, 0.38 + i.to_f64() * 0.068, 0.74 + i.to_f64() * 0.08)
+        heart(g, 23.0 + 14.0 * (i.to_f64() - 1.0) * u, -5.0 - 12.0 * u, 4.8 * sin(PI * u), pink)
+    }
+}
+
+priv fn alarm(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let startle = ease(t, 0.47, 0.53)
+    let hop = ease(t, 0.42, 0.64)
+    let hop_y = sin(PI * hop)
+    let run = ease(t, 0.66, 0.82)
+    let x = 10.0 * startle + 23.0 * hop
+    let y = 7.5 * enter - 12.5 * hop_y
+    let mood = if t < 0.44 { Mood.Asleep } else if t < 0.68 { Mood.Amazed } else { Mood.Glad }
+    let k = enter * (1.0 - ease(t, 0.73, 0.91))
+    buddy(g, th, 7, x, y, k, 0.22 * (1.0 - startle) + 0.1 * sin(t * 32.0) - 0.18 * hop_y, -0.24 + 0.4 * hop, -0.9 * hop, mood)
+    for i in 0..3u64 {
+        let u = ease(t, 0.10 + i.to_f64() * 0.08, 0.37 + i.to_f64() * 0.055)
+        if sin(PI * u) < 0.003 { continue }
+        let zx = 12.0 + 20.0 * u
+        let zy = 4.0 - 18.0 * u
+        let r = 2.0 + 2.3 * u
+        let z: [f64; 8] = [zx - r, zy - r, zx + r, zy - r, zx - r, zy + r, zx + r, zy + r]
+        g.polyline(z, 1.6, ink(th.on_txt, sin(PI * u)), 0, false)
+    }
+    // The startled punctuation folds down into the arrowhead.
+    let a = startle * (1.0 - ease(t, 0.74, 0.81))
+    let col = ink(0xffd46c, a)
+    let py = -9.0 + 10.0 * run
+    g.line(0.0, py - 7.0, 0.0, py + 3.0 * run, 2.8, col)
+    g.circle(0.0, py + 4.8 - 1.8 * run, 1.65, col)
+    for i in 0..2u64 {
+        let side = if i == 0 { -1.0 } else { 1.0 }
+        g.line(0.0, py + 3.0 * run, side * 5.0 * run, py - 1.4 * run, 2.5, col)
+    }
+    burst(g, 12.0, 0.0, ease(t, 0.43, 0.61), ink(th.on_txt, 1.0))
+}
+
+// Cast the line across the bezel. A tug bends the rod before the catch
+// clears the water and swings over the fisher's head into the tray.
+priv fn fishing(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let cast = ease(t, 0.14, 0.32)
+    let tug = beat(t, 0.40, 0.53, 0.63)
+    let reel = ease(t, 0.55, 0.73)
+    let land = ease(t, 0.69, 0.81)
+    let dive = ease(t, 0.72, 0.93)
+    let x = 14.0 * cast + 5.0 * tug + 15.0 * reel
+    let y = 6.0 * enter + 2.5 * tug + 18.0 * dive
+    let mood = if t < 0.44 { Mood.Curious } else if t < 0.63 { Mood.Squeeze } else { Mood.Glad }
+    let sea = cast * (1.0 - ease(t, 0.63, 0.82))
+    for i in 0..3u64 {
+        let wx = 42.0 + 11.5 * i.to_f64()
+        let wy = 13.0 + 1.6 * sin(t * 37.0 + i.to_f64() * 2.0)
+        g.line(wx, wy, wx + 8.5, wy, 2.2, ink(th.accent, sea))
+    }
+    let k = enter * (1.0 - dive)
+    buddy(g, th, 8, x, y, k, 0.2 * tug, 0.22 * tug - 0.26 * sin(PI * reel), 1.0 - 2.0 * reel, mood)
+    let fish_x = 59.0 * (1.0 - reel)
+    let fish_y = 12.0 - 11.0 * reel - 19.0 * sin(PI * reel) + 3.0 * tug
+    let grip = x + 10.0 - 18.0 * reel
+    let tip = grip + 22.0 * cast + 3.0 * tug - 43.0 * reel
+    let tip_y = -11.0 + 9.0 * tug + 13.0 * dive
+    let visible = ease(t, 0.13, 0.22) * (1.0 - ease(t, 0.64, 0.76))
+    if visible > 0.0 {
+        let pts: [f64; 8] = [grip, y + 5.0, grip + 4.0 - 11.0 * reel, y - 6.0, (grip + tip) * 0.5, tip_y - 5.0 * tug, tip, tip_y]
+        g.polyline(pts, 1.9, ink(0xffcf81, visible), 0, false)
+        let fx = tip + (fish_x - tip) * cast
+        let fy = tip_y + (fish_y - tip_y) * cast
+        g.line(tip, tip_y, fx, fy, 1.1, ink(th.on_txt, visible))
+        g.circle(fx, fy, 2.4, ink(0xff786b, visible))
+        paw(g, th, grip, y + 4.0)
+    }
+    let catch_k = ease(t, 0.55, 0.61) * (1.0 - land)
+    g.save()
+    g.translate(fish_x, fish_y)
+    g.rotate(1.1 * sin(PI * reel))
+    arrow(g, 0.0, 0.0, 1.17 * catch_k, ink(th.accent, 1.0))
+    g.restore()
+    burst(g, 58.0, 9.0, ease(t, 0.55, 0.71), ink(th.on_txt, 1.0))
+}
+
+// The wand pulls the six original dots into a spinning constellation.
+priv fn magic(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs { osk.platform.Native } {
+    let walk = ease(t, 0.13, 0.34)
+    let flick = beat(t, 0.34, 0.44, 0.63)
+    let spell = ease(t, 0.31, 0.77)
+    let vanish = ease(t, 0.67, 0.83)
+    let x = 44.0 * walk + 3.0 * flick
+    let y = 4.0 * enter + 2.0 * sin(t * 23.0)
+    let mood = if t < 0.4 { Mood.Curious } else { Mood.Dazzled }
+    let k = enter * (1.0 - vanish)
+    buddy(g, th, 9, x, y, k, 0.27 * spring(t, 0.61, 0.12), 0.23 * flick, -walk, mood)
+    let tip = x - 15.0 - 8.0 * flick
+    let tip_y = y - 13.0 + 9.0 * flick
+    let gold = ink(0xffd779, 1.0)
+    if k > 0.35 && walk > 0.2 {
+        g.line(x - 9.0, y + 5.0, tip, tip_y, 2.2, ink(th.on_txt, k * walk))
+        paw(g, th, x - 10.0, y + 3.0)
+        sparkle(g, tip, tip_y, (4.2 + 2.5 * flick) * k * walk, gold)
+    }
+    let radius = 17.0 * sin(PI * spell)
+    for i in 0..6u64 {
+        let a = PI * (i.to_f64() / 3.0 + 2.4 * spell)
+        let x0 = tip * (1.0 - ease(t, 0.31, 0.5))
+        let y0 = tip_y * (1.0 - ease(t, 0.31, 0.5))
+        let c = if i % 2 == 0 { th.accent } else { 0xffd779u32 }
+        g.arc(x0, y0, radius, a - 0.72, a, 1.4, ink(c, 0.64 * sin(PI * spell)))
+        sparkle(g, x0 + radius * cos(a), y0 + radius * sin(a), 3.4 * sin(PI * spell), ink(c, 1.0))
+    }
+    burst(g, 0.0, 0.0, ease(t, 0.69, 0.98), gold)
+    burst(g, 43.0, 0.0, vanish, ink(th.on_txt, 1.0))
+}

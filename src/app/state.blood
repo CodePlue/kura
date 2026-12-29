@@ -1713,7 +1713,8 @@ pub fn OskState.on_motion(mut me: OskState, px: f64, py: f64, now: u64) needs { 
         else if !me.menu_open && geom.resize_handle.contains(px, py) { 4 }
         else if me.shows_update() && geom.update_btn.contains(px, py) { 5 }
         else { 0 }
-    if next_chrome != me.hover_chrome {
+    let follow_pointer = next_chrome == 5 && !me.reduced_motion && !me.update_downloading
+    if next_chrome != me.hover_chrome || follow_pointer {
         me.hover_chrome = next_chrome
         me.redraw_needed = true
     }
@@ -2755,11 +2756,17 @@ test "grip reveal preserves drag until ready and settles without a timer" {
         st.on_button(BTN_LEFT, true, x, y, 200)
         assert st.drag_mode == DRAG_MOVE && st.take_update_cmd() == 0
         st.on_button(BTN_LEFT, false, x, y, 210)
-        let _ = st.poll_timers(700)
-        assert st.update_t == 1.0 && st.next_deadline_ms(700) is .None
-        st.on_button(BTN_LEFT, true, x, y, 710)
+        let end = 100 + st.preview.update_duration()
+        let _ = st.poll_timers(end)
+        assert st.update_t == 1.0 && st.next_deadline_ms(end) is .None
+        st.on_motion(x, y, end + 1)
+        assert st.hover_chrome == 5
+        st.redraw_needed = false
+        st.on_motion(x + 1.0, y, end + 2)
+        assert st.redraw_needed && st.take_update_cmd() == 0
+        st.on_button(BTN_LEFT, true, x, y, end + 10)
         assert st.update_downloading && st.take_update_cmd() == 1
-        st.on_button(BTN_LEFT, true, x, y, 720)
+        st.on_button(BTN_LEFT, true, x, y, end + 20)
         assert st.take_update_cmd() == 0
     }
 }
@@ -2775,28 +2782,29 @@ test "grip previews replay without installing and respect reduced motion" {
         st.on_first_frame(0)
         let _ = st.poll_timers(osk.motion.OPEN_MS)
         assert st.update_t == 0.0 && st.has_active_animations()
-        let _ = st.poll_timers(1000)
+        let _ = st.poll_timers(osk.motion.OPEN_MS + 150 + st.preview.update_duration())
         assert st.update_t == 1.0 && !st.has_active_animations()
         st.preview.enable(0)
         assert !st.shows_update()
         let b = st.geometry().update_btn
         for i in 1..10u64 {
-            let now = i * 2000
+            let now = i * 3000
             st.press_key(i, now)
             st.release_key(false, now + 10)
             assert st.preview.variant == i && st.shows_update()
             let _ = st.poll_timers(now + 300)
             assert st.update_t > 0.0 && st.update_t < 1.0
-            let _ = st.poll_timers(now + 800)
+            let end = now + 150 + st.preview.update_duration()
+            let _ = st.poll_timers(end)
             assert st.update_t == 1.0 && st.update_start_ms.is_none()
-            st.on_button(BTN_LEFT, true, b.x + 4.0, b.y + 4.0, now + 900)
+            st.on_button(BTN_LEFT, true, b.x + 4.0, b.y + 4.0, end + 50)
             assert st.update_t == 0.0 && st.take_update_cmd() == 0
         }
-        st.press_key(10, 20000)
-        st.release_key(false, 20010)
+        st.press_key(10, 30000)
+        st.release_key(false, 30010)
         assert st.preview.variant == 0 && !st.shows_update() && st.update_start_ms.is_none()
         st.reduced_motion = true
-        st.press_key(1, 21000)
+        st.press_key(1, 31000)
         assert st.shows_update() && st.update_t == 1.0 && st.update_start_ms.is_none()
     }
 }

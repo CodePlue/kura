@@ -54,15 +54,15 @@ pub fn PreviewState.cache_key(me: PreviewState) -> u64 {
 
 pub fn variant_label(variant: u64) -> str {
     match variant {
-        1 => "1 · Fold"
-        2 => "2 · Cascade"
-        3 => "3 · Catch"
-        4 => "4 · Orbit"
-        5 => "5 · Pinch"
-        6 => "6 · Ripple"
-        7 => "7 · Sweep"
-        8 => "8 · Lift"
-        9 => "9 · Glide"
+        1 => "1 · Pounce"
+        2 => "2 · Achoo!"
+        3 => "3 · Midnight snack"
+        4 => "4 · Peekaboo"
+        5 => "5 · Firefly"
+        6 => "6 · Crush"
+        7 => "7 · Five more minutes"
+        8 => "8 · Gone fishing"
+        9 => "9 · Abracadabra"
         _ => "0 · Grip"
     }
 }
@@ -73,130 +73,16 @@ pub fn PreviewState.update_variant(me: PreviewState) -> u64 {
 
 pub fn PreviewState.update_duration(me: PreviewState) -> u64 {
     match me.update_variant() {
-        2 => 460
-        3 => 480
-        4 => 500
-        5 => 420
-        6 => 480
-        7 => 440
-        8 => 460
-        9 => 300
-        _ => 380
+        2 => 1550
+        3 => 1750
+        4 => 1860
+        5 => 1850
+        6 => 1600
+        7 => 2030
+        8 => 2150
+        9 => 1940
+        _ => 1680
     }
-}
-
-// Smoothly enter a phase of the reveal, with zero velocity at either end.
-priv fn phase(t: f64, start: f64, end: f64) -> f64 {
-    let u = ((t - start) / (end - start)).clamp(0.0, 1.0)
-    u * u * (3.0 - 2.0 * u)
-}
-
-priv fn dot_progress(v: u64, t: f64, row: u64, side: f64) -> f64 {
-    let r = row.to_f64()
-    match v {
-        1 => phase(t, r * 0.08, 0.74 + r * 0.08)
-        2 => phase(t, r * 0.21, 0.52 + r * 0.21)
-        3 => if row == 2 { phase(t, 0.0, 0.48) } else { phase(t, 0.25, 0.81) }
-        5 => phase(t, 0.34, 0.92)
-        6 => phase(t, 0.15, 0.83)
-        7 => phase(t, 0.16 + side * 0.16, 0.80 + side * 0.16)
-        8 => phase(t, 0.12, 0.75)
-        _ => phase(t, 0.0, 1.0)
-    }
-}
-
-// Each dot grows into one stroke. The top pair meet to form the shaft,
-// the middle pair hinge into the arrowhead and the last pair open the tray.
-pub fn draw_update_mark(
-    g: osk.gfx.Canvas, b: osk.geometry.Rect, s: f64, theme: osk.theme.Theme,
-    v: u64, t: f64, hover: f64, reduced: bool,
-) needs { osk.platform.Native } {
-    let cx = b.x + b.w * 0.5
-    let cy = b.y + b.h * 0.5
-    let size = b.h * 0.54
-    let radius = b.h * 0.5
-    let gap = (s * 0.095).max(3.8)
-    let dot = (s * 0.028).max(1.1)
-    let sw = (size * 0.13).clamp(1.25, 2.0)
-    let accent = osk.theme.mix_rgb(theme.accent, 0xffffff, 0.25 * hover)
-    let ring = match v {
-        3 => phase(t, 0.04, 0.64)
-        4 | 7 => phase(t, 0.02, 0.98)
-        5 => phase(t, 0.32, 1.0)
-        9 => phase(t, 0.24, 1.0)
-        _ => phase(t, 0.12, 1.0)
-    }
-    if ring > 0.0 {
-        let bg = osk.theme.mix_rgb(theme.on_bg, theme.accent, 0.28 * hover)
-        let bd = osk.theme.mix_rgb(theme.accent, 0xffffff, 0.22 * hover)
-        let scale = match v {
-            5 | 6 => 0.38 + 0.62 * ring
-            4 | 7 | 9 => 1.0
-            _ => 0.77 + 0.23 * ring
-        }
-        let r = radius * scale
-        if !reduced {
-            let glow = osk.platform.rgba(theme.accent, ring * (0.22 + 0.14 * hover))
-            g.radial_glow(cx, cy, r * 0.6, r * 1.45, glow, osk.platform.rgba(theme.accent, 0.0), 0.55, 0)
-        }
-        g.circle(cx, cy, r, osk.platform.rgba(bg, ring))
-        let pi = 3.141592653589793
-        let sweep = if v == 4 || v == 7 { ring } else { 1.0 }
-        let start = if v == 7 && sweep < 1.0 { pi * (1.0 - sweep) } else { -pi * 0.5 }
-        g.arc(cx, cy, r - 0.55, start, start + 2.0 * pi * sweep, 1.1, osk.platform.rgba(bd, (ring * 1.3).min(1.0)))
-    }
-
-    g.save()
-    g.translate(cx, cy)
-    if v == 4 { g.rotate(0.84 * (phase(t, 0.0, 0.38) - phase(t, 0.38, 1.0))) }
-    if v == 8 {
-        let lift = -0.22 * phase(t, 0.0, 0.32) + 0.27 * phase(t, 0.32, 0.74) - 0.05 * phase(t, 0.74, 1.0)
-        g.translate(0.0, size * lift)
-    }
-    for row in 0..3u64 {
-        for col in 0..2u64 {
-            let side = if col == 0 { -1.0 } else { 1.0 }
-            let p = dot_progress(v, t, row, side)
-            let spread = match v {
-                5 => 1.0 - phase(t, 0.0, 0.36)
-                6 => 1.0 + 0.85 * phase(t, 0.0, 0.38)
-                _ => 1.0
-            }
-            let x0 = side * gap * 0.5 * spread
-            let y0 = (row.to_f64() - 1.0) * gap * spread
-            let bend = 4.0 * p * (1.0 - p)
-            let dy = match v {
-                2 => 0.12 * bend
-                3 => if row == 2 { 0.0 } else { -0.21 * bend + 0.045 * (phase(t, 0.6, 0.81) - phase(t, 0.81, 1.0)) }
-                _ => 0.0
-            }
-            // Bring the shaft halves together before they lengthen.
-            let x = x0 * (1.0 - (if row == 0 { phase(p, 0.0, 0.48) } else { p }))
-            let y = y0 * (1.0 - p) + size * dy
-            let ink = osk.theme.mix_rgb(theme.mod_txt, accent, p)
-            let color = osk.platform.rgba(ink, 0.42 + 0.58 * p)
-            let width = 2.0 * dot * (1.0 - p) + sw * p
-            let d = size * p
-            if row == 0 {
-                let half = size * 0.29 * phase(p, 0.26, 1.0)
-                let center = y - d * 0.13
-                if half < 0.05 {
-                    g.circle(x, center, width * 0.5, color)
-                } else {
-                    g.line(x, center, x, center + side * half, width, color)
-                }
-            } else if d < 0.05 {
-                g.circle(x, y, width * 0.5, color)
-            } else if row == 1 {
-                g.line(x + side * d * 0.28, y - d * 0.08, x, y + d * 0.20, width, color)
-            } else {
-                let edge = x + side * d * 0.38
-                let tray: [f64; 6] = [edge, y + d * 0.22, edge, y + d * 0.40, x, y + d * 0.40]
-                g.polyline(tray, width, color, 0, false)
-            }
-        }
-    }
-    g.restore()
 }
 
 // Intercepts OSK number keys 0-9 while preview mode is active, returning the toast label.

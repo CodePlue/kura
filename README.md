@@ -134,7 +134,7 @@ kura --theme Abyss --menu           # Preview theme and Control Center
 kura --opening railgun --summon 240 # Preview opening animation
 kura --voice-preview 1500           # Preview voice dictation pill
 kura --render ready.png --update-preview 0.2.0  # Show the settled download button
-kura --render frame.png --preview 8 --update-ms 940  # Sample Gone fishing
+kura --render frame.png --preview 1 --update-ms 640  # Glep with his tablet
 kura --backend auto|vk|uinput|win32|noop
 ```
 
@@ -144,7 +144,7 @@ kura --backend auto|vk|uinput|win32|noop
 
 Run `./kura --new-instance --preview 1` to try the transition without checking for or installing updates. Tap **1–9** on the on-screen keyboard to switch or replay a variation. Tap the download icon to replay it, or **0** to restore the drag grip. Reduced motion skips straight to the button.
 
-In a normal session, a new release turns the grip into the download button using **1 · Pounce**. Hover over the button to see the character peek over the number row. Move toward the right edge for a wink. The rest of the empty top bar still moves the keyboard.
+In a normal session, a new release turns the grip into the download button using **9 · Abracadabra**. Hover over the button to see Glep peek over the number row. Move toward the right edge for a wink. The rest of the empty top bar still moves the keyboard.
 
 ## Building from Source
 

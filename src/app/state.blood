@@ -1057,13 +1057,12 @@ pub fn OskState.on_dict_blocked(mut me: OskState, now: u64) {
     me.show_toast("Dictation blocked in this field", now)
 }
 
-pub fn OskState.on_dict_delegated(mut me: OskState, now: u64) {
+pub fn OskState.on_dict_delegated(mut me: OskState) {
     me.dict_state = .Idle
     me.voice_pill_visible = false
     me.voice_pill_fade_ms = 0
     me.voice_pill_portal = 0.0
     me.voice_pill_closing = false
-    me.show_toast("Voice toggled via kura-voice", now)
 }
 
 pub fn OskState.on_dict_started(mut me: OskState, ok: bool, now: u64) needs { osk.platform.Native, std.Unsafe } {
@@ -3132,9 +3131,9 @@ test "release_all_held clears active modifiers and on_dict_delegated resets stat
 
         st.on_mic(1100)
         assert st.voice_pill_visible && !(st.dict_state is .Idle)
-        st.on_dict_delegated(1110)
+        st.on_dict_delegated()
         assert (st.dict_state is .Idle) && !st.voice_pill_visible
-        assert st.toast_msg == .Some("Voice toggled via kura-voice")
+        assert st.toast_msg is .None
     }
 }
 

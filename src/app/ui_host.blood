@@ -518,7 +518,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
             let dcmd = state.take_dict_cmd()
             if dcmd == 1 {
                 if osk.voice.try_toggle_running_daemon() {
-                    state.on_dict_delegated(now)
+                    state.on_dict_delegated()
                 } else {
                     if std.os.target() is .Linux && ime.unavailable && !state.ime_active {
                         ime.destroy()
@@ -551,7 +551,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                             draft: osk.voice_text.load(profile),
                             streaming: state.stream_dictation && env_stream_ok,
                             remove_fillers: state.remove_fillers && env_fillers_ok,
-                            live_preview: preview,
+                            live_preview: true,
                         })
                     }
                 }

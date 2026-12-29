@@ -704,6 +704,8 @@ pub struct WinHost {
     pub click_through: bool
     pub anchored_bottom: bool
     pub margin_bottom: i32
+    pub anchored_top: bool
+    pub margin_top: i32
     pub frame_pending: bool
     pub shown: bool
 }
@@ -830,6 +832,8 @@ priv fn init_window(
     click_through: bool,
     anchored_bottom: bool,
     margin_bottom: i32,
+    anchored_top: bool,
+    margin_top: i32,
 ) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
     if !(std.os.target() is .Windows) { return .None }
     if !ensure_win_class() { return .None }
@@ -870,6 +874,12 @@ priv fn init_window(
         let phys_mb = (margin_bottom.to_f64() * scale).round().to_i32()
         x = work.left + ((work.right - work.left) - phys_w) / 2
         y = work.bottom - phys_h - phys_mb
+    } else if anchored_top {
+        let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
+        let phys_mt = (margin_top.to_f64() * scale).round().to_i32()
+        x = work.left + ((work.right - work.left) - phys_w) / 2
+        y = work.top + phys_mt
     } else {
         let raw_x = (px.to_f64() * scale).round().to_i32()
         let raw_y = (py.to_f64() * scale).round().to_i32()
@@ -901,17 +911,23 @@ priv fn init_window(
         click_through,
         anchored_bottom,
         margin_bottom,
+        anchored_top,
+        margin_top,
         frame_pending: false,
         shown: false,
     })
 }
 
 pub fn WinHost.init(w: i32, h: i32, px: i32, py: i32, on_top: bool) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
-    init_window(w, h, px, py, on_top, false, false, 0)
+    init_window(w, h, px, py, on_top, false, false, 0, false, 0)
 }
 
 pub fn WinHost.init_anchored(w: i32, h: i32, margin_bottom: i32, click_through: bool) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
-    init_window(w, h, 0, 0, true, click_through, true, margin_bottom)
+    init_window(w, h, 0, 0, true, click_through, true, margin_bottom, false, 0)
+}
+
+pub fn WinHost.init_anchored_top(w: i32, h: i32, margin_top: i32, click_through: bool) -> Option<WinHost> needs { osk.platform.Native, std.Unsafe } {
+    init_window(w, h, 0, 0, true, click_through, false, 0, true, margin_top)
 }
 
 pub fn WinHost.take_dpi_dirty(mut me: WinHost) -> bool needs { std.Unsafe } {
@@ -1077,6 +1093,12 @@ pub fn WinHost.set_geometry(mut me: WinHost, px: i32, py: i32, w: i32, h: i32) n
         let phys_mb = (me.margin_bottom.to_f64() * scale).round().to_i32()
         me.pos_x = work.left + ((work.right - work.left) - phys_w) / 2
         me.pos_y = work.bottom - phys_h - phys_mb
+    } else if me.anchored_top {
+        let work = osk.platform.WinRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+        let _ = osk.platform.Native.win_system_parameters_info_w(SPI_GETWORKAREA, 0, mut work, 0)
+        let phys_mt = (me.margin_top.to_f64() * scale).round().to_i32()
+        me.pos_x = work.left + ((work.right - work.left) - phys_w) / 2
+        me.pos_y = work.top + phys_mt
     } else {
         let raw_x = (px.to_f64() * scale).round().to_i32()
         let raw_y = (py.to_f64() * scale).round().to_i32()

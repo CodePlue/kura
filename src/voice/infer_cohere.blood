@@ -1397,25 +1397,25 @@ pub fn CohereModel.transcribe_profiled(
 
 @derive(Copy)
 pub struct StreamConfig {
-    pub step_ms: u64            // Audio cadence between live inference ticks (default 270 ms)
-    pub min_audio_ms: u64       // Minimum active audio before first tick (default 300 ms)
-    pub soft_window_ms: u64     // Soft window target: seal on next clause pause (default 8500 ms)
-    pub max_window_ms: u64      // Hard max active window before force-sealing (default 14000 ms)
+    pub step_ms: u64            // Audio cadence between live inference ticks (default 300 ms)
+    pub min_audio_ms: u64       // Minimum active audio before first tick (default 360 ms)
+    pub soft_window_ms: u64     // Soft window target: seal on next clause pause (default 14000 ms)
+    pub max_window_ms: u64      // Hard max active window before force-sealing (default 24000 ms)
     pub pause_seal_ms: u64      // Trailing silence duration to seal a phrase (default 1150 ms)
     pub pause_min_audio_ms: u64 // Minimum audio before silence triggers seal (default 900 ms)
     pub keep_overlap_ms: u64    // Quiet tail kept across seal for acoustic continuity (default 60 ms)
     pub silence_rms: f32        // Trailing frame RMS threshold for silence pause detection
     pub revise: bool            // Re-decode the complete phrase without forced words
-    pub live_preview: bool      // Decode intermediate previews between seals (disable for compact pill)
+    pub live_preview: bool      // Decode intermediate previews between seals
     pub clean: bool             // `<|clean|>` vs `<|verbatim|>`
 }
 
 pub fn StreamConfig.default() -> StreamConfig {
     StreamConfig {
-        step_ms: 360,
-        min_audio_ms: 420,
-        soft_window_ms: 22000,
-        max_window_ms: 32000,
+        step_ms: 300,
+        min_audio_ms: 360,
+        soft_window_ms: 14000,
+        max_window_ms: 24000,
         pause_seal_ms: 1150,
         pause_min_audio_ms: 900,
         keep_overlap_ms: 60,
@@ -2162,12 +2162,12 @@ test "stream only schedules inference after sustained speech" {
     let st = CohereStream.new(StreamConfig.default())
     let quiet = [0.0f32; 480]
     let speech = [0.1f32; 480]
-    // First 420 ms window (14 chunks), then 360 ms ticks (12 chunks). A single spike in
-    // the second window should not light up the processing indicator.
-    for _ in 0..14u64 { assert st.prepare_tick(quiet) is .None }
+    // The first decode waits for the minimum window and cadence. A single spike
+    // in the second window should not light up the processing indicator.
+    for _ in 0..12u64 { assert st.prepare_tick(quiet) is .None }
     assert st.prepare_tick(speech) is .None
-    for _ in 0..11u64 { assert st.prepare_tick(quiet) is .None }
-    for _ in 0..11u64 { assert st.prepare_tick(speech) is .None }
+    for _ in 0..2u64 { assert st.prepare_tick(quiet) is .None }
+    for _ in 0..6u64 { assert st.prepare_tick(speech) is .None }
     if st.prepare_tick(speech) is .Some(tick) { assert !tick.cached }
     else { assert false }
 }

@@ -15,7 +15,9 @@ priv const PILL_PAD_X: i32 = 18
 priv const PILL_PAD_Y: i32 = 16
 pub const PILL_SURF_W: i32 = 280
 pub const PILL_SURF_H: i32 = 76
-pub const PILL_MARGIN_BOTTOM: i32 = 16
+pub const PILL_MARGIN_TOP: i32 = 16
+priv const VOICE_INPUT_RGB: u32 = 0xFF9B42
+priv const VOICE_OUTPUT_RGB: u32 = 0x65E6C4
 priv const REF_BODY_W: f64 = 166.0
 priv const REF_BODY_H: f64 = 30.0
 
@@ -1058,7 +1060,7 @@ priv fn emit_point(cx: f64, cy: f64, row: f64, u: f64, is_wisp: bool, half_span:
 // in a luminous theme-native palette with high launch velocity and tapered wakes.
 priv fn draw_runs(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: PillMotion,
     cool_col: u32, accent: u32, hot_core: u32, emit_col: u32, alpha: f64) needs { osk.platform.Native } {
-    let wisp_col = osk.theme.mix_rgb(cool_col, accent, 0.58)
+    let wisp_col = osk.theme.mix_rgb(cool_col, emit_col, 0.58)
 
     for i in 0..EMIT_COUNT {
         if !motion.emit_active[i] || motion.emit_delay[i] > 0.0 { continue }
@@ -1077,7 +1079,7 @@ priv fn draw_runs(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: P
         let tint = if is_wisp {
             wisp_col
         } else {
-            osk.theme.mix_rgb(hot_core, emit_col, (s_esc * 0.72 + 0.14).clamp(0.0, 1.0))
+            osk.theme.mix_rgb(emit_col, 0xFFFFFF, (s_esc * 0.45 + 0.10).clamp(0.0, 1.0))
         }
         let base_op = if is_wisp { 0.34 } else if row == 0.0 { 0.96 } else { 0.84 }
         let opacity = edge * base_op
@@ -1098,12 +1100,12 @@ priv fn draw_runs(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: P
                 let t2_w = 1.65 + 0.40 * speed_norm * s_esc
                 let t2_h = 1.15
                 g.round_rect(t2.0 - t2_w * 0.5, t2.1 - t2_h * 0.5, t2_w, t2_h, t2_h * 0.5,
-                    osk.platform.rgba(accent, opacity * 0.32 * alpha), 0, 0.0)
+                    osk.platform.rgba(emit_col, opacity * 0.32 * alpha), 0, 0.0)
             }
             if !is_wisp && speed_norm > 0.95 && u > trail_step * 3.0 {
                 let t3 = emit_point(cx, cy, row, u - trail_step * 3.0, is_wisp, half_span)
                 g.round_rect(t3.0 - 0.70, t3.1 - 0.45, 1.40, 0.90, 0.45,
-                    osk.platform.rgba(accent, opacity * 0.16 * alpha), 0, 0.0)
+                    osk.platform.rgba(emit_col, opacity * 0.16 * alpha), 0, 0.0)
             }
         }
 
@@ -1119,23 +1121,23 @@ priv fn draw_runs(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion: P
             let w1 = w + 1.4
             let h1 = h + 1.2
             g.round_rect(head.0 - w1 * 0.5, head.1 - h1 * 0.5, w1, h1, h1 * 0.5,
-                osk.platform.rgba(accent, opacity * 0.14 * alpha), 0, 0.0)
+                osk.platform.rgba(emit_col, opacity * 0.14 * alpha), 0, 0.0)
             let w2 = w + 3.0
             let h2 = h + 2.6
             g.round_rect(head.0 - w2 * 0.5, head.1 - h2 * 0.5, w2, h2, h2 * 0.5,
-                osk.platform.rgba(accent, opacity * 0.055 * alpha), 0, 0.0)
+                osk.platform.rgba(emit_col, opacity * 0.055 * alpha), 0, 0.0)
         }
         g.round_rect(head.0 - w * 0.5, head.1 - h * 0.5, w, h, rad,
             osk.platform.rgba(tint, opacity.clamp(0.0, 1.0) * alpha), 0, 0.0)
     }
 }
 
-priv fn draw_transcript(g: osk.gfx.Canvas, theme: osk.theme.Theme, confirmed: str, partial: str, alpha: f64, offset: f64) needs { osk.platform.Native } {
+priv fn draw_transcript(g: osk.gfx.Canvas, theme: osk.theme.Theme, confirmed: str, partial: str, alpha: f64, offset: f64, base_y: f64) needs { osk.platform.Native } {
     let bg = osk.theme.mix_rgb(theme.case_bg, 0x090D16, 0.60)
-    g.round_rect(4.0, 3.0 + offset, 392.0, 58.0, 18.0, osk.platform.rgba(bg, 0.96 * alpha), osk.platform.rgba(theme.accent, 0.32 * alpha), 1.0)
-    let y = if partial.is_empty() { 21.0 } else { 10.0 }
+    g.round_rect(4.0, 3.0 + base_y + offset, 392.0, 58.0, 18.0, osk.platform.rgba(bg, 0.96 * alpha), osk.platform.rgba(theme.accent, 0.32 * alpha), 1.0)
+    let y = base_y + if partial.is_empty() { 21.0 } else { 10.0 }
     g.text(18.0, y + offset, 364.0, 22.0, confirmed, 14.0, 600, osk.platform.rgba(0xFAFAFF, alpha), 0)
-    g.text(18.0, 32.0 + offset, 364.0, 21.0, partial, 14.0, 500, osk.platform.rgba(theme.accent, 0.9 * alpha), 0)
+    g.text(18.0, base_y + 32.0 + offset, 364.0, 21.0, partial, 14.0, 500, osk.platform.rgba(VOICE_OUTPUT_RGB, 0.9 * alpha), 0)
 }
 
 // Smooth Gaussian-like outer shadow / bloom for the standalone overlay capsule
@@ -1196,9 +1198,10 @@ priv fn draw_pill_scene(
     let words_peak = band(motion.words, now, 1.5)
     let failed = motion.failure >= 0
     let accent = if failed { theme.close } else { theme.accent }
+    let voice_col = if failed { theme.close } else { VOICE_INPUT_RGB }
     let cool_col = osk.theme.mix_rgb(theme.mod_txt, theme.key_txt, 0.38)
-    let hot_core = osk.theme.mix_rgb(accent, 0xFFFFFF, 0.62)
-    let emit_col = osk.theme.mix_rgb(accent, 0xFFF4DC, 0.34)
+    let hot_core = osk.theme.mix_rgb(voice_col, 0xFFFFFF, 0.62)
+    let emit_col = if failed { theme.close } else { VOICE_OUTPUT_RGB }
     let energy_glow = (motion.speech * 0.55 + motion.vortex_charge * 0.45 + out_peak * 0.55 + (if motion.processing { 0.28 } else { 0.0 })).clamp(0.0, 1.0)
 
     // Standalone overlay elevation: smooth feathered drop shadow + subtle reactive accent aura.
@@ -1250,24 +1253,24 @@ priv fn draw_pill_scene(
         let pulse = 0.5 + 0.5 * ((now % 1400).to_f64() / 1400.0 * TAU).sin()
         let lv = (motion.energy * 0.5 + motion.speech * 0.5 + (if motion.processing { 0.35 + 0.25 * pulse } else { 0.0 })).clamp(0.0, 1.0)
         let orb_r = 4.2 + 2.4 * lv
-        g.radial_glow(cx, cy, 0.0, orb_r * 2.2, osk.platform.rgba(accent, (0.28 + 0.30 * lv) * alpha),
-            osk.platform.rgba(accent, 0.0), 0.4, 0)
-        g.circle(cx, cy, orb_r, osk.platform.rgba(osk.theme.mix_rgb(accent, hot_core, 0.45 * lv), (0.72 + 0.24 * lv) * alpha))
+        g.radial_glow(cx, cy, 0.0, orb_r * 2.2, osk.platform.rgba(voice_col, (0.28 + 0.30 * lv) * alpha),
+            osk.platform.rgba(voice_col, 0.0), 0.4, 0)
+        g.circle(cx, cy, orb_r, osk.platform.rgba(osk.theme.mix_rgb(voice_col, hot_core, 0.45 * lv), (0.72 + 0.24 * lv) * alpha))
         let bar_w = (12.0 + 30.0 * lv).min(pw * 0.32)
         let bar_h = 2.2
         g.round_rect(cx - orb_r - 5.0 - bar_w, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5,
-            osk.platform.rgba(accent, (0.26 + 0.48 * lv) * alpha), 0, 0.0)
+            osk.platform.rgba(voice_col, (0.26 + 0.48 * lv) * alpha), 0, 0.0)
         g.round_rect(cx + orb_r + 5.0, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5,
             osk.platform.rgba(emit_col, (0.20 + 0.42 * lv + 0.35 * out_peak).min(0.92) * alpha), 0, 0.0)
     } else {
         let half_span = (full_w * 0.5 - 11.0).max(40.0)
         let stream_alpha = alpha * span_e
         if stream_alpha > 0.01 {
-            draw_grains(g, cx, cy, half_span, motion, cool_col, accent, hot_core, stream_alpha)
+            draw_grains(g, cx, cy, half_span, motion, cool_col, voice_col, hot_core, stream_alpha)
         }
-        draw_vortex(g, cx, cy, motion, now, body, cool_col, accent, hot_core, emit_col, alpha, portal, closing)
+        draw_vortex(g, cx, cy, motion, now, body, cool_col, voice_col, hot_core, emit_col, alpha, portal, closing)
         if stream_alpha > 0.01 {
-            draw_runs(g, cx, cy, half_span, motion, cool_col, accent, hot_core, emit_col, stream_alpha)
+            draw_runs(g, cx, cy, half_span, motion, cool_col, voice_col, hot_core, emit_col, stream_alpha)
         }
     }
     g.reset_clip()
@@ -1297,7 +1300,7 @@ priv fn draw_pill(
     g.clear()
     let scale = PILL_BODY_H.to_f64() / REF_BODY_H
     let scx = surf_w.to_f64() * 0.5
-    let scy = surf_h.to_f64() - PILL_PAD_Y.to_f64() - PILL_BODY_H.to_f64() * 0.5
+    let scy = PILL_PAD_Y.to_f64() + PILL_BODY_H.to_f64() * 0.5
     let v_w = PILL_BODY_W.to_f64() / scale
     g.save()
     g.translate(scx, scy)
@@ -1974,7 +1977,7 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                     if std.os.target() is .Windows {
                         if profile.is_empty() { profile = osk.win32.focused_app_name() }
                         if win_hosts.len() == 0 {
-                            if osk.win32.WinHost.init_anchored(width, height, PILL_MARGIN_BOTTOM, true) is .Some(new_wh) {
+                            if osk.win32.WinHost.init_anchored_top(width, height, PILL_MARGIN_TOP, true) is .Some(new_wh) {
                                 win_hosts.push(move new_wh)
                             }
                         }
@@ -1982,10 +1985,10 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                         if osk.wayland.WlHost.init_anchored(
                             width,
                             height,
-                            osk.wayland.ANCHOR_BOTTOM,
+                            osk.wayland.ANCHOR_TOP,
+                            PILL_MARGIN_TOP,
                             0,
                             0,
-                            PILL_MARGIN_BOTTOM,
                             0,
                             true,
                             "kura-voice",
@@ -2003,7 +2006,7 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                         draft: osk.voice_text.load(profile),
                         streaming: stream_ok,
                         remove_fillers: fillers_ok,
-                        live_preview: !compact,
+                        live_preview: true,
                     })
                 } else if want_stop {
                     last_hotkey_ms = osk.platform.now_ms()
@@ -2194,7 +2197,7 @@ priv fn run_daemon(backend_mode: osk.backend.BackendMode) -> u8 needs { std.sys.
                         let label = if cancelled { "Cancelled" } else if !feedback.is_empty() { feedback }
                             else if finalizing { "Finishing…" }
                             else if confirmed.is_empty() { "Listening · $timer" } else { confirmed }
-                        draw_transcript(g, active_theme, label, provisional, portal, slide_y)
+                        draw_transcript(g, active_theme, label, provisional, portal, slide_y, PILL_SURF_H.to_f64())
                     }
                     osk.gfx.Canvas.close(move g)
                     if win_hosts.len() > 0 { win_hosts[0].end_frame(true) } else { hosts[0].end_frame(true) }
@@ -2316,7 +2319,7 @@ priv fn render_preview_png(out_path: str, theme_name: str, scale: i32, finalizin
     defer { osk.gfx.Canvas.close(move g) }
     draw_pill(g, w, h, preview_motion(finalizing), 1000, 1.0, false, theme)
     if !compact {
-        draw_transcript(g, theme, "Can you send me the updated version", "of the configuration file?", 1.0, 0.0)
+        draw_transcript(g, theme, "Can you send me the updated version", "of the configuration file?", 1.0, 0.0, PILL_SURF_H.to_f64())
     }
     if !g.save_png(out_path) {
         std.sys.Stdio.eprintln("osk-voice: failed to write $out_path")

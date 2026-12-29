@@ -18,6 +18,7 @@ pub const PILL_SURF_H: i32 = 76
 pub const PILL_MARGIN_TOP: i32 = 16
 priv const VOICE_INPUT_RGB: u32 = 0xFF9B42
 priv const VOICE_OUTPUT_RGB: u32 = 0xFF9B42
+priv const NOISE_RGB: u32 = 0x38BDF8
 priv const REF_BODY_W: f64 = 166.0
 priv const REF_BODY_H: f64 = 30.0
 
@@ -786,7 +787,7 @@ priv fn draw_grains(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion:
         let active_vis = if motion.listening {
             1.0
         } else {
-            ((motion.grain_vel[i] / 14.0).max(heat * 1.4)).clamp(0.0, 1.0)
+            (0.35 + (motion.grain_vel[i] / 14.0).max(heat * 1.4)).clamp(0.0, 1.0)
         }
         if active_vis <= 0.01 { continue }
 
@@ -796,12 +797,13 @@ priv fn draw_grains(g: osk.gfx.Canvas, cx: f64, cy: f64, half_span: f64, motion:
         let edge = edge_in * edge_out
         if edge <= 0.01 { continue }
 
-        let base_tint = osk.theme.mix_rgb(cool_col, voice_col, (heat * 0.92).clamp(0.0, 1.0))
-        let tint = osk.theme.mix_rgb(base_tint, hot_core, (s_cap * 0.58 + heat * 0.18).clamp(0.0, 1.0))
+        let base_tint = osk.theme.mix_rgb(cool_col, voice_col, (heat * 1.35).clamp(0.0, 1.0))
+        let hot_mix = (s_cap * 0.58 + heat * 0.18) * (0.20 + 0.80 * heat)
+        let tint = osk.theme.mix_rgb(base_tint, hot_core, hot_mix.clamp(0.0, 1.0))
         // Stay sparse and restrained on quiet room noise; open all lanes on speech.
-        let quiet_gate = if (i % 2) == 0 { 1.0 } else { ((en * 1.4 + heat * 2.2) - 0.12).clamp(0.0, 1.0) }
+        let quiet_gate = if (i % 2) == 0 { 1.0 } else { (0.45 + ((en * 1.4 + heat * 2.2) - 0.12).clamp(0.0, 1.0)).clamp(0.0, 1.0) }
         if quiet_gate <= 0.01 { continue }
-        let opacity = edge * active_vis * quiet_gate * (0.14 + 0.12 * u + 0.18 * en + 0.56 * heat)
+        let opacity = edge * active_vis * quiet_gate * (0.30 + 0.12 * u + 0.18 * en + 0.56 * heat)
         let lane = rows[i]
         let head = grain_point(cx, cy, lane, u, swirl_boost, half_span)
 
@@ -1199,7 +1201,7 @@ priv fn draw_pill_scene(
     let failed = motion.failure >= 0
     let accent = if failed { theme.close } else { theme.accent }
     let voice_col = if failed { theme.close } else { VOICE_INPUT_RGB }
-    let cool_col = osk.theme.mix_rgb(theme.mod_txt, theme.key_txt, 0.38)
+    let cool_col = if failed { theme.close } else { NOISE_RGB }
     let hot_core = osk.theme.mix_rgb(voice_col, 0xFFFFFF, 0.62)
     let emit_col = if failed { theme.close } else { VOICE_OUTPUT_RGB }
     let energy_glow = (motion.speech * 0.55 + motion.vortex_charge * 0.45 + out_peak * 0.55 + (if motion.processing { 0.28 } else { 0.0 })).clamp(0.0, 1.0)
@@ -2317,7 +2319,14 @@ priv fn render_preview_png(out_path: str, theme_name: str, scale: i32, finalizin
         }
     }
     defer { osk.gfx.Canvas.close(move g) }
-    draw_pill(g, w, h, preview_motion(finalizing), 1000, 1.0, false, theme)
+    let motion = preview_motion(finalizing)
+    for i in 0..GRAIN_COUNT {
+        if (i % 2) == 0 {
+            motion.grain_heat[i] = 0.0
+            motion.grain_energy[i] = 0.0
+        }
+    }
+    draw_pill(g, w, h, motion, 1000, 1.0, false, theme)
     if !compact {
         draw_transcript(g, theme, "Can you send me the updated version", "of the configuration file?", 1.0, 0.0, PILL_SURF_H.to_f64())
     }

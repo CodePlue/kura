@@ -84,6 +84,31 @@ priv enum Mood {
     Wink
 }
 
+// A woodland sprite with a spotted mushroom cap and a leaf collar.
+// The cap lags behind the wand flick and bobs as the spell lands.
+priv fn mushroom(g: osk.gfx.Canvas, tilt: f64, squash: f64) needs { osk.platform.Native } {
+    let cream = ink(0xffefbc, 1.0)
+    let moss = ink(0x38795a, 1.0)
+    g.round_rect(-10.7, -9.0, 21.4, 20.0, 9.5, moss, 0, 0.0)
+    g.round_rect(-10.7, -8.0, 21.4, 17.5, 8.2, ink(0xb8ef78, 1.0), 0, 0.0)
+    for i in 0..2u64 {
+        let side = if i == 0 { -1.0 } else { 1.0 }
+        let leaf: [f64; 8] = [0.0, 9.0, side * 7.0, 7.1, side * 12.5, 12.2, side * 5.0, 12.0]
+        g.polyline(leaf, 0.8, moss, ink(0x4dbe79, 1.0), true)
+    }
+    g.circle(0.0, 9.8, 2.0, ink(0xffcc54, 1.0))
+    g.save()
+    g.translate(0.0, -6.5 + 2.0 * squash)
+    g.rotate(-0.10 - tilt * 0.55)
+    g.round_rect(-15.0, -10.5, 30.0, 12.8, 6.4, ink(0xb73730, 1.0), 0, 0.0)
+    g.round_rect(-13.4, -12.0, 26.8, 11.5, 5.75, ink(0xff7650, 1.0), 0, 0.0)
+    g.line(-12.5, 0.2, 12.5, 0.2, 2.4, cream)
+    g.circle(-8.7, -5.8, 2.1, cream)
+    g.circle(8.5, -6.2, 1.8, cream)
+    sparkle(g, -0.3, -6.3, 4.9, cream)
+    g.restore()
+}
+
 // An elastic body with a fixed baseline for anticipation, takeoff and impact.
 // The eyes, cheeks and mouth travel together when the character looks around.
 priv fn buddy(
@@ -111,16 +136,19 @@ priv fn buddy(
             g.line(side * 8.9, -9.8, side * 8.3, -7.7, 2.1, shade)
         }
     }
-    g.round_rect(-12.5, -10.3, 25.0, 22.2, 10.2, shade, 0, 0.0)
-    g.round_rect(-12.5, -10.8, 25.0, 20.8, 10.1, shell, 0, 0.0)
-    g.arc(-2.3, -0.8, 8.2, 3.95, 4.55, 1.45, ink(0xffffff, 0.55))
     if v == 9 {
-        let hat: [f64; 8] = [-8.0, -7.8, -4.0, -17.7, 2.0, -18.5, 6.5, -7.8]
-        g.polyline(hat, 1.0, light, ink(0x8063d9, 1.0), true)
-        g.line(-10.5, -8.1, 9.0, -9.0, 2.6, ink(0xffd46c, 1.0))
-        sparkle(g, -1.2, -13.4, 3.0, light)
+        mushroom(g, tilt, squash)
+    } else {
+        g.round_rect(-12.5, -10.3, 25.0, 22.2, 10.2, shade, 0, 0.0)
+        g.round_rect(-12.5, -10.8, 25.0, 20.8, 10.1, shell, 0, 0.0)
+        g.arc(-2.3, -0.8, 8.2, 3.95, 4.55, 1.45, ink(0xffffff, 0.55))
     }
-    g.translate(look * 2.5, 0.0)
+    if v == 9 {
+        g.translate(look * 1.3, 1.2)
+        g.scale_xy(0.91, 0.88)
+    } else {
+        g.translate(look * 2.5, 0.0)
+    }
     for i in 0..2u64 {
         let side = if i == 0 { -1.0 } else { 1.0 }
         let ex = 5.0 * side
@@ -156,8 +184,12 @@ priv fn buddy(
 }
 
 priv fn paw(g: osk.gfx.Canvas, th: osk.theme.Theme, x: f64, y: f64) needs { osk.platform.Native } {
+    draw_paw(g, th, x, y, th.accent)
+}
+
+priv fn draw_paw(g: osk.gfx.Canvas, th: osk.theme.Theme, x: f64, y: f64, color: u32) needs { osk.platform.Native } {
     g.circle(x, y, 3.6, ink(th.ink, 1.0))
-    g.circle(x, y, 2.7, ink(mix(th.accent, 0xffffff, 0.45), 1.0))
+    g.circle(x, y, 2.7, ink(mix(color, 0xffffff, 0.45), 1.0))
 }
 
 // Peek over the number row on hover. Pointer events drive the head tilt and
@@ -176,8 +208,9 @@ pub fn greet(
     g.scale_xy(b.h / 32.0, b.h / 32.0)
     g.clip_round_rect(16.0, -22.0, 42.0, 44.0, 0.0)
     buddy(g, th, v, x, y, 0.88, 0.0, 0.20 - 0.47 * h, -1.0 + 0.8 * u, mood)
-    paw(g, th, x - 8.0, y + 9.0)
-    paw(g, th, x + 8.0, y + 9.0)
+    let color = if v == 9 { 0xb8ef78u32 } else { th.accent }
+    draw_paw(g, th, x - 8.0, y + 9.0, color)
+    draw_paw(g, th, x + 8.0, y + 9.0, color)
     if mood is .Wink { sparkle(g, x + 15.0, y - 7.0, 3.3, ink(0xffda75, 1.0)) }
     g.reset_clip()
     g.restore()
@@ -498,7 +531,7 @@ priv fn magic(g: osk.gfx.Canvas, th: osk.theme.Theme, t: f64, enter: f64) needs 
     let gold = ink(0xffd779, 1.0)
     if k > 0.35 && walk > 0.2 {
         g.line(x - 9.0, y + 5.0, tip, tip_y, 2.2, ink(th.on_txt, k * walk))
-        paw(g, th, x - 10.0, y + 3.0)
+        draw_paw(g, th, x - 10.0, y + 3.0, 0xb8ef78)
         sparkle(g, tip, tip_y, (4.2 + 2.5 * flick) * k * walk, gold)
     }
     let radius = 17.0 * sin(PI * spell)

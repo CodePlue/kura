@@ -3,452 +3,292 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kura — Native On-Screen Keyboard & Local AI Voice Dictation</title>
-  <meta name="description" content="Kura (鞍) is an ultra-fast, zero-runtime native on-screen keyboard and local AI voice dictation overlay for Linux (Wayland) and Windows.">
-  <meta property="og:title" content="Kura — Native On-Screen Keyboard & Local AI Voice Dictation">
-  <meta property="og:description" content="Zero-runtime native overlay for Wayland & Windows with local Cohere voice dictation, Chime neural prediction, 10 opening animations, 12 themes, and one-click auto-updates.">
+  <title>Kura — a keyboard that feels like yours</title>
+  <meta name="description" content="Kura is a native on-screen keyboard for Linux and Windows, built to make computers more accessible and joyful to use.">
+  <meta property="og:title" content="Kura — a keyboard that feels like yours">
+  <meta property="og:description" content="A native on-screen keyboard for Linux and Windows, built around accessibility and joy.">
   <meta property="og:image" content="https://codeplue.github.io/kura/assets/kura-hero.png">
   <link rel="icon" type="image/svg+xml" href="assets/kura-icon.svg">
   <link rel="icon" type="image/png" href="assets/kura-icon.png">
   <style>
     :root {
-      --bg: #070b10;
-      --surface: #0f1621;
-      --surface-2: #151e2c;
-      --border: rgba(148, 163, 184, 0.14);
-      --border-hi: rgba(45, 212, 191, 0.42);
-      --text: #eef4fa;
-      --muted: #93a4b8;
-      --accent: #2dd4bf;
-      --accent-2: #38bdf8;
-      --ink: #061318;
-      --radius: 16px;
+      --bg: #0b1015;
+      --surface: #121a22;
+      --text: #eef4f5;
+      --muted: #9aaab5;
+      --accent: #65e6c4;
+      --border: #26343e;
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
       color: var(--text);
-      background:
-        radial-gradient(900px 520px at 50% -10%, rgba(45, 212, 191, 0.14), transparent 65%),
-        radial-gradient(700px 420px at 85% 15%, rgba(56, 189, 248, 0.10), transparent 60%),
-        var(--bg);
+      background: var(--bg);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
     }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-
-    /* Nav */
-    header {
-      position: sticky; top: 0; z-index: 20;
-      backdrop-filter: blur(14px);
-      background: rgba(7, 11, 16, 0.78);
-      border-bottom: 1px solid var(--border);
-    }
-    .nav {
-      display: flex; align-items: center; justify-content: space-between;
-      height: 64px;
-    }
-    .brand {
-      display: inline-flex; align-items: center; gap: 11px;
-      color: var(--text); font-weight: 700; font-size: 1.08rem; letter-spacing: -0.02em;
-    }
+    .wrap { width: min(1120px, calc(100% - 48px)); margin: 0 auto; }
+    header { border-bottom: 1px solid var(--border); }
+    .nav { min-height: 68px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; }
     .brand:hover { text-decoration: none; }
-    .brand img { width: 30px; height: 30px; border-radius: 7px; }
-    .brand .kanji {
-      color: var(--accent); font-weight: 500; font-size: 0.92rem;
-      opacity: 0.85; margin-left: 2px;
-    }
-    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 0.92rem; }
-    .nav-links a { color: var(--muted); }
-    .nav-links a:hover { color: var(--text); text-decoration: none; }
-    .btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.92rem;
-      border: 1px solid var(--border); background: var(--surface); color: var(--text);
-      transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
-      cursor: pointer;
-    }
-    .btn:hover { text-decoration: none; border-color: var(--border-hi); transform: translateY(-1px); }
-    .btn-primary {
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      color: var(--ink); border-color: transparent;
-      box-shadow: 0 8px 28px rgba(45, 212, 191, 0.24);
-    }
-    .btn-primary:hover { filter: brightness(1.06); }
-
-    /* Hero */
-    .hero { padding: 72px 0 40px; text-align: center; }
-    .hero-icon {
-      width: 96px; height: 96px; border-radius: 22px;
-      margin: 0 auto 20px; display: block;
-      filter: drop-shadow(0 14px 36px rgba(45, 212, 191, 0.22));
-    }
-    .pill {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 5px 13px; border-radius: 999px;
-      background: rgba(45, 212, 191, 0.10);
-      border: 1px solid rgba(45, 212, 191, 0.28);
-      color: var(--accent); font-size: 0.82rem; font-weight: 600;
-      margin-bottom: 18px;
-    }
-    h1 {
-      margin: 0 auto 14px; max-width: 780px;
-      font-size: clamp(2.2rem, 5vw, 3.6rem);
-      line-height: 1.08; letter-spacing: -0.035em; font-weight: 800;
-    }
-    .grad {
-      background: linear-gradient(120deg, #ffffff 15%, #5eead4 60%, #38bdf8 100%);
-      -webkit-background-clip: text; background-clip: text; color: transparent;
-    }
-    .lead {
-      max-width: 660px; margin: 0 auto 28px;
-      color: var(--muted); font-size: 1.08rem;
-    }
-    .cta-row {
-      display: flex; flex-wrap: wrap; gap: 12px;
-      justify-content: center; margin-bottom: 34px;
-    }
-
-    /* Install box */
-    .install-card {
-      max-width: 760px; margin: 0 auto 44px;
-      background: rgba(15, 22, 33, 0.86);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      overflow: hidden;
-      text-align: left;
-      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
-    }
-    .install-tabs {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 12px; background: rgba(255, 255, 255, 0.02);
-      border-bottom: 1px solid var(--border);
-    }
-    .tab-group { display: flex; gap: 6px; }
-    .tab-btn {
-      padding: 6px 14px; border-radius: 8px; border: 1px solid transparent;
-      background: transparent; color: var(--muted); font-weight: 600; font-size: 0.86rem;
-      cursor: pointer;
-    }
-    .tab-btn.active {
-      background: rgba(45, 212, 191, 0.14);
-      border-color: rgba(45, 212, 191, 0.34);
-      color: var(--accent);
-    }
-    .copy-btn {
-      padding: 5px 12px; border-radius: 7px;
-      border: 1px solid var(--border); background: var(--surface-2);
-      color: var(--text); font-size: 0.8rem; font-weight: 600; cursor: pointer;
-    }
-    .copy-btn:hover { border-color: var(--border-hi); }
-    .install-cmd {
-      padding: 16px 18px; margin: 0;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.88rem; color: #d8f3ee;
-      overflow-x: auto; white-space: nowrap;
-    }
-    .install-note {
-      padding: 0 18px 14px; font-size: 0.8rem; color: var(--muted);
-    }
-
-    /* Showcase */
-    .showcase-wrap { margin: 12px auto 76px; }
-    .shot-tabs {
-      display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
-      margin-bottom: 18px;
-    }
-    .shot-frame {
-      background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01));
-      border: 1px solid var(--border);
-      border-radius: 22px; padding: 18px;
-      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
-    }
-    .shot-frame img {
-      width: 100%; height: auto; display: block; border-radius: 14px;
-    }
-    .shot-caption {
-      text-align: center; color: var(--muted); font-size: 0.88rem;
-      margin-top: 12px;
-    }
-
-    /* Features */
-    section { padding: 48px 0; }
-    h2 {
-      text-align: center; font-size: clamp(1.6rem, 3vw, 2.2rem);
-      letter-spacing: -0.025em; margin: 0 0 10px;
-    }
-    .sub {
-      text-align: center; color: var(--muted); max-width: 600px;
-      margin: 0 auto 38px; font-size: 0.98rem;
-    }
-    .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-      gap: 16px;
-    }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 22px;
-      transition: border-color 0.16s ease, transform 0.16s ease;
-    }
-    .card:hover { border-color: var(--border-hi); transform: translateY(-2px); }
-    .card h3 { margin: 0 0 8px; font-size: 1.04rem; letter-spacing: -0.01em; }
-    .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
-    .tag {
-      display: inline-block; font-size: 0.74rem; font-weight: 700;
-      text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--accent); margin-bottom: 10px;
-    }
-
-    /* Dirs table */
-    .table-wrap {
-      overflow-x: auto; background: var(--surface);
-      border: 1px solid var(--border); border-radius: var(--radius);
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--border); }
-    tr:last-child td { border-bottom: none; }
-    th { color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.85em; color: #b5f3e8;
-      background: rgba(45, 212, 191, 0.08);
-      padding: 2px 6px; border-radius: 5px;
-    }
-
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 36px 0 48px; margin-top: 40px;
-      color: var(--muted); font-size: 0.88rem;
-      display: flex; flex-wrap: wrap; gap: 16px;
-      justify-content: space-between; align-items: center;
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    .brand span { color: var(--accent); font-weight: 500; }
+    nav { display: flex; align-items: center; flex-wrap: wrap; gap: 20px; font-size: .92rem; }
+    nav a { color: var(--muted); }
+    nav a:hover { color: var(--text); text-decoration: none; }
+    nav .github { color: var(--text); }
+    .hero { padding: 76px 0 34px; }
+    .kicker, .section-number { color: var(--accent); font-size: .78rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    h1 { max-width: 760px; margin: 16px 0 20px; font-size: clamp(2.5rem, 7vw, 5rem); line-height: 1.02; letter-spacing: -.055em; }
+    h1 span { color: var(--accent); }
+    .lede { max-width: 650px; margin: 0 0 28px; color: var(--muted); font-size: 1.12rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+    .button { display: inline-flex; align-items: center; justify-content: center; padding: 11px 18px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-weight: 650; }
+    .button:hover { text-decoration: none; border-color: var(--accent); }
+    .button.primary { color: #092019; background: var(--accent); border-color: var(--accent); }
+    .fine { margin: 18px 0 0; color: var(--muted); font-size: .84rem; }
+    .hero-shot { margin: 42px 0 0; }
+    figure { margin: 0; }
+    .shot-frame { padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+    .shot-frame img { display: block; width: 100%; height: auto; border-radius: 8px; }
+    figcaption { margin-top: 12px; color: var(--muted); font-size: .88rem; }
+    section { padding: 56px 0; }
+    h2 { margin: 8px 0 12px; font-size: clamp(1.7rem, 4vw, 2.5rem); line-height: 1.1; letter-spacing: -.035em; }
+    h3 { margin: 0 0 7px; font-size: 1.08rem; }
+    p { margin-top: 0; }
+    .section-intro { max-width: 620px; color: var(--muted); }
+    .story-copy p { color: var(--muted); }
+    .story-copy p:last-child { margin-bottom: 0; }
+    .install-layout { display: grid; grid-template-columns: .8fr 1.2fr; gap: 48px; align-items: start; }
+    .install-card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+    .install-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .os-tabs, .shot-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    button { font: inherit; cursor: pointer; }
+    .tab { padding: 7px 12px; border: 1px solid transparent; border-radius: 6px; color: var(--muted); background: transparent; }
+    .tab.active { color: var(--accent); border-color: #39715f; background: #17372f; }
+    .copy { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: transparent; }
+    pre { margin: 0; padding: 20px; overflow-x: auto; color: #d8f3e9; font: .88rem/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+    .install-note { padding: 0 20px 18px; color: var(--muted); font-size: .84rem; }
+    .gallery-head { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 22px; }
+    .shot-tabs { justify-content: flex-end; }
+    .theme-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 26px; }
+    .theme-card figcaption { display: flex; flex-direction: column; }
+    .theme-card strong { color: var(--text); }
+    .features { border-top: 1px solid var(--border); }
+    .feature-row { display: grid; grid-template-columns: 1fr 1.5fr; gap: 32px; padding: 25px 0; border-bottom: 1px solid var(--border); }
+    .feature-row p { margin: 0; color: var(--muted); }
+    .personality { margin-top: 30px; padding: 20px 22px; border-left: 3px solid var(--accent); color: var(--muted); background: #101b1d; }
+    .personality strong { color: var(--text); }
+    footer { padding: 28px 0 42px; border-top: 1px solid var(--border); color: var(--muted); font-size: .88rem; }
+    .footer-inner { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 16px; }
+    .footer-inner nav { gap: 16px; }
+    @media (max-width: 760px) {
+      .wrap { width: min(100% - 32px, 1120px); }
+      .nav { padding: 16px 0; align-items: flex-start; }
+      nav { gap: 12px; justify-content: flex-end; }
+      .hero { padding-top: 52px; }
+      .install-layout, .feature-row { grid-template-columns: 1fr; gap: 20px; }
+      .gallery-head { display: block; }
+      .theme-grid { grid-template-columns: 1fr; }
+      .shot-tabs { justify-content: flex-start; margin-top: 18px; }
+      section { padding: 40px 0; }
     }
   </style>
 </head>
 <body>
   <header>
     <div class="wrap nav">
-      <a class="brand" href="#">
-        <img src="assets/kura-icon.png" alt="Kura icon">
-        <span>Kura <span class="kanji">鞍</span></span>
-      </a>
-      <nav class="nav-links">
+      <a class="brand" href="#"><img src="assets/kura-icon.png" alt="">Kura <span>鞍</span></a>
+      <nav aria-label="Main navigation">
+        <a href="#why">Why</a>
         <a href="#install">Install</a>
+        <a href="#tour">Tour</a>
+        <a href="#themes">Themes</a>
         <a href="#features">Features</a>
-        <a href="#paths">Paths</a>
-        <a href="https://github.com/CodePlue/kura/releases/latest">Releases</a>
-        <a class="btn" href="https://github.com/CodePlue/kura">GitHub</a>
+        <a class="github" href="https://github.com/CodePlue/kura">GitHub</a>
       </nav>
     </div>
   </header>
 
   <main class="wrap">
     <section class="hero">
-      <img class="hero-icon" src="assets/kura-icon.png" alt="Kura App Icon">
-      <div class="pill"><span id="verBadge">v0.2.0</span> &middot; Wayland &amp; Windows &middot; Native Binary &middot; Local AI</div>
-      <h1><span class="grad">The saddle between rider and machine.</span></h1>
-      <p class="lead">
-        Kura is a tactile, zero-runtime native on-screen keyboard and local AI voice dictation overlay.
-        Zero Electron, zero cloud telemetry, 0% idle CPU, and SHA-256 verified one-click auto-updates.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" id="dlBtn" href="https://github.com/CodePlue/kura/releases/latest">Download v0.2.0</a>
-        <a class="btn" href="https://github.com/CodePlue/kura">View Source on GitHub</a>
+      <p class="kicker">Kura 鞍 · Linux + Windows</p>
+      <h1>A keyboard that<br><span>feels like yours.</span></h1>
+      <p class="lede">Kura started with a simple goal: give my family member a computer he could actually use. Now it’s a native on-screen keyboard for Linux and Windows, built for anyone who wants their computer to feel like theirs.</p>
+      <div class="actions">
+        <a class="button primary" id="download" href="https://github.com/CodePlue/kura/releases/latest">Get the latest release</a>
+        <a class="button" href="https://github.com/CodePlue/kura">Source on GitHub</a>
       </div>
-
-      <div class="install-card" id="install">
-        <div class="install-tabs">
-          <div class="tab-group">
-            <button class="tab-btn active" data-os="linux">Linux (Wayland)</button>
-            <button class="tab-btn" data-os="windows">Windows (x64)</button>
-          </div>
-          <button class="copy-btn" id="copyBtn">Copy</button>
-        </div>
-        <pre class="install-cmd" id="installCmd">curl -fsSL https://raw.githubusercontent.com/CodePlue/kura/main/packaging/linux/install.sh | bash</pre>
-        <div class="install-note" id="installNote">
-          Installs <code>kura</code>, <code>kura-voice</code>, FreeDesktop launcher entry, AppStream metadata, and hicolor icons into <code>~/.local</code>. Appears immediately in system app search.
-        </div>
-      </div>
-
-      <div class="showcase-wrap">
-        <div class="shot-tabs">
-          <button class="tab-btn active" data-shot="hero">Typing &amp; Auto-Update</button>
-          <button class="tab-btn" data-shot="voice">Local Voice Dictation</button>
-          <button class="tab-btn" data-shot="menu">Control Center &amp; 12 Themes</button>
-          <button class="tab-btn" data-shot="arcane">Arcane Opening</button>
-          <button class="tab-btn" data-shot="railgun">Railgun Opening</button>
-        </div>
-        <div class="shot-frame">
-          <img id="shotImg" src="assets/kura-hero.png" alt="Kura screenshot">
-        </div>
-        <div class="shot-caption" id="shotCap">
-          Carbon Mint theme with Chime neural suggestions and the top-left one-click update button when a new GitHub Release is available.
-        </div>
-      </div>
+      <p class="fine">One native binary. No Electron, GTK, or cloud telemetry.</p>
+      <figure class="hero-shot">
+        <div class="shot-frame"><img src="assets/kura-hero.png" alt="Kura keyboard with word predictions and an update button"></div>
+        <figcaption>Carbon Mint, Chime suggestions, and Glep when an update is waiting.</figcaption>
+      </figure>
     </section>
 
-    <section id="features">
-      <h2>Engineered like a precision instrument</h2>
-      <p class="sub">Everything runs locally inside one ~2 MB native executable with direct OS bindings.</p>
-      <div class="grid">
-        <div class="card">
-          <div class="tag">Native Speed</div>
-          <h3>Zero Runtime, 0% Idle CPU</h3>
-          <p>Compiled directly to native machine code in Blood. Speaks Wayland layer-shell + Cairo/Pango on Linux and Win32 layered windows + GDI+ on Windows with zero Electron, Qt, or GTK overhead.</p>
-        </div>
-        <div class="card">
-          <div class="tag">Offline Speech</div>
-          <h3>Local AI Voice Dictation</h3>
-          <p>Powered on-device by Cohere Transcribe 2 Nano. Streaming words appear as you speak, with filler removal, spoken editing commands, per-app profiles, and automatic password-field blocking.</p>
-        </div>
-        <div class="card">
-          <div class="tag">Effortless Updates</div>
-          <h3>One-Click Auto-Update</h3>
-          <p>Checks GitHub Releases silently in the background. When an update lands, a glowing download button appears in the top bar — click once to download, swap atomically, and relaunch.</p>
-        </div>
-        <div class="card">
-          <div class="tag">Expressive UI</div>
-          <h3>10 Openings &amp; 12 Themes</h3>
-          <p>Choose from Arcane, Clockwork, Anvil, Mecha, Shatter, Gravity, Railgun, Katana, Iris, and Drop opening animations across 12 curated dark and light color themes.</p>
-        </div>
-        <div class="card">
-          <div class="tag">Smart Typing</div>
-          <h3>Chime Neural Prediction</h3>
-          <p>Embedded local neural word prediction paired with an on-device SQLite personal history database. Tab-accept, right-click to forget, and full multi-monitor DPI awareness.</p>
-        </div>
-        <div class="card">
-          <div class="tag">Power Users</div>
-          <h3>Custom Nav &amp; VIA Sync</h3>
-          <p>Drag-and-drop customizable navigation column, optional numpad, Super double-press locking, standalone <code>kura-voice</code> daemon, and direct USB HID sync with VIA mechanical keyboards.</p>
-        </div>
-      </div>
-    </section>
-
-    <section id="paths">
-      <h2>Standard OS Integration</h2>
-      <p class="sub">Follows XDG Base Directory on Linux and Known Folders on Windows so your system stays clean.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Purpose</th>
-              <th>Linux (XDG / FreeDesktop)</th>
-              <th>Windows</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Executables &amp; Data</td>
-              <td><code>~/.local/bin/kura</code> &amp; <code>~/.local/share/kura/data</code></td>
-              <td><code>%LOCALAPPDATA%\Programs\Kura</code></td>
-            </tr>
-            <tr>
-              <td>Configuration</td>
-              <td><code>~/.config/kura/config.json</code> &amp; <code>voice.tsv</code></td>
-              <td><code>%APPDATA%\Kura\config.json</code> &amp; <code>voice.tsv</code></td>
-            </tr>
-            <tr>
-              <td>History &amp; AI Models</td>
-              <td><code>~/.local/share/kura/</code></td>
-              <td><code>%LOCALAPPDATA%\Kura\</code></td>
-            </tr>
-            <tr>
-              <td>System Search &amp; Icon</td>
-              <td><code>io.github.codeplue.Kura.desktop</code> + hicolor icons</td>
-              <td>Start Menu shortcut + Apps &amp; Features registration</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <footer>
-      <div><strong>Kura 鞍</strong> &middot; MIT Licensed &middot; Built by <a href="https://github.com/CodePlue">CodePlue</a></div>
+    <section id="why" class="install-layout">
       <div>
-        <a href="https://github.com/CodePlue/kura">Repository</a> &middot;
-        <a href="https://github.com/CodePlue/kura/releases">Releases</a> &middot;
-        <a href="https://github.com/CodePlue/kura/issues">Issues</a>
+        <p class="section-number">01 / Why Kura exists</p>
+        <h2>It started with one person.</h2>
       </div>
-    </footer>
+      <div class="story-copy">
+        <p>Kura began because Linux didn’t have an on-screen keyboard I enjoyed using. It was built for my family member, who has special needs and controls his computer with a sip-and-puff mouse.</p>
+        <p>The Windows keyboard had the features he relied on: always-on-top behavior, autocomplete, a resizable layout, and modifier keys that worked like physical keys. He wanted to leave Windows, but those gaps kept him there.</p>
+        <p>I used AI to help close that gap. Kura is a passion project about a simple idea: using a computer you own should be a joy, not a fight.</p>
+      </div>
+    </section>
+    <section id="install" class="install-layout">
+      <div>
+        <p class="section-number">02 / Get Kura</p>
+        <h2>Pick your platform.</h2>
+        <p class="section-intro">One command gets you to a native app on your desktop. No account, no setup ritual.</p>
+      </div>
+      <div class="install-card">
+        <div class="install-top">
+          <div class="os-tabs" aria-label="Choose an operating system">
+            <button class="tab active" data-os="linux" aria-pressed="true">Linux (Wayland)</button>
+            <button class="tab" data-os="windows" aria-pressed="false">Windows (x64)</button>
+          </div>
+          <button class="copy" id="copy">Copy</button>
+        </div>
+        <pre id="install-command">curl -fsSL https://raw.githubusercontent.com/CodePlue/kura/main/packaging/linux/install.sh | bash</pre>
+        <div class="install-note" id="install-note">Installs Kura, its voice tools, and the usual desktop launcher and icons under <code>~/.local</code>.</div>
+      </div>
+    </section>
+
+    <section id="tour">
+      <div class="gallery-head">
+        <div>
+          <p class="section-number">03 / Take a look</p>
+          <h2>A few places to start.</h2>
+        </div>
+        <div class="shot-tabs" aria-label="Choose a screenshot">
+          <button class="tab active" data-shot="hero" aria-pressed="true">Typing</button>
+          <button class="tab" data-shot="menu" aria-pressed="false">Control Center</button>
+          <button class="tab" data-shot="voice" aria-pressed="false">Voice</button>
+          <button class="tab" data-shot="arcane" aria-pressed="false">Arcane</button>
+          <button class="tab" data-shot="railgun" aria-pressed="false">Railgun</button>
+        </div>
+      </div>
+      <figure>
+        <div class="shot-frame"><img id="shot-image" src="assets/kura-hero.png" alt="Kura keyboard with word predictions"></div>
+        <figcaption id="shot-caption">Typing with Chime suggestions. Glep only shows up when there’s an update.</figcaption>
+      </figure>
+    </section>
+
+    <section id="themes">
+      <p class="section-number">04 / Themes</p>
+      <h2>Make it yours.</h2>
+      <p class="section-intro">Twelve themes, from quiet and muted to bright and a little loud. Here are three.</p>
+      <div class="theme-grid">
+        <figure class="theme-card">
+          <div class="shot-frame"><img src="assets/kura-theme-catppuccin.png" alt="Kura with the Catppuccin theme"></div>
+          <figcaption><strong>Catppuccin</strong><span>Soft lavender accents.</span></figcaption>
+        </figure>
+        <figure class="theme-card">
+          <div class="shot-frame"><img src="assets/kura-theme-sage-mist.png" alt="Kura with the Sage Mist theme"></div>
+          <figcaption><strong>Sage Mist</strong><span>Muted greens for a quieter keyboard.</span></figcaption>
+        </figure>
+        <figure class="theme-card">
+          <div class="shot-frame"><img src="assets/kura-theme-rose-dust.png" alt="Kura with the Rose Dust theme"></div>
+          <figcaption><strong>Rose Dust</strong><span>Warm pink accents.</span></figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="features">
+      <p class="section-number">05 / The useful bits</p>
+      <h2>Useful, not over engineered.</h2>
+      <p class="section-intro">The features that mattered, plus a few things that make them nicer to use.</p>
+      <div class="features">
+        <div class="feature-row"><h3>The keyboard he needed</h3><p>Always-on-top behavior, a resizable layout, autocomplete, and modifier keys that behave like physical keys.</p></div>
+        <div class="feature-row"><h3>Voice that stays on your machine</h3><p>Cohere Transcribe 2 Nano handles dictation locally, with filler removal, spoken edits, and per-app settings.</p></div>
+        <div class="feature-row"><h3>A layout you can reshape</h3><p>Move the navigation keys, add a number pad, and sync a VIA-compatible keyboard over USB HID.</p></div>
+        <div class="feature-row"><h3>Updates without a side quest</h3><p>A new release gets a download button in Kura’s top bar. It verifies the download, swaps the binary, and relaunches.</p></div>
+      </div>
+      <p class="personality"><strong>A little personality:</strong> 12 themes, 10 opening animations, and Glep, who sometimes waits for updates. Because a tool you use every day should have a little joy in it.</p>
+    </section>
   </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <div>Kura 鞍 · MIT licensed · Built by <a href="https://github.com/CodePlue">CodePlue</a></div>
+      <nav aria-label="Footer navigation">
+        <a href="https://github.com/CodePlue/kura">Repository</a>
+        <a href="https://github.com/CodePlue/kura/releases">Releases</a>
+        <a href="https://github.com/CodePlue/kura/issues">Issues</a>
+      </nav>
+    </div>
+  </footer>
 
   <script>
     const installs = {
       linux: {
-        cmd: "curl -fsSL https://raw.githubusercontent.com/CodePlue/kura/main/packaging/linux/install.sh | bash",
-        note: "Installs <code>kura</code>, <code>kura-voice</code>, FreeDesktop launcher entry, AppStream metadata, and hicolor icons into <code>~/.local</code>. Appears immediately in system app search."
+        command: "curl -fsSL https://raw.githubusercontent.com/CodePlue/kura/main/packaging/linux/install.sh | bash",
+        note: "Installs Kura, its voice tools, and the usual desktop launcher and icons under <code>~/.local</code>."
       },
       windows: {
-        cmd: "irm https://raw.githubusercontent.com/CodePlue/kura/main/packaging/windows/install.ps1 | iex",
-        note: "Installs per-user (no admin prompt) into <code>%LOCALAPPDATA%\\Programs\\Kura</code>, adds Start Menu shortcuts with icon, registers in Installed Apps, and updates user <code>PATH</code>."
+        command: "irm https://raw.githubusercontent.com/CodePlue/kura/main/packaging/windows/install.ps1 | iex",
+        note: "Installs per user in <code>%LOCALAPPDATA%\\Programs\\Kura</code>, with Start Menu shortcuts and a user <code>PATH</code> entry."
       }
     };
     const shots = {
-      hero: {
-        src: "assets/kura-hero.png",
-        cap: "Carbon Mint theme with Chime neural suggestions and the top-left one-click update button when a new GitHub Release is available."
-      },
-      voice: {
-        src: "assets/kura-voice.png",
-        cap: "Sound-reactive voice dictation pill powered 100% locally by Cohere Transcribe 2 Nano."
-      },
-      menu: {
-        src: "assets/kura-menu.png",
-        cap: "Control Center with live theme previews, 10 opening animations, customizable navigation keys, and dictation toggles."
-      },
-      arcane: {
-        src: "assets/kura-arcane.png",
-        cap: "Arcane opening animation — Elder Futhark seals, shockwaves, and per-key rune deciphering."
-      },
-      railgun: {
-        src: "assets/kura-railgun.png",
-        cap: "Railgun opening animation — magnetic coils, kinetic slug, and Mach shock cone."
-      }
+      hero: { src: "assets/kura-hero.png", alt: "Kura keyboard with word predictions", caption: "Typing with Chime suggestions. Glep only shows up when there’s an update." },
+      menu: { src: "assets/kura-menu.png", alt: "Kura Control Center", caption: "The Control Center: themes, voice settings, navigation keys, and opening animations." },
+      voice: { src: "assets/kura-voice.png", alt: "Kura voice dictation", caption: "Voice dictation, listening locally with Cohere Transcribe 2 Nano." },
+      arcane: { src: "assets/kura-arcane.gif", alt: "Kura Arcane opening animation", caption: "Arcane, looping through its opening sequence." },
+      railgun: { src: "assets/kura-railgun.gif", alt: "Kura Railgun opening animation", caption: "Railgun, looping through its shockwave." }
     };
 
-    document.querySelectorAll('[data-os]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('[data-os]').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const cfg = installs[btn.dataset.os];
-        document.getElementById('installCmd').textContent = cfg.cmd;
-        document.getElementById('installNote').innerHTML = cfg.note;
+    document.querySelectorAll("[data-os]").forEach(button => {
+      button.addEventListener("click", () => {
+        document.querySelectorAll("[data-os]").forEach(item => {
+          item.classList.remove("active");
+          item.setAttribute("aria-pressed", "false");
+        });
+        button.classList.add("active");
+        button.setAttribute("aria-pressed", "true");
+        const install = installs[button.dataset.os];
+        document.getElementById("install-command").textContent = install.command;
+        document.getElementById("install-note").innerHTML = install.note;
       });
     });
 
-    document.getElementById('copyBtn').addEventListener('click', async () => {
-      const cmd = document.getElementById('installCmd').textContent;
+    document.getElementById("copy").addEventListener("click", async () => {
+      const button = document.getElementById("copy");
       try {
-        await navigator.clipboard.writeText(cmd);
-        const b = document.getElementById('copyBtn');
-        b.textContent = 'Copied!';
-        setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+        await navigator.clipboard.writeText(document.getElementById("install-command").textContent);
+        button.textContent = "Copied";
+        setTimeout(() => { button.textContent = "Copy"; }, 1400);
       } catch {}
     });
 
-    document.querySelectorAll('[data-shot]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('[data-shot]').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const s = shots[btn.dataset.shot];
-        document.getElementById('shotImg').src = s.src;
-        document.getElementById('shotCap').textContent = s.cap;
+    document.querySelectorAll("[data-shot]").forEach(button => {
+      button.addEventListener("click", () => {
+        document.querySelectorAll("[data-shot]").forEach(item => {
+          item.classList.remove("active");
+          item.setAttribute("aria-pressed", "false");
+        });
+        button.classList.add("active");
+        button.setAttribute("aria-pressed", "true");
+        const shot = shots[button.dataset.shot];
+        const image = document.getElementById("shot-image");
+        image.src = shot.src;
+        image.alt = shot.alt;
+        document.getElementById("shot-caption").textContent = shot.caption;
       });
     });
 
-    fetch('https://api.github.com/repos/CodePlue/kura/releases/latest', {
-      headers: { Accept: 'application/vnd.github+json' }
-    })
-      .then(r => r.ok ? r.json() : null)
-      .then(rel => {
-        if (!rel || !rel.tag_name) return;
-        document.getElementById('verBadge').textContent = rel.tag_name;
-        const dl = document.getElementById('dlBtn');
-        dl.textContent = 'Download ' + rel.tag_name;
-        if (rel.html_url) dl.href = rel.html_url;
+    fetch("https://api.github.com/repos/CodePlue/kura/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+      .then(response => response.ok ? response.json() : null)
+      .then(release => {
+        if (!release || !release.tag_name) return;
+        document.getElementById("download").textContent = "Get " + release.tag_name;
+        if (release.html_url) document.getElementById("download").href = release.html_url;
       })
       .catch(() => {});
   </script>

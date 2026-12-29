@@ -7,10 +7,9 @@
   <summary>Native on-screen keyboard and local AI voice dictation</summary>
   <description>
     <p>
-      Kura is an ultra-fast, zero-runtime native on-screen keyboard and local AI voice
-      dictation overlay for Linux (Wayland) and Windows. Built as a single native binary
-      with smooth spring animations, 12 curated themes, 10 dramatic opening animations,
-      embedded neural word prediction, and offline streaming speech recognition.
+      Kura is a native on-screen keyboard for Linux (Wayland) and Windows, created to
+      make computers more accessible and enjoyable to use. It includes offline voice
+      dictation, local word predictions, and a few playful opening animations.
     </p>
     <ul>
       <li>Native Wayland layer-shell and Win32 layered-window overlays with 0% idle CPU</li>

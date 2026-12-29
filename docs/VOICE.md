@@ -1,24 +1,41 @@
-# Kura Voice Dictation (`kura-voice`)
+# Voice dictation
 
-Kura includes **100% local, offline voice dictation** powered on-device by Cohere Transcribe 2 Nano — available both from the microphone button inside the keyboard overlay and as a standalone always-ready daemon (`kura-voice`).
+Kura can turn speech into text without sending the audio to a cloud service. You can use the microphone button in the keyboard, or run the standalone `kura-voice` daemon when you want a global hotkey.
 
-## Quick Start
+## Start listening
 
-Start the daemon (keeps the voice model warm in RAM and sits at 0% CPU when idle):
+Start the daemon on Linux:
 
 ```bash
-# Linux
 kura-voice
+```
 
-# Windows
+On Windows:
+
+```powershell
 kura-voice.cmd
 ```
 
-When `kura-voice` is running, Kura's top-bar microphone button automatically delegates to the shared daemon so the voice model is only loaded once in RAM.
+The daemon keeps the model warm and uses the same microphone button in Kura, so the model is only loaded once.
 
-### Optional systemd User Service (Linux)
+You can control it from a terminal or a script:
 
-The Linux installer ships an optional `kura-voice.service` unit template at `~/.local/share/kura/kura-voice.service`:
+```bash
+kura-voice --toggle           # Start or stop recording
+kura-voice --start            # Start recording (push-to-talk key down)
+kura-voice --stop             # Finish the current recording
+kura-voice --cancel           # Cancel without inserting text
+kura-voice --undo             # Undo the last dictated insertion
+kura-voice --bind Alt+Space   # Set the global activation hotkey
+kura-voice --mode hold        # Use push-to-talk instead of toggle
+kura-voice --hotkey           # Show the current hotkey and mode
+kura-voice --status           # Show loading, idle, recording, or finalizing
+kura-voice --quit             # Stop the daemon
+```
+
+### Linux autostart
+
+The Linux installer includes an optional user service. To enable it:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -26,81 +43,78 @@ cp ~/.local/share/kura/kura-voice.service ~/.config/systemd/user/
 systemctl --user enable --now kura-voice.service
 ```
 
-Control the running daemon from any hotkey or script:
+## Hotkeys
+
+`kura-voice` defaults to **Alt+Space** in toggle mode. Open Kura’s Control Center to choose **Toggle** or **Hold**, then press a new key or chord for the Voice key. Escape cancels the picker; Backspace or right-click turns the binding off.
+
+You can also set the binding from the CLI:
 
 ```bash
-kura-voice --toggle           # Start or stop recording
-kura-voice --start            # Start recording (push-to-talk key down)
-kura-voice --stop             # Stop & finish insertion (push-to-talk key up)
-kura-voice --cancel           # Cancel current recording without inserting
-kura-voice --undo             # Undo the last dictated insertion
-kura-voice --bind Alt+Space   # Bind global activation hotkey (or F8, RightAlt, Ctrl+Shift+V, off)
-kura-voice --mode hold        # Switch between toggle and hold (push-to-talk)
-kura-voice --hotkey           # Show current hotkey and mode
-kura-voice --status           # Print loading | idle | recording | finalizing
-kura-voice --quit             # Stop the daemon
+kura-voice --bind F8 --mode hold
 ```
 
-### Global Activation Hotkey (Linux & Windows)
+Kura uses live compositor bindings on Hyprland and Sway, an `evdev` fallback on other Linux sessions, and `RegisterHotKey` on Windows.
 
-`kura-voice` binds **`Alt+Space`** (toggle mode) automatically when running:
-- **Settings UI**: Open Kura's Control Center menu, choose **Toggle** or **Hold**, and click the **Voice key** button to press any key or chord (`Esc` cancels, `Backspace` or right-click disables).
-- **CLI**: `kura-voice --bind F8 --mode hold` (updates `config.json` and reloads the running daemon live).
-- **Backends**: Live compositor bindings on **Hyprland** (`hyprctl`) and **Sway** (`swaymsg`), Linux `evdev` (`/dev/input/event*`) fallback on other Wayland/X11 sessions, and native Win32 `RegisterHotKey` on **Windows**.
+If you would rather manage the shortcut yourself, turn off Kura’s binding:
 
-### Manual Compositor Hotkeys (Optional)
+```bash
+kura-voice --bind off
+```
 
-If you prefer managing shortcuts in your compositor config instead, disable Kura's built-in binding (`kura-voice --bind off`) and bind directly:
+For Hyprland, for example:
 
-- **Hyprland**:
-  ```ini
-  bind  = , F8, exec, kura-voice --start
-  bindr = , F8, exec, kura-voice --stop
-  bind  = SHIFT, F8, exec, kura-voice --cancel
-  bind  = SHIFT, F9, exec, kura-voice --undo
-  ```
-- **Sway / Niri / KDE / GNOME**: Bind any custom shortcut to `kura-voice --toggle`.
+```ini
+bind  = , F8, exec, kura-voice --start
+bindr = , F8, exec, kura-voice --stop
+bind  = SHIFT, F8, exec, kura-voice --cancel
+bind  = SHIFT, F9, exec, kura-voice --undo
+```
 
-## Configuration (`voice.tsv`)
+On Sway, Niri, KDE, or GNOME, bind your preferred shortcut to `kura-voice --toggle`.
 
-Create a tab-separated `voice.tsv` file in your Kura config directory:
-- **Linux**: `~/.config/kura/voice.tsv` (override with `KURA_VOICE_CONFIG`)
-- **Windows**: `%APPDATA%\Kura\voice.tsv`
+## Make it sound like you
+
+Create a tab-separated `voice.tsv` file in Kura’s config directory:
+
+- Linux: `~/.config/kura/voice.tsv` (or set `KURA_VOICE_CONFIG`)
+- Windows: `%APPDATA%\Kura\voice.tsv`
 
 ```tsv
-# Microphone source name (optional; blank uses system default)
+# Microphone source; blank uses the system default
 source	default
 
-# Formatting mode: natural | polished | notes | code
+# natural | polished | notes | code
 mode	natural
 
-# Spoken editing commands: off | command | unprefixed
+# off | command | unprefixed
 commands	command
 
-# Per-app mode overrides (auto-detected on Windows, Hyprland, Sway, Niri)
+# Per-app overrides
 app	code	code
 app	firefox	polished
 
-# Custom vocabulary bias hints (up to 32 phrases)
+# Vocabulary hints (up to 32 phrases)
 bias	Kura
 bias	Wayland
 
-# Exact word/phrase replacements
+# Exact replacements
 word	kura voice	kura-voice
 ```
 
-## Privacy & Safety
+App detection works on Windows, Hyprland, Sway, and Niri.
 
-- **Zero cloud calls**: Audio is transcribed strictly on-device. Raw PCM is discarded immediately after decoding and never written to disk.
-- **Password field protection**: Dictation automatically refuses to insert into password/sensitive inputs (via Wayland `zwp_text_input` content purpose on Linux and Win32 Edit/RichEdit `ES_PASSWORD` inspection on Windows).
-- **Model location**: Downloaded automatically on first use to `~/.local/share/kura/models/` (Linux) or `%LOCALAPPDATA%\Kura\models\` (Windows). Set `KURA_NO_AUTODOWNLOAD=1` to disable auto-download or `KURA_ASR_MODEL=/path/to/model.gguf` to use a custom path.
+## Privacy and sensitive fields
+
+Audio is transcribed on your device. Raw PCM is discarded after decoding and is never written to disk. Kura also refuses to insert dictation into password and other sensitive fields on Wayland and Windows.
+
+The voice model downloads on first use to `~/.local/share/kura/models/` on Linux or `%LOCALAPPDATA%\Kura\models\` on Windows. Disable automatic downloads with `KURA_NO_AUTODOWNLOAD=1`, or point `KURA_ASR_MODEL` at a local model file.
 
 ## Diagnostics
 
 ```bash
-kura --voice-levels                  # Check microphone levels for 4.8s
-kura --dictate-test 4                # Record 4 seconds and transcribe offline
+kura --voice-levels                  # Check microphone levels for 4.8 seconds
+kura --dictate-test 4                # Record and transcribe four seconds
 kura --transcribe-file sample.wav    # Transcribe a 16 kHz mono 16-bit WAV
-kura --stream-file sample.wav        # Test live chunked streaming decode
-kura-voice --preview-png preview.png # Render standalone voice pill preview
+kura --stream-file sample.wav        # Test chunked streaming decoding
+kura-voice --preview-png preview.png # Render the voice pill on its own
 ```

@@ -100,7 +100,7 @@ Kura uses native OS conventions on both platforms (and automatically migrates le
 
 ## Auto-Updating
 
-- **In-app**: When a newer GitHub Release exists, a glowing download button appears on the left side of Kura's top bar. Click it once to download, verify its SHA-256 checksum against `SHA256SUMS.txt`, run a pre-swap self-check, replace the binary, and relaunch automatically.
+- **In-app updates** appear as a small download arrow on the left side of Kura's top bar. Click it once to download, verify its SHA-256 checksum against `SHA256SUMS.txt`, run a pre-swap self-check, replace the binary, and relaunch automatically.
 - **CLI**:
   ```bash
   kura --check-update
@@ -133,11 +133,22 @@ kura --render out.png --scale 2     # Headless high-DPI PNG render
 kura --theme Abyss --menu           # Preview theme and Control Center
 kura --opening railgun --summon 240 # Preview opening animation
 kura --voice-preview 1500           # Preview voice dictation pill
-kura --update-preview 0.2.0         # Preview top-bar update download button
+kura --render ready.png --update-preview 0.2.0  # Show the settled download button
+kura --render frame.png --preview 1 --update-ms 640  # Glep with his tablet
 kura --backend auto|vk|uinput|win32|noop
 ```
 
 ---
+
+### Preview the update button
+
+Run `./kura --new-instance --preview 1` to try the transition without checking for or installing updates. Tap the arrow to shuffle, **1–9** on the on-screen keyboard to pick or replay a scene, or **0** to restore the drag grip. Reduced motion skips straight to the button.
+
+In a normal session, Kura picks a scene at random when it finds a new release. It plays all nine before repeating within a session. Checking for the same version again leaves the current scene alone. The arrow starts the update as soon as it appears.
+
+Each scene leaves Glep in a different spot along the number row. Once he settles, tap him for a heart, then tap again for a startled hop. On the third tap he hides behind a key and peeks out. Tap his hat or eye a fourth time to dismiss him until the next update or preview. There’s no time limit between taps. The download arrow stays available, and dragging from Glep’s spot still moves the keyboard.
+
+Each scene uses a 24 fps timeline with held poses, close-ups and single-frame impacts. Use `--render` with `--preview N --update-ms M` to inspect a particular drawing. The time starts after the brief replay delay.
 
 ## Building from Source
 

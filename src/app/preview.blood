@@ -11,17 +11,20 @@ namespace osk.preview
 //      DEFAULT_ACTIVE = false.
 
 pub const DEFAULT_ACTIVE: bool = false
-pub const DEFAULT_VARIANT: u64 = 1
-pub const EXPERIMENT_NAME: str = "None"
+pub const DEFAULT_VARIANT: u64 = 9
+pub const EXPERIMENT_NAME: str = "Grip to download"
 
 @derive(Copy, Eq)
 pub struct PreviewState {
     pub active: bool
+    // The scene is shared by live updates and the numbered preview. Only
+    // active previews capture number keys or disable the real updater.
     pub variant: u64
+    played: u64
 }
 
 pub fn PreviewState.off() -> PreviewState {
-    PreviewState { active: false, variant: 0 }
+    PreviewState { active: false, variant: 0, played: 0 }
 }
 
 pub fn PreviewState.from_env() -> PreviewState needs { std.sys.Env } {
@@ -34,10 +37,10 @@ pub fn PreviewState.from_env() -> PreviewState needs { std.sys.Env } {
             std.Malformed { .. } => DEFAULT_VARIANT
             std.Overflow { .. } => DEFAULT_VARIANT
         }
-        return PreviewState { active: true, variant: if parsed <= 9 { parsed } else { DEFAULT_VARIANT } }
+        return PreviewState { active: true, variant: if parsed <= 9 { parsed } else { DEFAULT_VARIANT }, played: 0 }
     }
     if DEFAULT_ACTIVE {
-        PreviewState { active: true, variant: DEFAULT_VARIANT }
+        PreviewState { active: true, variant: DEFAULT_VARIANT, played: 0 }
     } else {
         PreviewState.off()
     }
@@ -53,7 +56,72 @@ pub fn PreviewState.cache_key(me: PreviewState) -> u64 {
 }
 
 pub fn variant_label(variant: u64) -> str {
-    if variant == 0 { "0 · Baseline" } else { "Preview $variant/9" }
+    match variant {
+        1 => "1 · Tablet time"
+        2 => "2 · Spit take"
+        3 => "3 · Glepese"
+        4 => "4 · Kickflip"
+        5 => "5 · Fly snack"
+        6 => "6 · DJ Glep"
+        7 => "7 · Snooze"
+        8 => "8 · Do not press"
+        9 => "9 · Abracadabra"
+        _ => "0 · Grip"
+    }
+}
+
+pub fn PreviewState.update_variant(me: PreviewState) -> u64 {
+    if me.active || me.variant != 0 { me.variant } else { DEFAULT_VARIANT }
+}
+
+// Sample without replacement. Remember the last scene across the round
+// boundary so it cannot be picked twice in succession. Never roll on paint.
+pub fn PreviewState.shuffle(mut me: PreviewState, seed: u64) {
+    let all = 0x1ffu64
+    if me.variant != 0 { me.played = me.played | (1u64 << (me.variant - 1)) }
+    if me.played == all { me.played = 0 }
+    let pool = [0u64; 9]
+    let count = 0u64
+    for i in 0..9u64 {
+        if (me.played & (1u64 << i)) == 0 && i + 1 != me.variant {
+            pool[count] = i + 1
+            count += 1
+        }
+    }
+    let pick = (seed ^ (seed >> 7) ^ (seed >> 15)) % count
+    me.variant = pool[pick]
+    me.played = me.played | (1u64 << (me.variant - 1))
+}
+
+// Authored exposures on a 24 fps timeline. The button becomes interactive
+// on its first visible frame, even if a reaction continues after the gag.
+@derive(Copy)
+pub struct Timing {
+    pub end: u64
+    pub impact: u64
+    pub button: u64
+}
+
+pub fn timing(v: u64) -> Timing {
+    match v {
+        1 => Timing { end: 64, impact: 39, button: 40 }
+        2 => Timing { end: 54, impact: 31, button: 35 }
+        3 => Timing { end: 68, impact: 51, button: 52 }
+        4 => Timing { end: 53, impact: 23, button: 33 }
+        5 => Timing { end: 62, impact: 41, button: 48 }
+        6 => Timing { end: 63, impact: 44, button: 46 }
+        7 => Timing { end: 66, impact: 36, button: 37 }
+        8 => Timing { end: 68, impact: 45, button: 48 }
+        _ => Timing { end: 67, impact: 47, button: 49 }
+    }
+}
+
+pub fn Timing.frame(me: Timing, t: f64) -> u64 {
+    (t * me.end.to_f64()).floor().to_u64()
+}
+
+pub fn PreviewState.update_duration(me: PreviewState) -> u64 {
+    (timing(me.update_variant()).end * 1000 + 23) / 24
 }
 
 // Intercepts OSK number keys 0-9 while preview mode is active, returning the toast label.
@@ -114,12 +182,28 @@ pub fn draw_keycap_overlay(
 ) needs { osk.platform.Native } {
 }
 
+test "a live update shuffles all nine before repeating and leaves digits alone" {
+    let p = PreviewState.off()
+    for round in 0..4u64 {
+        let seen = 0u64
+        for i in 0..9u64 {
+            let last = p.variant
+            p.shuffle(16 * i + round)
+            let v = p.update_variant()
+            assert v != last && v >= 1 && v <= 9
+            seen = seen | (1u64 << (v - 1))
+            assert !p.active && p.select_key(osk.key.KEY_2) is .None
+        }
+        assert seen == 0x1ffu64
+    }
+}
+
 test "preview state selects 0-9 when active and ignores when inactive" {
     let off = PreviewState.off()
     assert off.select_key(osk.key.KEY_3) is .None
     assert off.cache_key() == 0
 
-    let on = PreviewState { active: true, variant: 1 }
+    let on = PreviewState { active: true, variant: 1, played: 0 }
     assert on.cache_key() == 2
     assert on.select_key(osk.key.KEY_5) is .Some(_)
     assert on.variant == 5

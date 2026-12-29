@@ -27,7 +27,8 @@ priv fn usage() -> str {
     b.push_str("  --edit-nav                Show Nav edit toolbar in --render\n")
     b.push_str("  --pick-nav SLOT           Show Nav key picker for SLOT in --render\n")
     b.push_str("  --motion-preview MS       Preview typing, pill, hold and exit (0-${PREVIEW_END_MS} ms) in --render\n")
-    b.push_str("  --preview [0-9]           Enable interactive 0-9 visual preview mode (live or --render)\n")
+    b.push_str("  --preview [0-9]           Grip to download (0 grip, 1-9 replay, no install)\n")
+    b.push_str("  --update-ms MS            Sample the transition in --render with --preview or --update-preview\n")
     b.push_str("  --update-preview [VER]    Show the top-bar update download icon in --render\n")
     b.push_str("  --summon [MS]             Preview opening at MS in --render (default 40)\n")
     b.push_str("  --voice-preview [MS]      Preview voice dictation pill at MS in --render\n")
@@ -505,6 +506,18 @@ priv fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         if has_flag(args, "--update-preview") || arg_value(args, "--update-preview").is_some() {
             let ver = arg_value(args, "--update-preview") ?? "0.2.0"
             st.set_update_preview(ver)
+        }
+        if arg_value(args, "--update-ms") is .Some(at) {
+            let ms: Option<u64> = try { .Some(std.num.parse_u64(at)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if ms is .Some(value) {
+                st.sample_update(value)
+            } else {
+                std.sys.Stdio.eprintln("kura: --update-ms expects a nonnegative number of milliseconds")
+                return 1
+            }
         }
         if has_flag(args, "--edit-nav") { st.set_nav_edit_mode(true) }
         if arg_value(args, "--pick-nav") is .Some(slot_s) {

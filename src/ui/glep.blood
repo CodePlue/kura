@@ -1,0 +1,260 @@
+namespace osk.glep
+
+// Profile traced in the reference's coordinate system. The pivot is the eye
+// at (480, 390). The moving jaw, bent hat and arms have independent controls.
+priv const OUTLINE: u32 = 0x100e15ff
+priv const LIME: u32 = 0x9bcd71ff
+priv const SHADE: u32 = 0x6abe64ff
+priv const LIT: u32 = 0xbbe394ff
+priv const PAPER: u32 = 0xfffefaff
+
+// Count taps until the next reveal. Once a reaction ends, even the
+// peek can be held indefinitely without running an animation timer.
+@derive(Copy)
+pub struct Play {
+    pub start: Option<u64>
+    pub taps: u64
+    pub frame: u64
+}
+
+pub fn Play.idle() -> Play { Play { start: .None, taps: 0, frame: 0 } }
+pub fn Play.dismissed(me: Play) -> bool { me.taps == 4 && me.start.is_none() }
+
+pub fn Play.pat(mut me: Play, now: u64) {
+    if me.taps >= 4 { return }
+    me.taps += 1
+    me.start = .Some(now)
+    me.frame = 0
+}
+
+pub fn Play.advance(mut me: Play, now: u64) -> bool {
+    if me.start is .Some(start) {
+        let f = osk.motion.elapsed(now, start) * 24 / 1000
+        let end = match me.taps { 3 => 12, 4 => 7, _ => 22 }
+        if f >= end {
+            me.start = .None
+            me.frame = end
+            return true
+        }
+        if f != me.frame { me.frame = f; return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub x: f64
+    pub y: f64
+    pub size: f64
+    pub lean: f64
+    pub bend: f64
+    pub jaw: f64
+    pub gaze_x: f64
+    pub gaze_y: f64
+    pub blink: f64
+    pub step: f64
+    pub tuck: f64
+    pub lid: f64
+    pub hand_x: f64
+    pub hand_y: f64
+    pub seated: bool
+    pub tablet: bool
+    pub swipe: f64
+    pub shades: f64
+    pub phones: bool
+}
+
+pub fn pose(x: f64, y: f64, size: f64) -> Pose {
+    Pose {
+        x, y, size, lean: 0.0, bend: 0.0, jaw: 0.0,
+        gaze_x: -0.65, gaze_y: 0.45, blink: 0.0, step: 0.0, tuck: 0.0, lid: 0.0,
+        hand_x: -1.9, hand_y: 11.8, seated: false, tablet: false, swipe: 0.0,
+        shades: 0.0, phones: false,
+    }
+}
+
+priv fn hat(g: osk.gfx.Canvas, bend: f64) needs { osk.platform.Native } {
+    let tip_x = 828.0 + 50.0 * bend
+    let tip_y = 6.0 + 78.0 * bend
+    let crown: [f64; 40] = [
+        343.0, 247.0, 393.0, 237.0, 455.0, 231.0, 515.0, 199.0, 575.0, 154.0, 663.0, 80.0,
+        710.0, 60.0, 769.0, 38.0, tip_x, tip_y, 780.0, 77.0 + 30.0 * bend, 719.0, 143.0,
+        694.0, 190.0, 670.0, 262.0, 637.0, 349.0, 646.0, 452.0, 598.0, 432.0, 589.0, 389.0,
+        521.0, 338.0, 456.0, 295.0, 394.0, 294.0
+    ]
+    g.polyline(crown, 11.0, OUTLINE, 0x935fa7ff, true)
+    let fold: [f64; 14] = [tip_x, tip_y, 709.0, 134.0, 675.0, 221.0, 636.0, 338.0, 611.0, 295.0, 598.0, 308.0, 678.0, 144.0]
+    g.polyline(fold, 0.0, 0, 0x794596bb, true)
+    let rim: [f64; 8] = [352.0, 248.0, 455.0, 231.0, 584.0, 241.0, 465.0, 242.0]
+    g.polyline(rim, 0.0, 0, 0xbd8bcaaf, true)
+    let streak: [f64; 12] = [463.0, 231.0, 530.0, 191.0, 670.0, 82.0, tip_x, tip_y, 684.0, 93.0, 539.0, 204.0]
+    g.polyline(streak, 0.0, 0, 0xd69bcb55, true)
+    let seam: [f64; 10] = [374.0, 257.0, 435.0, 282.0, 513.0, 329.0, 577.0, 379.0, 631.0, 433.0]
+    g.polyline(seam, 10.0, OUTLINE, 0, false)
+    g.line(455.0, 230.0, 506.0, 228.0, 9.0, OUTLINE)
+    g.line(617.0, 309.0, 638.0, 376.0, 8.0, OUTLINE)
+}
+
+priv fn profile(g: osk.gfx.Canvas, p: Pose) needs { osk.platform.Native } {
+    // Open the lower jaw around the notch with the upper lip fixed.
+    let drop = 82.0 * p.jaw
+    let inset = 49.0 * p.jaw
+    let body: [f64; 62] = [
+        452.0, 293.0, 399.0, 295.0, 341.0, 304.0, 289.0, 320.0, 257.0, 335.0, 241.0, 350.0, 238.0, 364.0,
+        248.0, 375.0, 268.0, 382.0, 306.0, 385.0, 365.0, 388.0, 314.0 + inset, 408.0 + drop,
+        277.0 + inset, 432.0 + drop, 258.0 + inset, 456.0 + drop, 261.0 + inset, 474.0 + drop,
+        278.0 + inset, 483.0 + drop, 315.0 + inset, 487.0 + drop, 371.0, 480.0 + drop,
+        353.0, 536.0 + 0.6 * drop, 357.0, 573.0, 383.0, 606.0, 427.0, 624.0, 488.0, 624.0, 545.0, 606.0,
+        583.0, 564.0, 601.0, 514.0, 605.0, 453.0, 599.0, 408.0, 577.0, 361.0, 540.0, 323.0, 491.0, 300.0
+    ]
+    g.polyline(body, 11.0, OUTLINE, LIME, true)
+    let shadow: [f64; 26] = [
+        443.0, 299.0, 537.0, 328.0, 574.0, 362.0, 593.0, 408.0, 598.0, 455.0, 595.0, 511.0,
+        573.0, 561.0, 540.0, 598.0, 483.0, 615.0, 423.0, 615.0, 497.0, 579.0, 532.0, 514.0, 543.0, 379.0
+    ]
+    g.polyline(shadow, 0.0, 0, SHADE, true)
+    let sheen: [f64; 14] = [245.0, 362.0, 264.0, 339.0, 336.0, 313.0, 408.0, 300.0, 445.0, 301.0, 332.0, 327.0, 267.0, 350.0]
+    g.polyline(sheen, 0.0, 0, LIT, true)
+    g.line(262.0, 375.0, 344.0, 382.0, 8.0, SHADE)
+    let chin: [f64; 12] = [267.0 + inset, 469.0 + drop, 310.0 + inset, 474.0 + drop, 372.0, 469.0 + drop, 430.0, 454.0 + 0.65 * drop, 380.0, 478.0 + drop, 300.0 + inset, 480.0 + drop]
+    g.polyline(chin, 0.0, 0, SHADE, true)
+    g.line(369.0, 480.0 + drop, 407.0, 468.0 + 0.8 * drop, 11.0, OUTLINE)
+    hat(g, p.bend)
+    // A blink is a replacement drawing. A lowered lid masks the eye
+    // without flattening its pupil or changing the shape of the head.
+    if p.blink > 0.75 {
+        let closed: [f64; 8] = [434.0, 394.0, 461.0, 404.0, 495.0, 406.0, 528.0, 395.0]
+        g.polyline(closed, 13.0, OUTLINE, 0, false)
+    } else {
+        g.circle(482.0, 389.0, 56.0, OUTLINE)
+        g.circle(482.0, 389.0, 47.0, PAPER)
+        let x = 482.0 + 13.0 * p.gaze_x
+        let y = 389.0 + 13.0 * p.gaze_y
+        g.circle(x, y, 39.0, OUTLINE)
+        g.circle(x, y, 34.0, 0x19191bff)
+        let lid = p.lid.max(p.blink)
+        if lid > 0.0 {
+            let edge = 331.0 + 92.0 * lid
+            g.round_rect(424.0, 331.0, 115.0, edge - 330.0, 0.0, LIME, 0, 0.0)
+            g.line(429.0, edge, 536.0, edge + 2.0, 11.0, OUTLINE)
+        }
+    }
+    if p.shades > 0.0 {
+        let y = 386.0 - 238.0 * (1.0 - p.shades)
+        let lens: [f64; 12] = [402.0, y - 54.0, 563.0, y - 54.0, 543.0, y + 38.0, 510.0, y + 62.0, 445.0, y + 54.0, 421.0, y + 30.0]
+        g.polyline(lens, 13.0, OUTLINE, 0x17152aff, true)
+        g.line(552.0, y - 29.0, 608.0, y - 4.0, 19.0, OUTLINE)
+        g.line(449.0, y - 33.0, 481.0, y + 6.0, 15.0, PAPER)
+    }
+    if p.phones {
+        g.arc(509.0, 405.0, 125.0, 3.53, 6.34, 24.0, OUTLINE)
+        g.circle(619.0, 431.0, 68.0, OUTLINE)
+        g.circle(619.0, 431.0, 54.0, 0xe56443ff)
+        g.circle(619.0, 431.0, 28.0, 0xffbd63ff)
+    }
+}
+
+// Replacement drawing for the five-frame extreme close-up. Use the
+// profile's own coordinates so its silhouette and eye socket still match.
+pub fn stare(g: osk.gfx.Canvas, dart: bool) needs { osk.platform.Native } {
+    let p = pose(46.0, -1.0, 5.15)
+    g.save()
+    g.translate(p.x, p.y)
+    g.scale_xy(p.size / 18.5, p.size / 18.5)
+    g.translate(-480.0, -390.0)
+    profile(g, p)
+    g.arc(480.0, 384.0, 65.0, 0.59, 2.70, 5.0, 0x497139ff)
+    g.arc(477.0, 382.0, 76.0, 1.08, 2.37, 3.4, 0x65944bff)
+    for i in 0..5u64 {
+        let x = 411.0 - 7.0 * i.to_f64()
+        g.line(x, 385.0, x - 6.0, 393.0 + i.to_f64() * 2.0, 2.5, 0x587c43ff)
+    }
+    g.circle(482.0, 389.0, 48.0, 0xffe2d2ff)
+    g.circle(483.0, 387.0, 43.0, PAPER)
+    let vein: [f64; 12] = [440.0, 372.0, 446.0, 377.0, 453.0, 375.0, 455.0, 382.0, 463.0, 385.0, 463.0, 391.0]
+    g.polyline(vein, 2.6, 0xba5860ff, 0, false)
+    g.line(446.0, 377.0, 444.0, 388.0, 2.1, 0xc98487ff)
+    let lower: [f64; 10] = [501.0, 430.0, 504.0, 419.0, 514.0, 416.0, 510.0, 408.0, 517.0, 401.0]
+    g.polyline(lower, 2.9, 0xba5860ff, 0, false)
+    g.line(504.0, 419.0, 499.0, 414.0, 2.2, 0xc98487ff)
+    let x = if dart { 463.0 } else { 493.0 }
+    g.circle(x, 389.0, 28.0, OUTLINE)
+    g.circle(x, 389.0, 23.5, 0x47383cff)
+    g.circle(x, 389.0, 16.0, 0x09080bff)
+    // The six dots in the grip become a reflection for this insert.
+    for row in 0..3u64 {
+        let y = 375.0 + 6.8 * row.to_f64()
+        g.circle(x + 6.0, y, 2.6, PAPER)
+        g.circle(x + 12.8, y, 2.6, PAPER)
+    }
+    g.arc(479.0, 390.0, 41.5, 1.45, 2.24, 4.5, 0xffffffef)
+    g.restore()
+}
+
+priv fn limb(g: osk.gfx.Canvas, x: f64, y: f64, ex: f64, ey: f64, hx: f64, hy: f64) needs { osk.platform.Native } {
+    let pts: [f64; 6] = [x, y, ex, ey, hx, hy]
+    g.polyline(pts, 57.0, OUTLINE, 0, false)
+    g.polyline(pts, 36.0, SHADE, 0, false)
+    g.line(ex, ey - 6.0, hx, hy - 6.0, 20.0, LIME)
+}
+
+priv fn bag(g: osk.gfx.Canvas) needs { osk.platform.Native } {
+    let bag: [f64; 42] = [
+        2.0, 785.0, 28.0, 650.0, 95.0, 548.0, 207.0, 452.0, 354.0, 260.0, 441.0, 185.0, 519.0, 150.0,
+        584.0, 150.0, 685.0, 183.0, 775.0, 278.0, 831.0, 391.0, 898.0, 594.0, 903.0, 701.0, 940.0, 838.0,
+        927.0, 890.0, 868.0, 940.0, 742.0, 982.0, 497.0, 997.0, 211.0, 977.0, 97.0, 937.0, 31.0, 883.0
+    ]
+    g.polyline(bag, 18.0, OUTLINE, 0x87aabdff, true)
+    let cushion: [f64; 38] = [
+        9.0, 785.0, 35.0, 650.0, 97.0, 549.0, 214.0, 450.0, 361.0, 265.0, 447.0, 188.0, 525.0, 158.0, 582.0, 159.0,
+        685.0, 197.0, 750.0, 294.0, 565.0, 572.0, 723.0, 514.0, 824.0, 542.0, 852.0, 637.0, 779.0, 728.0,
+        637.0, 824.0, 400.0, 873.0, 163.0, 853.0, 55.0, 817.0
+    ]
+    g.polyline(cushion, 0.0, 0, 0xafd7eeff, true)
+    let seam: [f64; 16] = [27.0, 711.0, 65.0, 784.0, 157.0, 835.0, 286.0, 868.0, 478.0, 879.0, 642.0, 845.0, 770.0, 772.0, 869.0, 658.0]
+    g.polyline(seam, 12.0, OUTLINE, 0, false)
+    for i in 0..8u64 {
+        let u = i.to_f64() / 7.0
+        let x = 98.0 + u * 717.0
+        let y = 876.0 - 100.0 * (2.0 * u - 1.0) * (2.0 * u - 1.0)
+        g.line(x - 5.0, y - 18.0, x + 4.0, y + 18.0, 21.0, OUTLINE)
+    }
+    g.line(710.0, 500.0, 831.0, 457.0, 52.0, PAPER)
+    g.line(748.0, 428.0, 789.0, 533.0, 58.0, 0xbcbfcfff)
+}
+
+priv fn screen(g: osk.gfx.Canvas, swipe: f64) needs { osk.platform.Native } {
+    let frame: [f64; 10] = [74.0, 508.0, 324.0, 500.0, 476.0, 624.0, 189.0, 650.0, 74.0, 536.0]
+    g.polyline(frame, 16.0, OUTLINE, PAPER, true)
+    let glass: [f64; 8] = [126.0, 520.0, 299.0, 517.0, 415.0, 600.0, 206.0, 615.0]
+    g.polyline(glass, 7.0, OUTLINE, 0x24202aff, true)
+    g.circle(365.0, 555.0, 15.0, OUTLINE)
+    limb(g, 360.0, 489.0, 298.0, 514.0, 237.0 - 34.0 * swipe, 544.0 - 92.0 * swipe)
+}
+
+pub fn Pose.draw(p: Pose, g: osk.gfx.Canvas) needs { osk.platform.Native } {
+    if p.size < 0.025 { return }
+    g.save()
+    g.translate(p.x, p.y)
+    g.rotate(p.lean)
+    g.scale_xy(p.size / 18.5, p.size / 18.5)
+    g.translate(-480.0, -390.0)
+    if p.seated {
+        bag(g)
+        limb(g, 454.0, 603.0, 356.0, 649.0, 289.0, 685.0)
+    } else {
+        let knee = 643.0 - 53.0 * p.tuck
+        let foot = 694.0 - 69.0 * p.tuck
+        limb(g, 402.0, 573.0, 383.0 - 46.0 * p.step, knee, 346.0 - 76.0 * p.step, foot)
+        limb(g, 505.0, 571.0, 519.0 + 46.0 * p.step, knee, 475.0 + 84.0 * p.step, foot + 6.0)
+    }
+    profile(g, p)
+    if p.tablet { screen(g, p.swipe) }
+    let hx = 480.0 + 18.5 * p.hand_x
+    let hy = 390.0 + 18.5 * p.hand_y
+    let reach = ((480.0 - hx) / 200.0).clamp(0.0, 1.0)
+    let elbow_x = (hx + 595.0) * 0.5 - reach * 15.0
+    let elbow_y = (hy + 625.0) * 0.5 - reach * 39.0
+    limb(g, 531.0, 530.0, elbow_x, elbow_y, hx, hy)
+    g.restore()
+}

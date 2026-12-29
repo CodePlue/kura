@@ -303,7 +303,7 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
     }
     let wake = osk.dictate.WakeHandle { fd: wake_w, win: win_wake }
     let upd_env = osk.update.current_env()
-    if osk.update.update_check_enabled(state.auto_check_updates) {
+    if !state.preview.active && osk.update.update_check_enabled(state.auto_check_updates) {
         state.update_check_pending = true
         let _ = upd_cmd_ch.send(.Check { env: upd_env.clone() })
     }
@@ -367,8 +367,8 @@ pub fn run_overlay(mut state: osk.state.OskState) -> u8 needs { std.sys.Env, std
                 match upd_evt_ch.try_recv() {
                     .Ok(.Available { info }) => {
                         state.update_check_pending = false
-                        state.update_available = .Some(info)
-                        state.redraw_needed = true
+                        state.announce_update(move info, now)
+                        state.export_key_rects()
                     }
                     .Ok(.UpToDate) => {
                         state.update_check_pending = false

@@ -119,7 +119,7 @@ jobs:
           echo "Verified Linux and Windows release version $EXPECTED_VERSION"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kura-release-${{ steps.version.outputs.version }}
           path: ${{ runner.temp }}/kura-release
